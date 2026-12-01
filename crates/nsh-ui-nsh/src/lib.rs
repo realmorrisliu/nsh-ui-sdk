@@ -19,8 +19,9 @@ pub mod agent;
 pub mod roving;
 
 pub use agent::{
-    AgentControlHandle, AgentScope, SignalControl, current_agent_scope, provide_agent_registry,
-    provide_agent_scope, register_control, register_control_in, register_signal_control,
+    AgentControlHandle, AgentScope, MappedSignalControl, SignalControl, current_agent_scope,
+    provide_agent_registry, provide_agent_scope, register_control, register_control_in,
+    register_mapped_signal_control, register_mapped_signal_control_in, register_signal_control,
     register_signal_control_in, setter_name_for_key, use_agent_registry, with_agent_scope,
 };
 pub use roving::{
@@ -33,16 +34,16 @@ pub use nsh_ui_agent;
 pub use nsh_ui_behaviors;
 
 #[cfg(all(feature = "ipc-unix", unix))]
-pub use nsh_ui_agent::ipc::{IpcClient, IpcServer, default_socket_path};
+pub use nsh_ui_agent::ipc::{IpcClient, IpcServer, IpcSession, default_socket_path};
 #[cfg(feature = "mcp")]
 pub use nsh_ui_agent::mcp_tool_definitions;
 pub use nsh_ui_agent::{
-    ActOptions, ActionOutcome, AgentActionRequest, AgentComponent, AgentErrorCode, AgentItem,
-    AgentQueryOptions, AgentQueryResult, AgentRegistry, AgentRevealBinding, AgentScopeMeta,
-    AgentSnapshotOptions, AgentStep, AgentStepResult, ChangeSource as AgentChangeSource,
-    ComponentDescriptor, ObserveGuard, ObserveOptions, ObservedChange, PROTOCOL_VERSION, REDACTED,
-    RegistrationGuard, SPEC_VERSION, current_change_source, resolve_action_synonym,
-    with_source as with_agent_source,
+    ActOptions, ActionContext, ActionOutcome, AgentActionRequest, AgentComponent, AgentErrorCode,
+    AgentItem, AgentQueryOptions, AgentQueryResult, AgentRegistry, AgentRevealBinding,
+    AgentScopeMeta, AgentSnapshotOptions, AgentStep, AgentStepResult,
+    ChangeSource as AgentChangeSource, ComponentDescriptor, ContextActionHandler, ObserveGuard,
+    ObserveOptions, ObservedChange, PROTOCOL_VERSION, REDACTED, RegistrationGuard, SPEC_VERSION,
+    current_change_source, resolve_action_synonym, with_source as with_agent_source,
 };
 pub use nsh_ui_behaviors::{
     ChangeDetails, ChangeOptions, ChangeSource, DismissedLayer, DragDeltaOptions, ExtendOptions,

@@ -25,8 +25,8 @@ pub use guard::{
 #[cfg(feature = "mcp")]
 pub use mcp::mcp_tool_definitions;
 pub use registry::{
-    ActOptions, ActionHandler, ActionOutcome, AgentRegistry, ComponentDescriptor, ObserveGuard,
-    RegistrationGuard, current_change_source, with_source,
+    ActOptions, ActionContext, ActionHandler, ActionOutcome, AgentRegistry, ComponentDescriptor,
+    ContextActionHandler, ObserveGuard, RegistrationGuard, current_change_source, with_source,
 };
 pub use types::{
     AgentComponent, AgentErrorCode, AgentItem, AgentQueryOptions, AgentQueryResult,

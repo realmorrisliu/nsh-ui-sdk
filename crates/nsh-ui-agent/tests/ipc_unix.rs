@@ -12,7 +12,8 @@ use std::thread;
 use std::time::Duration;
 
 use nsh_ui_agent::ipc::{
-    IpcClient, IpcRequest, IpcResponse, IpcServer, MAX_LINE_BYTES, dispatch_request, send_request,
+    IpcClient, IpcRequest, IpcResponse, IpcServer, IpcSession, MAX_LINE_BYTES, dispatch_request,
+    send_request,
 };
 use nsh_ui_agent::{
     ActionOutcome, AgentItem, AgentRegistry, AgentScopeMeta, ChangeSource, ComponentDescriptor,
@@ -399,4 +400,153 @@ fn ipc_unix_rejects_oversized_line_and_malformed_json() {
     }
 
     server.shutdown();
+}
+
+#[test]
+fn ipc_session_survives_read_timeout_while_observing_and_supports_multiplexing() {
+    let DemoEnv {
+        registry,
+        _guards,
+        active_tab,
+        ..
+    } = build_demo_registry();
+
+    // 1. Test `IpcSession::run_connection` over a real UnixStream::pair with a short read timeout.
+    let (server_stream, client_stream) = UnixStream::pair().expect("unix stream pair");
+    server_stream
+        .set_read_timeout(Some(Duration::from_millis(60)))
+        .unwrap();
+    server_stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    let server_reg = registry.clone();
+    let server_thread = thread::spawn(move || {
+        let writer_stream = server_stream.try_clone().unwrap();
+        let writer = Arc::new(Mutex::new(writer_stream));
+        let mut reader = BufReader::new(server_stream);
+        let mut session = IpcSession::new(writer, server_reg);
+        session.run_connection(&mut reader).unwrap();
+        session.has_subscriptions()
+    });
+
+    client_stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    client_stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut client_writer = client_stream.try_clone().unwrap();
+    let mut client_reader = BufReader::new(client_stream);
+
+    // Subscribe to Workspace changes.
+    writeln!(
+        client_writer,
+        "{}",
+        json!({ "id": "obs-1", "method": "observe", "params": { "section": "Workspace" } })
+    )
+    .unwrap();
+    client_writer.flush().unwrap();
+
+    let mut line = String::new();
+    client_reader.read_line(&mut line).unwrap();
+    let obs_resp: IpcResponse = serde_json::from_str(&line).unwrap();
+    assert!(obs_resp.ok);
+    let sub_id = obs_resp.result.unwrap()["subscriptionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Sleep longer than 3x the server read timeout (60ms -> 220ms).
+    // Session MUST survive timeouts while subscription is active!
+    thread::sleep(Duration::from_millis(220));
+
+    // Trigger a state change directly on the registry and verify the event streams through.
+    let act_res = registry.act(
+        &[nsh_ui_agent::AgentStep::new("c1", "select").with_arg("security")],
+        None,
+    );
+    assert!(act_res[0].ok);
+    assert_eq!(*active_tab.lock().unwrap(), "security");
+
+    line.clear();
+    client_reader.read_line(&mut line).unwrap();
+    let event: nsh_ui_agent::IpcEvent = serde_json::from_str(&line).unwrap();
+    assert_eq!(event.event, "change");
+    assert_eq!(event.subscription_id, sub_id);
+    assert_eq!(event.data.value, json!("security"));
+
+    // Unobserve; next idle read timeout should exit `run_connection` cleanly.
+    writeln!(
+        client_writer,
+        "{}",
+        json!({ "id": "unobs-1", "method": "unobserve", "params": { "subscriptionId": sub_id } })
+    )
+    .unwrap();
+    client_writer.flush().unwrap();
+
+    line.clear();
+    client_reader.read_line(&mut line).unwrap();
+    let unobs_resp: IpcResponse = serde_json::from_str(&line).unwrap();
+    assert!(unobs_resp.ok);
+    assert_eq!(unobs_resp.result.unwrap()["unsubscribed"], json!(true));
+
+    // Server exits on idle timeout without needing client EOF.
+    let still_subscribed = server_thread.join().unwrap();
+    assert!(!still_subscribed);
+
+    // 2. Test `IpcSession::handle_line` / `handle_value` with an in-memory multiplexed buffer.
+    let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut mux_session = IpcSession::new(Arc::clone(&out_buf), registry.clone());
+    assert!(!mux_session.has_subscriptions());
+
+    assert!(mux_session.handle_line("   ").unwrap().is_none());
+
+    let ping = mux_session
+        .handle_line(r#"{"id":"m1","method":"ping","params":{}}"#)
+        .unwrap()
+        .unwrap();
+    assert!(ping.ok);
+
+    let obs = mux_session
+        .handle_value(json!({ "id": "m2", "method": "observe", "params": {} }))
+        .unwrap();
+    assert!(obs.ok);
+    assert!(mux_session.has_subscriptions());
+    assert_eq!(mux_session.subscription_count(), 1);
+    assert!(
+        mux_session.should_continue_on_read_error(&std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "timeout"
+        ))
+    );
+
+    let sub_id = obs.result.unwrap()["subscriptionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let unobs = mux_session
+        .handle_line(
+            &json!({ "id": "m3", "method": "unobserve", "params": { "subscriptionId": sub_id } })
+                .to_string(),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(unobs.ok);
+    assert!(!mux_session.has_subscriptions());
+    assert!(
+        !mux_session.should_continue_on_read_error(&std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "idle"
+        ))
+    );
+    assert!(
+        mux_session.should_continue_on_read_error(&std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "eintr"
+        ))
+    );
+
+    let written = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+    assert_eq!(written.lines().count(), 3);
 }

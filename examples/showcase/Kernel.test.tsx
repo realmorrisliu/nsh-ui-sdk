@@ -809,3 +809,51 @@ test("spec/fixtures golden schemas (snapshot-basic, guardrails, ipc-wire) confor
   for (const u of unbinds) u();
   bigCombo.destroy();
 });
+
+test("agent target resolution matches ref -> case-insensitive label -> exact id fallback (and excludes hidden)", async () => {
+  const agent = createAgent();
+  const visibleTabs = tabs.create({
+    id: "sdk.lookup.tabs",
+    defaultValue: "a",
+    accessibilityLabel: "Lookup Tabs",
+  });
+  const unbindA = visibleTabs.bindRef(
+    visibleTabs.part("tab", { value: "a", label: "Tab A", order: 1 }),
+    createMockViewRef("a")
+  );
+  const unbindB = visibleTabs.bindRef(
+    visibleTabs.part("tab", { value: "b", label: "Tab B", order: 2 }),
+    createMockViewRef("b")
+  );
+
+  const hiddenTabs = tabs.create({
+    id: "sdk.lookup.hidden",
+    defaultValue: "x",
+    accessibilityLabel: "Hidden Lookup Tabs",
+  });
+  captureScopeFor(hiddenTabs, { hidden: true });
+
+  // Query `within` by exact instance `id`
+  const qById = agent.query({ within: "sdk.lookup.tabs", text: "Tab B" });
+  expect(qById.components.length).toBe(1);
+  expect(qById.items).toEqual([{ value: "b", label: "Tab B", disabled: false }]);
+
+  // Act by exact instance `id`
+  const [actById] = await agent.act([
+    { ref: "sdk.lookup.tabs", action: "select", args: ["b"] },
+  ]);
+  expect(actById.ok).toBe(true);
+  expect(visibleTabs.api.getValue()).toBe("b");
+
+  // Hidden component remains unaddressable even via exact `id`
+  const [hiddenAct] = await agent.act([
+    { ref: "sdk.lookup.hidden", action: "select", args: ["y"] },
+  ]);
+  expect(hiddenAct.ok).toBe(false);
+  expect(hiddenAct.error).toBe("not-found");
+
+  unbindA();
+  unbindB();
+  visibleTabs.destroy();
+  hiddenTabs.destroy();
+});

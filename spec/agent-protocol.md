@@ -133,7 +133,7 @@ When hidden:
 
 | Field | Type | Semantics |
 | --- | --- | --- |
-| `within` | `string` | Target `ref` or case-insensitive trimmed `label`. When set, locates that single component (live first, then `offPage` if `includeOffPage !== false`) and filters its **uncapped** `items` by `text` (case-insensitive substring match against `item.label` or `item.value`). Returns `{ components: [target], items: filtered }` or `{ components: [], items: [] }` if not found. |
+| `within` | `string` | Target `ref` (exact match), case-insensitive trimmed `label`, or exact instance `id` fallback (in that precedence order). When set, locates that single component (live first, then `offPage` if `includeOffPage !== false`) and filters its **uncapped** `items` by `text` (case-insensitive substring match against `item.label` or `item.value`). Returns `{ components: [target], items: filtered }` or `{ components: [], items: [] }` if not found. |
 | `text` | `string` | When `within` is omitted, case-insensitive substring matched against `ref`, `component`, `label`, `section`, and `text[]`. |
 | `component` | `string` | Case-insensitive exact match against `AgentComponent.component`. |
 | `section` | `string` | Case-insensitive substring match against `AgentComponent.section`. |
@@ -164,7 +164,7 @@ When hidden:
 
 | Field | Type | Required | Semantics |
 | --- | --- | --- | --- |
-| `ref` | `string` | Yes | Target `ref` (exact match, e.g. `"c2"`) OR case-insensitive trimmed `label` match. Live entries take precedence over `offPage` entries when resolving by label. |
+| `ref` | `string` | Yes | Target identifier resolved in strict precedence order: (1) exact runtime `ref` (e.g. `"c2"`), (2) case-insensitive trimmed `label`, (3) exact instance `id` fallback. Live visible entries take precedence over `offPage` entries. |
 | `action` | `string` | Yes | Canonical action name (e.g. `"setValue"`, `"setOpen"`, `"move"`) or supported synonym (`"open"`, `"close"`, `"show"`, `"hide"`, `"toggle"`, `"select"`). |
 | `args` | `unknown[]` | No | Positional arguments passed to the action. Defaults to `[]`. |
 
@@ -247,7 +247,7 @@ When `step.action` is already present in the component's native `actions` list, 
 
 Steps in `act(steps, options)` execute **sequentially** in array order. Each step follows this exact 8-stage pipeline:
 
-1. **Resolve target:** Exact `ref` or case-insensitive trimmed `label` (live first, then `offPage`). Missing or `hidden` → `"not-found"`.
+1. **Resolve target:** Exact `ref` → case-insensitive trimmed `label` → exact instance `id` fallback (live first, then `offPage`). Missing or `hidden` → `"not-found"`.
 2. **Disabled check:** If disabled → `"disabled"`.
 3. **Action & synonym resolution:** Native `actions` first, then §2.7 synonyms. Unmatched → `"unsupported-action"`.
 4. **Closed-option validation:** If `closed: true` and resolved action is `"setValue"` or `"select"`, verify `args[0]` matches a non-disabled `item.value` or case-insensitive `item.label`, resolving to canonical `item.value`. Mismatch → `"invalid-option:<arg>"`.

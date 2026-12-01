@@ -298,3 +298,226 @@ fn custom_error_and_stateless_button_actions() {
         Some(AgentErrorCode::Other("boom".to_string()))
     );
 }
+
+#[test]
+fn action_with_context_provides_id_ref_emit_change_and_emit_commit() {
+    let registry = AgentRegistry::new();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let observed_sink = Arc::clone(&observed);
+    let _obs = registry.observe(
+        move |change| {
+            observed_sink.lock().unwrap().push(change.clone());
+        },
+        nsh_ui_agent::ObserveOptions::default(),
+    );
+
+    let mode = Arc::new(Mutex::new("split".to_string()));
+    let mode_r = Arc::clone(&mode);
+    let mode_w = Arc::clone(&mode);
+    let seen_ctx = Arc::new(Mutex::new(None::<(String, String)>));
+    let seen_ctx_w = Arc::clone(&seen_ctx);
+
+    // No explicit `.id(...)` and no cloned `AgentRegistry` needed!
+    let guard = registry.register(
+        ComponentDescriptor::new("tabs")
+            .label("Stage Mode")
+            .state_fn(move || map_of(&[("value", json!(mode_r.lock().unwrap().clone()))]))
+            .action_with_context("setValue", move |ctx, args| {
+                let next = args
+                    .first()
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let mut current = mode_w.lock().unwrap();
+                let prev = current.clone();
+                *current = next.clone();
+                drop(current);
+                *seen_ctx_w.lock().unwrap() =
+                    Some((ctx.id().to_string(), ctx.ref_id().to_string()));
+                ctx.emit_change("value", json!(next), json!(prev), "domain-action");
+                ActionOutcome::Ok
+            })
+            .action("reset", |_| ActionOutcome::Ok),
+    );
+
+    // Verify insertion order when mixing `action_with_context` and `action`.
+    let snap = registry.snapshot(&AgentSnapshotOptions::default());
+    assert_eq!(snap[0].actions, vec!["setValue", "reset"]);
+
+    let res = registry.act(
+        &[AgentStep::new("Stage Mode", "select").with_arg("immersive")],
+        None,
+    );
+    assert!(res[0].ok);
+    assert_eq!(*mode.lock().unwrap(), "immersive");
+    assert_eq!(
+        *seen_ctx.lock().unwrap(),
+        Some((guard.id().to_string(), guard.ref_id().to_string()))
+    );
+
+    let events = observed.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id, guard.id());
+    assert_eq!(events[0].r#ref, guard.ref_id());
+    assert_eq!(events[0].key, "value");
+    assert_eq!(events[0].previous, json!("split"));
+    assert_eq!(events[0].value, json!("immersive"));
+    assert_eq!(events[0].reason, "domain-action");
+    assert_eq!(events[0].source, ChangeSource::Agent);
+
+    // Commit-only uncontrolled control satisfies settle verification via `ctx.emit_commit()`.
+    let _commit_only = registry.register(
+        ComponentDescriptor::new("input")
+            .label("Commit Only")
+            .state(map_of(&[("value", json!("initial"))]))
+            .action_with_context("setValue", |ctx, _args| {
+                ctx.emit_commit();
+                ActionOutcome::Ok
+            }),
+    );
+    let commit_res = registry.act(
+        &[AgentStep::new("Commit Only", "setValue").with_arg("next")],
+        None,
+    );
+    assert!(commit_res[0].ok, "emit_commit should satisfy verification");
+}
+
+#[test]
+fn target_lookup_resolves_ref_then_label_then_id_fallback() {
+    let registry = AgentRegistry::new();
+
+    let tab_val = Arc::new(Mutex::new("inbox".to_string()));
+    let tab_r = Arc::clone(&tab_val);
+    let tab_w = Arc::clone(&tab_val);
+    let panel_val = Arc::new(Mutex::new(false));
+    let panel_guard: Arc<Mutex<Option<RegistrationGuard>>> = Arc::new(Mutex::new(None));
+
+    let mount_panel = {
+        let registry = registry.clone();
+        let panel_val = Arc::clone(&panel_val);
+        let panel_guard = Arc::clone(&panel_guard);
+        Arc::new(move |tab: &str| {
+            panel_guard.lock().unwrap().take();
+            if tab == "settings" {
+                let pv_r = Arc::clone(&panel_val);
+                let pv_w = Arc::clone(&panel_val);
+                let g = registry.register(
+                    ComponentDescriptor::new("switch")
+                        .id("m3.settings.compact")
+                        .label("Compact Layout")
+                        .reveal_by("m3.workspace.tabs", "settings")
+                        .state_fn(move || map_of(&[("checked", json!(*pv_r.lock().unwrap()))]))
+                        .action("setChecked", move |args| {
+                            if let Some(b) = args.first().and_then(Value::as_bool) {
+                                *pv_w.lock().unwrap() = b;
+                            }
+                            ActionOutcome::Ok
+                        }),
+                );
+                *panel_guard.lock().unwrap() = Some(g);
+            }
+        })
+    };
+
+    let mp = Arc::clone(&mount_panel);
+    let _tabs = registry.register(
+        ComponentDescriptor::new("tabs")
+            .id("m3.workspace.tabs")
+            .label("Workspace Tabs")
+            .reveals(true)
+            .closed(true)
+            .items(vec![
+                AgentItem::new("inbox", "Inbox"),
+                AgentItem::new("settings", "Settings"),
+            ])
+            .state_fn(move || map_of(&[("value", json!(tab_r.lock().unwrap().clone()))]))
+            .action("setValue", move |args| {
+                if let Some(s) = args.first().and_then(Value::as_str) {
+                    *tab_w.lock().unwrap() = s.to_string();
+                    mp(s);
+                }
+                ActionOutcome::Ok
+            }),
+    );
+
+    // Hidden control with explicit id must remain unaddressable even via id fallback.
+    let _hidden = registry.register(
+        ComponentDescriptor::new("switch")
+            .id("m3.internal.hidden")
+            .label("Hidden Flag")
+            .hidden(true)
+            .state(map_of(&[("checked", json!(false))]))
+            .action("setChecked", |_| ActionOutcome::Ok),
+    );
+
+    // 1. Live lookup by explicit `id` works in `act()` and `query({ within })`.
+    let q = registry.query(&AgentQueryOptions {
+        within: Some("m3.workspace.tabs".to_string()),
+        text: Some("set".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(q.components.len(), 1);
+    assert_eq!(q.components[0].ref_id(), "c1");
+    assert_eq!(q.items.unwrap().len(), 1);
+
+    let sw = registry.act(
+        &[AgentStep::new("m3.workspace.tabs", "select").with_arg("settings")],
+        None,
+    );
+    assert!(sw[0].ok);
+    assert_eq!(sw[0].r#ref, "c1");
+    assert_eq!(*tab_val.lock().unwrap(), "settings");
+
+    // 2. Switch back to inbox so `m3.settings.compact` transitions to `offPage`,
+    // then target it by explicit `id` -> auto-reveals and toggles!
+    let back = registry.act(
+        &[AgentStep::new("m3.workspace.tabs", "select").with_arg("inbox")],
+        None,
+    );
+    assert!(back[0].ok);
+
+    let act_off = registry.act(&[AgentStep::new("m3.settings.compact", "toggle")], None);
+    assert!(
+        act_off[0].ok,
+        "offPage lookup by id failed: {:?}",
+        act_off[0]
+    );
+    assert_eq!(*tab_val.lock().unwrap(), "settings");
+    assert!(*panel_val.lock().unwrap());
+
+    // 3. Hidden control cannot be addressed by explicit `id`.
+    let hidden_res = registry.act(&[AgentStep::new("m3.internal.hidden", "toggle")], None);
+    assert!(!hidden_res[0].ok);
+    assert_eq!(hidden_res[0].error, Some(AgentErrorCode::NotFound));
+
+    // 4. Precedence check: label match beats another component's explicit `id`.
+    let label_hit = Arc::new(Mutex::new(false));
+    let id_hit = Arc::new(Mutex::new(false));
+    let lh = Arc::clone(&label_hit);
+    let ih = Arc::clone(&id_hit);
+    let _by_id_comp = registry.register(
+        ComponentDescriptor::new("button")
+            .id("shared-token")
+            .label("Unrelated Label")
+            .action("press", move |_| {
+                *ih.lock().unwrap() = true;
+                ActionOutcome::Ok
+            }),
+    );
+    let _by_label_comp = registry.register(
+        ComponentDescriptor::new("button")
+            .id("distinct-id")
+            .label("shared-token")
+            .action("press", move |_| {
+                *lh.lock().unwrap() = true;
+                ActionOutcome::Ok
+            }),
+    );
+    let prec = registry.act(&[AgentStep::new("shared-token", "press")], None);
+    assert!(prec[0].ok);
+    assert!(
+        *label_hit.lock().unwrap(),
+        "label match must precede id fallback"
+    );
+    assert!(!*id_hit.lock().unwrap());
+}

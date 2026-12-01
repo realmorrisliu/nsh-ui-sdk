@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex};
 use nsh_core::element::{Runtime, create_root};
 use nsh_core::prelude::signal;
 use nsh_ui_nsh::{
-    ActOptions, AgentChangeSource, AgentErrorCode, AgentItem, AgentRegistry, AgentScope,
-    AgentSnapshotOptions, AgentStep, ComponentDescriptor, ObserveOptions, ObservedChange, REDACTED,
-    SignalControl, current_agent_scope, provide_agent_registry, provide_agent_scope,
-    register_control, register_signal_control, use_agent_registry, with_agent_scope,
+    ActOptions, ActionOutcome, AgentChangeSource, AgentErrorCode, AgentItem, AgentRegistry,
+    AgentScope, AgentSnapshotOptions, AgentStep, ComponentDescriptor, MappedSignalControl,
+    ObserveOptions, ObservedChange, REDACTED, SignalControl, current_agent_scope,
+    provide_agent_registry, provide_agent_scope, register_control, register_mapped_signal_control,
+    register_signal_control, use_agent_registry, with_agent_scope,
 };
 use serde_json::{Value, json};
 
@@ -460,6 +461,252 @@ fn register_signal_control_snapshot_act_synonyms_guardrails_and_observe() {
             assert_eq!(recorded[3].previous, json!(REDACTED));
             assert_eq!(recorded[3].value, json!(REDACTED));
             assert_eq!(recorded[3].source, AgentChangeSource::Agent);
+        },
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DemoWorkspaceTab {
+    Inbox,
+    Universe,
+    Settings,
+}
+
+impl DemoWorkspaceTab {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbox => "inbox",
+            Self::Universe => "universe",
+            Self::Settings => "settings",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "inbox" => Ok(Self::Inbox),
+            "universe" => Ok(Self::Universe),
+            "settings" => Ok(Self::Settings),
+            other => Err(format!("unknown tab: {other}")),
+        }
+    }
+}
+
+#[test]
+fn mapped_signal_control_wraps_non_serde_enum_with_custom_on_set_and_observe() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let events: Arc<Mutex<Vec<ObservedChange>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = Arc::clone(&events);
+    let side_effects = Arc::new(AtomicUsize::new(0));
+    let side_effects_inc = Arc::clone(&side_effects);
+
+    with_runtime_setup(
+        move || {
+            let registry = AgentRegistry::new();
+            provide_agent_registry(registry.clone());
+
+            let observe_guard = registry.observe(
+                move |change| {
+                    events_sink.lock().unwrap().push(change.clone());
+                },
+                ObserveOptions::default(),
+            );
+
+            // 1. Non-serde domain enum with custom `on_set` side effects.
+            let active_tab = signal(DemoWorkspaceTab::Inbox);
+            let tab_for_set = active_tab;
+            let tab_handle = with_agent_scope(AgentScope::section("Workspace"), move || {
+                register_mapped_signal_control(
+                    MappedSignalControl::new(
+                        "tabs",
+                        "value",
+                        active_tab,
+                        |tab| Value::String(tab.as_str().to_string()),
+                        |val| {
+                            let s = val.as_str().ok_or_else(|| "expected string".to_string())?;
+                            DemoWorkspaceTab::parse(s)
+                        },
+                    )
+                    .id("demo.workspace.tabs")
+                    .label("Workspace Tabs")
+                    .closed(true)
+                    .reveals(true)
+                    .items(vec![
+                        AgentItem::new("inbox", "Inbox"),
+                        AgentItem::new("universe", "Universe"),
+                        AgentItem::new("settings", "Settings"),
+                    ])
+                    .on_set(move |next| {
+                        side_effects_inc.fetch_add(1, Ordering::SeqCst);
+                        tab_for_set.set(next);
+                        ActionOutcome::Ok
+                    }),
+                )
+                .expect("ambient registry present")
+            });
+
+            // 2. Non-serde domain enum WITHOUT `on_set` (writes signal directly).
+            let secondary_tab = signal(DemoWorkspaceTab::Inbox);
+            let direct_handle = register_mapped_signal_control(
+                MappedSignalControl::new(
+                    "tabs",
+                    "value",
+                    secondary_tab,
+                    |tab| Value::String(tab.as_str().to_string()),
+                    |val| {
+                        let s = val.as_str().ok_or_else(|| "expected string".to_string())?;
+                        DemoWorkspaceTab::parse(s)
+                    },
+                )
+                .label("Secondary Tabs")
+                .on_before_set(|next| *next != DemoWorkspaceTab::Settings),
+            )
+            .expect("ambient registry present");
+
+            // 3. Inverted `Signal<bool>` (collapsed -> exposed as `open`) with custom `on_set` returning Canceled.
+            let collapsed = signal(false);
+            let collapsed_for_set = collapsed;
+            let sidebar_handle = register_mapped_signal_control(
+                MappedSignalControl::new(
+                    "disclosure",
+                    "open",
+                    collapsed,
+                    |is_collapsed| Value::Bool(!is_collapsed),
+                    |val| {
+                        val.as_bool()
+                            .map(|open| !open)
+                            .ok_or_else(|| "expected boolean".to_string())
+                    },
+                )
+                .label("Sidebar")
+                .on_set(move |next_collapsed| {
+                    collapsed_for_set.set(next_collapsed);
+                    ActionOutcome::Ok
+                }),
+            )
+            .expect("ambient registry present");
+
+            // 4. Existing `SignalControl<T>` with additive `.on_set(...)`.
+            let counter = signal(0i64);
+            let counter_for_set = counter;
+            let counter_handle = register_signal_control(
+                SignalControl::new("number-input", "value", counter)
+                    .label("Counter")
+                    .on_set(move |next| {
+                        if next < 0 {
+                            return ActionOutcome::Canceled;
+                        }
+                        counter_for_set.set(next * 10);
+                        ActionOutcome::Ok
+                    }),
+            )
+            .expect("ambient registry present");
+
+            (
+                registry,
+                observe_guard,
+                active_tab,
+                tab_handle,
+                secondary_tab,
+                direct_handle,
+                collapsed,
+                sidebar_handle,
+                counter,
+                counter_handle,
+            )
+        },
+        |(
+            registry,
+            _observe_guard,
+            active_tab,
+            tab_handle,
+            secondary_tab,
+            direct_handle,
+            collapsed,
+            sidebar_handle,
+            counter,
+            counter_handle,
+        )| {
+            // Snapshot reflects mapped JSON values.
+            let snap = registry.snapshot(&AgentSnapshotOptions::default());
+            let tabs_snap = snap
+                .iter()
+                .find(|c| c.r#ref == tab_handle.ref_id())
+                .unwrap();
+            assert_eq!(tabs_snap.state.get("value"), Some(&json!("inbox")));
+            assert_eq!(tabs_snap.reveals, Some(true));
+
+            // Act via `id` fallback + `select` synonym -> triggers `on_set` side effect & Agent observe.
+            let res = registry.act(
+                &[AgentStep::new("demo.workspace.tabs", "select").with_arg("universe")],
+                None,
+            );
+            assert!(res[0].ok);
+            assert_eq!(active_tab.get_untracked(), DemoWorkspaceTab::Universe);
+            assert_eq!(side_effects.load(Ordering::SeqCst), 1);
+
+            // Programmatic signal update emits Programmatic observe.
+            active_tab.set(DemoWorkspaceTab::Settings);
+
+            // Direct mapped control without `on_set`: valid succeeds, `on_before_set` cancels Settings.
+            let direct_res = registry.act(
+                &[
+                    AgentStep::new(direct_handle.ref_id(), "setValue").with_arg("universe"),
+                    AgentStep::new(direct_handle.ref_id(), "setValue").with_arg("settings"),
+                ],
+                None,
+            );
+            assert!(direct_res[0].ok);
+            assert_eq!(secondary_tab.get_untracked(), DemoWorkspaceTab::Universe);
+            assert!(!direct_res[1].ok);
+            assert_eq!(direct_res[1].error, Some(AgentErrorCode::Canceled));
+
+            // Inverted bool disclosure using `close` synonym (`open: true -> false`, `collapsed: false -> true`).
+            let close_res = registry.act(&[AgentStep::new(sidebar_handle.ref_id(), "close")], None);
+            assert!(close_res[0].ok);
+            assert!(collapsed.get_untracked());
+
+            // SignalControl with `.on_set`: negative cancels without event, positive transforms value (5 -> 50).
+            let cnt_res = registry.act(
+                &[
+                    AgentStep::new(counter_handle.ref_id(), "setValue").with_arg(-1),
+                    AgentStep::new(counter_handle.ref_id(), "setValue").with_arg(5),
+                ],
+                None,
+            );
+            assert!(!cnt_res[0].ok);
+            assert_eq!(cnt_res[0].error, Some(AgentErrorCode::Canceled));
+            assert!(cnt_res[1].ok);
+            assert_eq!(counter.get_untracked(), 50);
+
+            // Verify exact deduplicated observe stream (5 real transitions, zero duplicates, zero canceled).
+            let recorded = events.lock().unwrap();
+            assert_eq!(recorded.len(), 5, "observed events: {recorded:?}");
+
+            assert_eq!(recorded[0].r#ref, tab_handle.ref_id());
+            assert_eq!(recorded[0].previous, json!("inbox"));
+            assert_eq!(recorded[0].value, json!("universe"));
+            assert_eq!(recorded[0].source, AgentChangeSource::Agent);
+
+            assert_eq!(recorded[1].r#ref, tab_handle.ref_id());
+            assert_eq!(recorded[1].previous, json!("universe"));
+            assert_eq!(recorded[1].value, json!("settings"));
+            assert_eq!(recorded[1].source, AgentChangeSource::Programmatic);
+
+            assert_eq!(recorded[2].r#ref, direct_handle.ref_id());
+            assert_eq!(recorded[2].value, json!("universe"));
+            assert_eq!(recorded[2].source, AgentChangeSource::Agent);
+
+            assert_eq!(recorded[3].r#ref, sidebar_handle.ref_id());
+            assert_eq!(recorded[3].key, "open");
+            assert_eq!(recorded[3].previous, json!(true));
+            assert_eq!(recorded[3].value, json!(false));
+            assert_eq!(recorded[3].source, AgentChangeSource::Agent);
+
+            assert_eq!(recorded[4].r#ref, counter_handle.ref_id());
+            assert_eq!(recorded[4].previous, json!(0));
+            assert_eq!(recorded[4].value, json!(50));
+            assert_eq!(recorded[4].source, AgentChangeSource::Agent);
         },
     );
 }

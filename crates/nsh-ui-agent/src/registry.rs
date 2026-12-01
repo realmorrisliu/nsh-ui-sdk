@@ -71,6 +71,8 @@ impl From<Result<(), String>> for ActionOutcome {
 }
 
 pub type ActionHandler = Arc<dyn Fn(&[Value]) -> ActionOutcome + Send + Sync>;
+pub type ContextActionHandler =
+    Arc<dyn Fn(&ActionContext, &[Value]) -> ActionOutcome + Send + Sync>;
 pub type LabelFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 pub type StateFn = Arc<dyn Fn() -> BTreeMap<String, Value> + Send + Sync>;
 pub type ItemsFn = Arc<dyn Fn() -> Vec<AgentItem> + Send + Sync>;
@@ -80,6 +82,68 @@ pub type VersionFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub type ObserveListener = Arc<dyn Fn(&ObservedChange) + Send + Sync>;
 pub type SettleHook = Arc<dyn Fn() + Send + Sync>;
 
+/// Execution context passed to [`ComponentDescriptor::action_with_context`] handlers.
+///
+/// Gives action closures direct access to the control's assigned runtime `ref` and
+/// instance `id` plus [`Self::emit_change`] / [`Self::emit_commit`] helpers without
+/// manually pinning `.id(...)` or cloning [`AgentRegistry`].
+#[derive(Clone, Debug)]
+pub struct ActionContext {
+    registry: AgentRegistry,
+    r#ref: String,
+    id: String,
+}
+
+impl ActionContext {
+    /// Returns the component's internal instance `id` (explicit or auto-generated).
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Returns the component's stable runtime `ref` (e.g. `"c1"`).
+    pub fn ref_id(&self) -> &str {
+        &self.r#ref
+    }
+
+    /// Returns the owning [`AgentRegistry`].
+    pub fn registry(&self) -> &AgentRegistry {
+        &self.registry
+    }
+
+    /// Emits a state transition event for this component using the current ambient
+    /// [`ChangeSource`] (which is [`ChangeSource::Agent`] inside `act()`), falling
+    /// back to [`ChangeSource::Agent`] if called outside [`with_source`].
+    pub fn emit_change(
+        &self,
+        key: impl Into<String>,
+        value: Value,
+        previous: Value,
+        reason: impl Into<String>,
+    ) {
+        let source = current_change_source().unwrap_or(ChangeSource::Agent);
+        self.registry
+            .emit_change(&self.id, key, value, previous, reason, source);
+    }
+
+    /// Emits a state transition event for this component with an explicit [`ChangeSource`].
+    pub fn emit_change_with_source(
+        &self,
+        key: impl Into<String>,
+        value: Value,
+        previous: Value,
+        reason: impl Into<String>,
+        source: ChangeSource,
+    ) {
+        self.registry
+            .emit_change(&self.id, key, value, previous, reason, source);
+    }
+
+    /// Records a commit event on this component for post-action settle verification.
+    pub fn emit_commit(&self) {
+        self.registry.emit_commit(&self.id);
+    }
+}
+
 /// Descriptor used to register a semantic UI control with [`AgentRegistry`].
 #[derive(Clone)]
 pub struct ComponentDescriptor {
@@ -88,6 +152,8 @@ pub struct ComponentDescriptor {
     pub label: Option<LabelFn>,
     pub state: StateFn,
     pub actions: Vec<(String, ActionHandler)>,
+    context_actions: Vec<(String, ContextActionHandler)>,
+    action_order: Vec<String>,
     pub items: Option<ItemsFn>,
     pub text: Option<TextFn>,
     pub disabled: Option<BoolFn>,
@@ -109,6 +175,8 @@ impl ComponentDescriptor {
             label: None,
             state: Arc::new(BTreeMap::new),
             actions: Vec::new(),
+            context_actions: Vec::new(),
+            action_order: Vec::new(),
             items: None,
             text: None,
             disabled: None,
@@ -162,10 +230,35 @@ impl ComponentDescriptor {
     {
         let name = name.into();
         let wrapped: ActionHandler = Arc::new(move |args| handler(args).into());
+        self.context_actions.retain(|(k, _)| k != &name);
         if let Some(existing) = self.actions.iter_mut().find(|(k, _)| k == &name) {
             existing.1 = wrapped;
         } else {
-            self.actions.push((name, wrapped));
+            self.actions.push((name.clone(), wrapped));
+        }
+        if !self.action_order.iter().any(|k| k == &name) {
+            self.action_order.push(name);
+        }
+        self
+    }
+
+    /// Registers an action handler that receives an [`ActionContext`] providing the
+    /// component's assigned `id`, `ref_id`, and `emit_change` / `emit_commit` helpers.
+    pub fn action_with_context<F, O>(mut self, name: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(&ActionContext, &[Value]) -> O + Send + Sync + 'static,
+        O: Into<ActionOutcome>,
+    {
+        let name = name.into();
+        let wrapped: ContextActionHandler = Arc::new(move |ctx, args| handler(ctx, args).into());
+        self.actions.retain(|(k, _)| k != &name);
+        if let Some(existing) = self.context_actions.iter_mut().find(|(k, _)| k == &name) {
+            existing.1 = wrapped;
+        } else {
+            self.context_actions.push((name.clone(), wrapped));
+        }
+        if !self.action_order.iter().any(|k| k == &name) {
+            self.action_order.push(name);
         }
         self
     }
@@ -295,6 +388,21 @@ pub struct ActOptions<'a> {
     pub settle: Option<&'a dyn Fn()>,
 }
 
+#[derive(Clone)]
+enum EntryAction {
+    Plain(ActionHandler),
+    WithContext(ContextActionHandler),
+}
+
+impl EntryAction {
+    fn invoke(&self, ctx: &ActionContext, args: &[Value]) -> ActionOutcome {
+        match self {
+            Self::Plain(handler) => handler(args),
+            Self::WithContext(handler) => handler(ctx, args),
+        }
+    }
+}
+
 struct LiveEntry {
     token: u64,
     r#ref: String,
@@ -304,7 +412,7 @@ struct LiveEntry {
     scope: AgentScopeMeta,
     label: Option<LabelFn>,
     state: StateFn,
-    actions: Vec<(String, ActionHandler)>,
+    actions: Vec<(String, EntryAction)>,
     items: Option<ItemsFn>,
     text: Option<TextFn>,
     disabled: Option<BoolFn>,
@@ -647,6 +755,12 @@ impl AgentRegistry {
             format!("c{n}")
         };
 
+        let merged_actions = merge_descriptor_actions(
+            descriptor.actions,
+            descriptor.context_actions,
+            descriptor.action_order,
+        );
+
         let entry = Arc::new(LiveEntry {
             token,
             r#ref: r#ref.clone(),
@@ -656,7 +770,7 @@ impl AgentRegistry {
             scope: descriptor.scope,
             label: descriptor.label,
             state: descriptor.state,
-            actions: descriptor.actions,
+            actions: merged_actions,
             items: descriptor.items,
             text: descriptor.text,
             disabled: descriptor.disabled,
@@ -1285,7 +1399,7 @@ impl AgentRegistry {
             .actions
             .iter()
             .find(|(name, _)| name == &resolved.action)
-            .map(|(_, h)| Arc::clone(h));
+            .map(|(_, h)| h.clone());
 
         let Some(handler) = handler else {
             return AgentStepResult::failure(
@@ -1295,7 +1409,12 @@ impl AgentRegistry {
             );
         };
 
-        let outcome = with_source(ChangeSource::Agent, || handler(&final_args));
+        let ctx = ActionContext {
+            registry: self.clone(),
+            r#ref: entry.r#ref.clone(),
+            id: entry.id.clone(),
+        };
+        let outcome = with_source(ChangeSource::Agent, || handler.invoke(&ctx, &final_args));
 
         let mut ok = true;
         let mut error = None;
@@ -1413,12 +1532,18 @@ impl AgentRegistry {
                     .actions
                     .iter()
                     .find(|(name, _)| name == &resolved.action)
-                    .map(|(_, h)| Arc::clone(h))
+                    .map(|(_, h)| h.clone())
                 else {
                     return false;
                 };
 
-                let outcome = with_source(ChangeSource::Agent, || handler(&resolved.args));
+                let ctx = ActionContext {
+                    registry: self.clone(),
+                    r#ref: revealer.r#ref.clone(),
+                    id: revealer.id.clone(),
+                };
+                let outcome =
+                    with_source(ChangeSource::Agent, || handler.invoke(&ctx, &resolved.args));
                 if !matches!(outcome, ActionOutcome::Ok) {
                     return false;
                 }
@@ -1427,6 +1552,35 @@ impl AgentRegistry {
         }
         true
     }
+}
+
+fn merge_descriptor_actions(
+    actions: Vec<(String, ActionHandler)>,
+    context_actions: Vec<(String, ContextActionHandler)>,
+    action_order: Vec<String>,
+) -> Vec<(String, EntryAction)> {
+    let mut plain_map: HashMap<String, ActionHandler> = actions.into_iter().collect();
+    let mut ctx_map: HashMap<String, ContextActionHandler> = context_actions.into_iter().collect();
+    let mut merged = Vec::with_capacity(plain_map.len() + ctx_map.len());
+
+    for name in action_order {
+        if let Some(handler) = ctx_map.remove(&name) {
+            plain_map.remove(&name);
+            merged.push((name, EntryAction::WithContext(handler)));
+        } else if let Some(handler) = plain_map.remove(&name) {
+            merged.push((name, EntryAction::Plain(handler)));
+        }
+    }
+
+    // Preserve any handlers pushed directly onto `descriptor.actions`.
+    for (name, handler) in plain_map {
+        merged.push((name, EntryAction::Plain(handler)));
+    }
+    for (name, handler) in ctx_map {
+        merged.push((name, EntryAction::WithContext(handler)));
+    }
+
+    merged
 }
 
 fn non_empty_opt(s: Option<&str>) -> Option<String> {
@@ -1588,15 +1742,17 @@ fn serialize_entry(entry: &LiveEntry) -> AgentComponent {
     }
 }
 
-fn find_live_entry(live_entries: &[Arc<LiveEntry>], ref_or_label: &str) -> Option<Arc<LiveEntry>> {
+fn find_live_entry(live_entries: &[Arc<LiveEntry>], target: &str) -> Option<Arc<LiveEntry>> {
+    // 1. Exact runtime `ref` match.
     if let Some(by_ref) = live_entries
         .iter()
-        .find(|e| e.r#ref == ref_or_label && !is_hidden(e))
+        .find(|e| e.r#ref == target && !is_hidden(e))
     {
         return Some(Arc::clone(by_ref));
     }
 
-    let needle = ref_or_label.trim().to_lowercase();
+    // 2. Case-insensitive trimmed `label` match.
+    let needle = target.trim().to_lowercase();
     for entry in live_entries {
         if is_hidden(entry) {
             continue;
@@ -1607,23 +1763,39 @@ fn find_live_entry(live_entries: &[Arc<LiveEntry>], ref_or_label: &str) -> Optio
             return Some(Arc::clone(entry));
         }
     }
+
+    // 3. Exact instance `id` fallback.
+    if let Some(by_id) = live_entries
+        .iter()
+        .find(|e| e.id == target && !is_hidden(e))
+    {
+        return Some(Arc::clone(by_id));
+    }
+
     None
 }
 
 fn find_off_page_entry<'a>(
     off_page_entries: &'a [OffPageEntry],
-    ref_or_label: &str,
+    target: &str,
 ) -> Option<&'a OffPageEntry> {
-    if let Some(by_ref) = off_page_entries.iter().find(|e| e.r#ref == ref_or_label) {
+    // 1. Exact runtime `ref` match.
+    if let Some(by_ref) = off_page_entries.iter().find(|e| e.r#ref == target) {
         return Some(by_ref);
     }
 
-    let needle = ref_or_label.trim().to_lowercase();
-    off_page_entries.iter().find(|e| {
+    // 2. Case-insensitive trimmed `label` match.
+    let needle = target.trim().to_lowercase();
+    if let Some(by_label) = off_page_entries.iter().find(|e| {
         e.label
             .as_deref()
             .is_some_and(|l| l.trim().to_lowercase() == needle)
-    })
+    }) {
+        return Some(by_label);
+    }
+
+    // 3. Exact instance `id` fallback.
+    off_page_entries.iter().find(|e| e.id == target)
 }
 
 fn resolve_revealer_live(

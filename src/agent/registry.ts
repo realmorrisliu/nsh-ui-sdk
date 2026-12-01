@@ -820,11 +820,13 @@ export function addObserveListener(
   };
 }
 
-function findEntry(refOrLabel: string): RegistryEntry | undefined {
-  const byRef = entriesByRef.get(refOrLabel);
+function findEntry(target: string): RegistryEntry | undefined {
+  // 1. Exact runtime `ref` match.
+  const byRef = entriesByRef.get(target);
   if (byRef && !isHidden(byRef)) return byRef;
 
-  const needle = refOrLabel.trim().toLowerCase();
+  // 2. Case-insensitive trimmed `label` match.
+  const needle = target.trim().toLowerCase();
   for (const entry of entriesByRef.values()) {
     if (isHidden(entry)) continue;
     const label = readLabel(entry);
@@ -832,19 +834,34 @@ function findEntry(refOrLabel: string): RegistryEntry | undefined {
       return entry;
     }
   }
+
+  // 3. Exact instance `id` fallback.
+  const byId = entriesById.get(target);
+  if (byId && !isHidden(byId)) return byId;
+
   return undefined;
 }
 
-function findOffPageEntry(refOrLabel: string): OffPageEntry | undefined {
-  const byRef = offPageByRef.get(refOrLabel);
+function findOffPageEntry(target: string): OffPageEntry | undefined {
+  // 1. Exact runtime `ref` match.
+  const byRef = offPageByRef.get(target);
   if (byRef) return byRef;
 
-  const needle = refOrLabel.trim().toLowerCase();
+  // 2. Case-insensitive trimmed `label` match.
+  const needle = target.trim().toLowerCase();
   for (const entry of offPageByRef.values()) {
     if (entry.label && entry.label.trim().toLowerCase() === needle) {
       return entry;
     }
   }
+
+  // 3. Exact instance `id` fallback.
+  for (const entry of offPageByRef.values()) {
+    if (entry.id === target) {
+      return entry;
+    }
+  }
+
   return undefined;
 }
 
