@@ -1,0 +1,14 @@
+[package]
+name = "nsh-ui-behaviors"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Pure-Rust headless UI state machines and interaction behaviors for nsh-ui-sdk"
+repository = "https://github.com/realmorrisliu/nsh-ui-sdk"
+
+[features]
+default = ["serde"]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }

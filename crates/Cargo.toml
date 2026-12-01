@@ -1,0 +1,3 @@
+[workspace]
+members = ["nsh-ui-agent", "nsh-ui-behaviors", "nsh-ui-nsh"]
+resolver = "2"

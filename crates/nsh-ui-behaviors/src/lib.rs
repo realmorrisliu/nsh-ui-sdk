@@ -1,0 +1,29 @@
+//! Pure-Rust headless UI interaction behaviors for `nsh-ui-sdk`.
+//!
+//! This crate intentionally has **zero** UI framework or `nsh-core` dependencies
+//! so every state machine can be composed cleanly across desktop, mobile, TUI,
+//! and headless test harnesses.
+
+pub mod details;
+pub mod popup;
+pub mod reorder;
+pub mod selection;
+pub mod typeahead;
+pub mod undo_stack;
+
+pub use details::{
+    ChangeDetails, ChangeOptions, ChangeSource, current_source, is_dismissal, resolve_source,
+    with_source,
+};
+pub use popup::{
+    DismissedLayer, LayerDismissReason, LayerStack, OpenChangeReason, PopupState, PopupTransition,
+};
+pub use reorder::{
+    DragDeltaOptions, Reorder, ReorderAxis, ReorderCommit, ReorderDraft, ReorderReason, array_move,
+    compute_drag_delta,
+};
+pub use selection::{ExtendOptions, SelectionMode, SelectionModel};
+pub use typeahead::{
+    DEFAULT_TYPEAHEAD_TIMEOUT, Typeahead, TypeaheadItem, is_typeahead_char, is_typeahead_key,
+};
+pub use undo_stack::{DEFAULT_MAX_HISTORY, UndoStack};

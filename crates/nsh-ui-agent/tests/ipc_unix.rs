@@ -1,0 +1,402 @@
+#![cfg(all(feature = "ipc-unix", unix))]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use nsh_ui_agent::ipc::{
+    IpcClient, IpcRequest, IpcResponse, IpcServer, MAX_LINE_BYTES, dispatch_request, send_request,
+};
+use nsh_ui_agent::{
+    ActionOutcome, AgentItem, AgentRegistry, AgentScopeMeta, ChangeSource, ComponentDescriptor,
+    PROTOCOL_VERSION,
+};
+use serde_json::{Value, json};
+
+static SOCK_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn temp_socket_path(tag: &str) -> PathBuf {
+    let n = SOCK_COUNTER.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!(
+        "nsh-agent-test-{}-{tag}-{n}.sock",
+        std::process::id()
+    ))
+}
+
+struct DemoEnv {
+    registry: AgentRegistry,
+    _guards: Vec<nsh_ui_agent::RegistrationGuard>,
+    active_tab: Arc<Mutex<String>>,
+    auto_renew: Arc<Mutex<bool>>,
+}
+
+fn build_demo_registry() -> DemoEnv {
+    let registry = AgentRegistry::new();
+    let active_tab = Arc::new(Mutex::new("general".to_string()));
+    let auto_renew = Arc::new(Mutex::new(false));
+
+    let tab_r = Arc::clone(&active_tab);
+    let tab_w = Arc::clone(&active_tab);
+    let reg_for_tab = registry.clone();
+    let g1 = registry.register(
+        ComponentDescriptor::new("tabs")
+            .id("tabs-1")
+            .label("Main Tabs")
+            .reveals(true)
+            .scope(AgentScopeMeta {
+                section: Some("Workspace".to_string()),
+                ..Default::default()
+            })
+            .state_fn(move || {
+                let mut m = BTreeMap::new();
+                m.insert("value".to_string(), json!(tab_r.lock().unwrap().clone()));
+                m
+            })
+            .items(vec![
+                AgentItem::new("general", "General"),
+                AgentItem::new("security", "Security"),
+            ])
+            .action("setValue", move |args| {
+                let next = args
+                    .first()
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let mut guard = tab_w.lock().unwrap();
+                let prev = guard.clone();
+                *guard = next.clone();
+                drop(guard);
+                reg_for_tab.emit_change(
+                    "tabs-1",
+                    "value",
+                    json!(next),
+                    json!(prev),
+                    "imperative",
+                    ChangeSource::Agent,
+                );
+                ActionOutcome::Ok
+            }),
+    );
+
+    let renew_r = Arc::clone(&auto_renew);
+    let renew_w = Arc::clone(&auto_renew);
+    let g2 = registry.register(
+        ComponentDescriptor::new("switch")
+            .id("switch-confirm")
+            .label("Auto Renew")
+            .scope(AgentScopeMeta {
+                section: Some("Billing".to_string()),
+                confirm: Some("Approve billing change".to_string()),
+                ..Default::default()
+            })
+            .state_fn(move || {
+                let mut m = BTreeMap::new();
+                m.insert("checked".to_string(), json!(*renew_r.lock().unwrap()));
+                m
+            })
+            .action("setChecked", move |args| {
+                if let Some(b) = args.first().and_then(Value::as_bool) {
+                    *renew_w.lock().unwrap() = b;
+                }
+                ActionOutcome::Ok
+            }),
+    );
+
+    DemoEnv {
+        registry,
+        _guards: vec![g1, g2],
+        active_tab,
+        auto_renew,
+    }
+}
+
+#[test]
+fn ipc_unix_round_trip_permissions_and_confirm_guardrails() {
+    let DemoEnv {
+        registry,
+        _guards,
+        active_tab,
+        auto_renew,
+    } = build_demo_registry();
+    let sock_path = temp_socket_path("direct");
+    let server = IpcServer::bind(&sock_path, registry.clone()).expect("bind ipc server");
+    let timeout = Duration::from_secs(2);
+
+    // Verify socket permissions are strictly 0o600.
+    let mode = fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "socket permissions must be 0o600, got {mode:o}"
+    );
+
+    // 1. ping
+    let ping_resp = send_request(
+        &sock_path,
+        &IpcRequest::new("req-1", "ping", json!({})),
+        timeout,
+    )
+    .unwrap();
+    assert!(ping_resp.ok);
+    let ping_result = ping_resp.result.unwrap();
+    assert_eq!(ping_result["protocol"], json!(PROTOCOL_VERSION));
+    assert_eq!(ping_result["runtime"], json!("rust"));
+    assert_eq!(ping_result["pid"], json!(std::process::id()));
+
+    // 2. snapshot
+    let snap_resp = send_request(
+        &sock_path,
+        &IpcRequest::new(
+            "req-2",
+            "snapshot",
+            json!({ "section": "Workspace", "includeOffPage": true }),
+        ),
+        timeout,
+    )
+    .unwrap();
+    assert!(snap_resp.ok);
+    let comps = snap_resp.result.unwrap()["components"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(comps.len(), 1);
+    assert_eq!(comps[0]["ref"], json!("c1"));
+    assert_eq!(comps[0]["reveals"], json!(true));
+
+    // 3. query (within)
+    let query_resp = send_request(
+        &sock_path,
+        &IpcRequest::new("req-3", "query", json!({ "within": "c1", "text": "sec" })),
+        timeout,
+    )
+    .unwrap();
+    assert!(query_resp.ok);
+    let q_res = query_resp.result.unwrap();
+    assert_eq!(q_res["items"].as_array().unwrap().len(), 1);
+    assert_eq!(q_res["items"][0]["value"], json!("security"));
+
+    // 4. observe + act + streaming event + unobserve on a persistent connection
+    let mut client = IpcClient::connect(&sock_path, timeout).unwrap();
+    let obs_resp = client
+        .send(&IpcRequest::new(
+            "req-5",
+            "observe",
+            json!({ "section": "Workspace" }),
+        ))
+        .unwrap();
+    assert!(obs_resp.ok);
+    let sub_id = obs_resp.result.unwrap()["subscriptionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(sub_id, "sub-1");
+
+    let act_resp = client
+        .send(&IpcRequest::new(
+            "req-4",
+            "act",
+            json!({
+                "steps": [{ "ref": "c1", "action": "select", "args": ["security"] }]
+            }),
+        ))
+        .unwrap();
+    assert!(act_resp.ok);
+    assert_eq!(
+        act_resp.result.unwrap()["results"][0],
+        json!({ "ok": true, "ref": "c1", "action": "select" })
+    );
+    assert_eq!(*active_tab.lock().unwrap(), "security");
+
+    let event = client.read_event().unwrap();
+    assert_eq!(event.event, "change");
+    assert_eq!(event.subscription_id, "sub-1");
+    assert_eq!(event.data.r#ref, "c1");
+    assert_eq!(event.data.value, json!("security"));
+    assert_eq!(event.data.previous, json!("general"));
+    assert_eq!(event.data.source, ChangeSource::Agent);
+
+    let unobs_resp = client
+        .send(&IpcRequest::new(
+            "req-6",
+            "unobserve",
+            json!({ "subscriptionId": "sub-1" }),
+        ))
+        .unwrap();
+    assert!(unobs_resp.ok);
+    assert_eq!(unobs_resp.result.unwrap()["unsubscribed"], json!(true));
+
+    // Unknown subscription error
+    let unobs_missing = client
+        .send(&IpcRequest::new(
+            "req-6b",
+            "unobserve",
+            json!({ "subscriptionId": "sub-999" }),
+        ))
+        .unwrap();
+    assert!(!unobs_missing.ok);
+    assert_eq!(unobs_missing.error.unwrap().code, "unknown-subscription");
+
+    // 5. Unknown method error
+    let bogus = client
+        .send(&IpcRequest::new("req-7", "bogus", json!({})))
+        .unwrap();
+    assert!(!bogus.ok);
+    let bogus_err = bogus.error.unwrap();
+    assert_eq!(bogus_err.code, "unknown-method");
+    assert_eq!(bogus_err.message, "Unknown method: bogus");
+
+    // 6. Confirm guardrail MUST be fail-closed over IPC when no host allow policy is set.
+    let denied_confirm = client
+        .send(&IpcRequest::new(
+            "req-8",
+            "act",
+            json!({
+                "steps": [{ "ref": "c2", "action": "setChecked", "args": [true] }]
+            }),
+        ))
+        .unwrap();
+    assert!(denied_confirm.ok);
+    assert_eq!(
+        denied_confirm.result.unwrap()["results"][0],
+        json!({
+            "ok": false,
+            "ref": "c2",
+            "action": "setChecked",
+            "error": "confirmation-denied"
+        })
+    );
+    assert!(!*auto_renew.lock().unwrap());
+
+    drop(client);
+    server.shutdown();
+    assert!(
+        !sock_path.exists(),
+        "socket file should be removed after shutdown"
+    );
+
+    // 7. With host-configured allow policy, confirm-gated action succeeds when approved.
+    let sock_path_allow = temp_socket_path("allow");
+    let server_allow = IpcServer::bind_with_allow(
+        &sock_path_allow,
+        registry.clone(),
+        Arc::new(|req| req.confirm.as_deref() == Some("Approve billing change")),
+    )
+    .unwrap();
+
+    let approved = send_request(
+        &sock_path_allow,
+        &IpcRequest::new(
+            "req-9",
+            "act",
+            json!({
+                "steps": [{ "ref": "c2", "action": "setChecked", "args": [true] }]
+            }),
+        ),
+        timeout,
+    )
+    .unwrap();
+    assert!(approved.ok);
+    assert_eq!(
+        approved.result.unwrap()["results"][0],
+        json!({ "ok": true, "ref": "c2", "action": "setChecked" })
+    );
+    assert!(*auto_renew.lock().unwrap());
+    server_allow.shutdown();
+}
+
+#[test]
+fn ipc_unix_engine_thread_dispatcher() {
+    let DemoEnv {
+        registry, _guards, ..
+    } = build_demo_registry();
+    let sock_path = temp_socket_path("dispatched");
+
+    // Simulate a dedicated NSH engine thread that owns request execution.
+    let (tx, rx) = mpsc::channel::<(IpcRequest, mpsc::Sender<IpcResponse>)>();
+    let reg_engine = registry.clone();
+    let engine_thread = thread::spawn(move || {
+        let engine_tid = thread::current().id();
+        while let Ok((req, reply_tx)) = rx.recv() {
+            let mut resp = dispatch_request(&reg_engine, &req, None);
+            if req.method == "ping"
+                && let Some(obj) = resp.result.as_mut().and_then(Value::as_object_mut)
+            {
+                obj.insert("engineThread".to_string(), json!(format!("{engine_tid:?}")));
+            }
+            let _ = reply_tx.send(resp);
+        }
+    });
+
+    let tx_dispatcher = Mutex::new(tx);
+    let server = IpcServer::bind_with_dispatcher(&sock_path, move |req| {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        tx_dispatcher
+            .lock()
+            .unwrap()
+            .send((req, reply_tx))
+            .expect("send to engine thread");
+        reply_rx.recv().expect("recv from engine thread")
+    })
+    .unwrap();
+
+    let resp = send_request(
+        &sock_path,
+        &IpcRequest::new("disp-1", "ping", json!({})),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert!(resp.ok);
+    assert!(resp.result.unwrap().get("engineThread").is_some());
+
+    server.shutdown();
+    engine_thread.join().unwrap();
+}
+
+#[test]
+fn ipc_unix_rejects_oversized_line_and_malformed_json() {
+    let registry = AgentRegistry::new();
+    let sock_path = temp_socket_path("limits");
+    let server = IpcServer::bind(&sock_path, registry).unwrap();
+
+    // Malformed JSON gets `invalid-json` error.
+    {
+        let mut stream = UnixStream::connect(&sock_path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream.write_all(b"{not-valid-json\n").unwrap();
+        stream.flush().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let resp: IpcResponse = serde_json::from_str(&line).unwrap();
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, "invalid-json");
+    }
+
+    // Oversized line (> 1 MiB) gets `invalid-request` error.
+    {
+        let mut stream = UnixStream::connect(&sock_path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let huge = "a".repeat(MAX_LINE_BYTES + 64);
+        let _ = stream.write_all(huge.as_bytes());
+        let _ = stream.write_all(b"\n");
+        let _ = stream.flush();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let resp: IpcResponse = serde_json::from_str(&line).unwrap();
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, "invalid-request");
+    }
+
+    server.shutdown();
+}

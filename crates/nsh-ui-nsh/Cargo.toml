@@ -1,0 +1,19 @@
+[package]
+name = "nsh-ui-nsh"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Native Shell (nsh-core 0.7.2) integration for nsh-ui-sdk: ambient AgentRegistry/AgentScope, Owner-bound control registration, and watch_order RovingFocus."
+repository = "https://github.com/realmorrisliu/nsh-ui-sdk"
+
+[features]
+default = ["ipc-unix"]
+ipc-unix = ["nsh-ui-agent/ipc-unix"]
+mcp = ["nsh-ui-agent/mcp"]
+
+[dependencies]
+nsh-core = "0.7.2"
+nsh-ui-agent = { path = "../nsh-ui-agent", default-features = false }
+nsh-ui-behaviors = { path = "../nsh-ui-behaviors" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,1993 @@
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
+
+use crate::guard::{
+    AgentActionRequest, authorize_action, is_redacted_field, redact_value, resolve_action_synonym,
+    resolve_closed_item_value, validate_closed_item,
+};
+use crate::types::{
+    AgentComponent, AgentErrorCode, AgentItem, AgentQueryOptions, AgentQueryResult,
+    AgentRevealBinding, AgentScopeMeta, AgentSnapshotOptions, AgentStep, AgentStepResult,
+    ChangeSource, MAX_SNAPSHOT_ITEMS, ObserveOptions, ObservedChange, REDACTED,
+};
+
+thread_local! {
+    static ACTIVE_SOURCE: Cell<Option<ChangeSource>> = const { Cell::new(None) };
+}
+
+struct SourceResetGuard(Option<ChangeSource>);
+
+impl Drop for SourceResetGuard {
+    fn drop(&mut self) {
+        ACTIVE_SOURCE.with(|slot| slot.set(self.0));
+    }
+}
+
+/// Executes `f` with the thread-local causal [`ChangeSource`] set to `source`.
+pub fn with_source<R>(source: ChangeSource, f: impl FnOnce() -> R) -> R {
+    let previous = ACTIVE_SOURCE.with(|slot| slot.replace(Some(source)));
+    let _guard = SourceResetGuard(previous);
+    f()
+}
+
+/// Returns the ambient [`ChangeSource`] if currently executing inside [`with_source`].
+pub fn current_change_source() -> Option<ChangeSource> {
+    ACTIVE_SOURCE.with(Cell::get)
+}
+
+/// Result returned by a component's action handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionOutcome {
+    /// Action ran without cancellation or error.
+    Ok,
+    /// Action was canceled by a change handler (maps to `"canceled"`).
+    Canceled,
+    /// Action failed with an error message string.
+    Error(String),
+}
+
+impl From<()> for ActionOutcome {
+    fn from(_: ()) -> Self {
+        Self::Ok
+    }
+}
+
+impl From<bool> for ActionOutcome {
+    fn from(ok: bool) -> Self {
+        if ok { Self::Ok } else { Self::Canceled }
+    }
+}
+
+impl From<Result<(), String>> for ActionOutcome {
+    fn from(res: Result<(), String>) -> Self {
+        match res {
+            Ok(()) => Self::Ok,
+            Err(msg) => Self::Error(msg),
+        }
+    }
+}
+
+pub type ActionHandler = Arc<dyn Fn(&[Value]) -> ActionOutcome + Send + Sync>;
+pub type LabelFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+pub type StateFn = Arc<dyn Fn() -> BTreeMap<String, Value> + Send + Sync>;
+pub type ItemsFn = Arc<dyn Fn() -> Vec<AgentItem> + Send + Sync>;
+pub type TextFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+pub type BoolFn = Arc<dyn Fn() -> bool + Send + Sync>;
+pub type VersionFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+pub type ObserveListener = Arc<dyn Fn(&ObservedChange) + Send + Sync>;
+pub type SettleHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Descriptor used to register a semantic UI control with [`AgentRegistry`].
+#[derive(Clone)]
+pub struct ComponentDescriptor {
+    pub id: Option<String>,
+    pub component: String,
+    pub label: Option<LabelFn>,
+    pub state: StateFn,
+    pub actions: Vec<(String, ActionHandler)>,
+    pub items: Option<ItemsFn>,
+    pub text: Option<TextFn>,
+    pub disabled: Option<BoolFn>,
+    pub hidden: Option<BoolFn>,
+    pub secret: bool,
+    pub closed: bool,
+    pub reveals: bool,
+    pub confirm: Option<String>,
+    pub scope: AgentScopeMeta,
+    pub version: Option<VersionFn>,
+    pub controlled_keys: Vec<String>,
+}
+
+impl ComponentDescriptor {
+    pub fn new(component: impl Into<String>) -> Self {
+        Self {
+            id: None,
+            component: component.into(),
+            label: None,
+            state: Arc::new(BTreeMap::new),
+            actions: Vec::new(),
+            items: None,
+            text: None,
+            disabled: None,
+            hidden: None,
+            secret: false,
+            closed: false,
+            reveals: false,
+            confirm: None,
+            scope: AgentScopeMeta::default(),
+            version: None,
+            controlled_keys: Vec::new(),
+        }
+    }
+
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        let label = label.into();
+        self.label = Some(Arc::new(move || Some(label.clone())));
+        self
+    }
+
+    pub fn label_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        self.label = Some(Arc::new(f));
+        self
+    }
+
+    pub fn state(mut self, state: BTreeMap<String, Value>) -> Self {
+        self.state = Arc::new(move || state.clone());
+        self
+    }
+
+    pub fn state_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> BTreeMap<String, Value> + Send + Sync + 'static,
+    {
+        self.state = Arc::new(f);
+        self
+    }
+
+    pub fn action<F, O>(mut self, name: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(&[Value]) -> O + Send + Sync + 'static,
+        O: Into<ActionOutcome>,
+    {
+        let name = name.into();
+        let wrapped: ActionHandler = Arc::new(move |args| handler(args).into());
+        if let Some(existing) = self.actions.iter_mut().find(|(k, _)| k == &name) {
+            existing.1 = wrapped;
+        } else {
+            self.actions.push((name, wrapped));
+        }
+        self
+    }
+
+    pub fn items(mut self, items: Vec<AgentItem>) -> Self {
+        self.items = Some(Arc::new(move || items.clone()));
+        self
+    }
+
+    pub fn items_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Vec<AgentItem> + Send + Sync + 'static,
+    {
+        self.items = Some(Arc::new(f));
+        self
+    }
+
+    pub fn text(mut self, lines: Vec<String>) -> Self {
+        self.text = Some(Arc::new(move || lines.clone()));
+        self
+    }
+
+    pub fn text_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Vec<String> + Send + Sync + 'static,
+    {
+        self.text = Some(Arc::new(f));
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = Some(Arc::new(move || disabled));
+        self
+    }
+
+    pub fn disabled_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.disabled = Some(Arc::new(f));
+        self
+    }
+
+    pub fn hidden(mut self, hidden: bool) -> Self {
+        self.hidden = Some(Arc::new(move || hidden));
+        self
+    }
+
+    pub fn hidden_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.hidden = Some(Arc::new(f));
+        self
+    }
+
+    pub fn secret(mut self, secret: bool) -> Self {
+        self.secret = secret;
+        self
+    }
+
+    pub fn closed(mut self, closed: bool) -> Self {
+        self.closed = closed;
+        self
+    }
+
+    pub fn reveals(mut self, reveals: bool) -> Self {
+        self.reveals = reveals;
+        self
+    }
+
+    pub fn confirm(mut self, prompt: impl Into<String>) -> Self {
+        self.confirm = Some(prompt.into());
+        self
+    }
+
+    pub fn scope(mut self, scope: AgentScopeMeta) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    pub fn reveal_by(mut self, revealer: impl Into<String>, value: impl Into<Value>) -> Self {
+        let binding = AgentRevealBinding::new(revealer, value);
+        self.scope = self.scope.merge(&AgentScopeMeta {
+            reveal: Some(binding),
+            ..Default::default()
+        });
+        self
+    }
+
+    pub fn reveal_by_with_action(
+        mut self,
+        revealer: impl Into<String>,
+        value: impl Into<Value>,
+        action: impl Into<String>,
+    ) -> Self {
+        let binding = AgentRevealBinding::new(revealer, value).with_action(action);
+        self.scope = self.scope.merge(&AgentScopeMeta {
+            reveal: Some(binding),
+            ..Default::default()
+        });
+        self
+    }
+
+    pub fn version_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> u64 + Send + Sync + 'static,
+    {
+        self.version = Some(Arc::new(f));
+        self
+    }
+
+    pub fn controlled_keys<I, S>(mut self, keys: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.controlled_keys = keys.into_iter().map(Into::into).collect();
+        self
+    }
+}
+
+/// Options for [`AgentRegistry::act_with_options`].
+#[derive(Default)]
+pub struct ActOptions<'a> {
+    pub allow: Option<&'a dyn Fn(&AgentActionRequest) -> bool>,
+    pub settle: Option<&'a dyn Fn()>,
+}
+
+struct LiveEntry {
+    token: u64,
+    r#ref: String,
+    id: String,
+    explicit_id: bool,
+    component: String,
+    scope: AgentScopeMeta,
+    label: Option<LabelFn>,
+    state: StateFn,
+    actions: Vec<(String, ActionHandler)>,
+    items: Option<ItemsFn>,
+    text: Option<TextFn>,
+    disabled: Option<BoolFn>,
+    hidden: Option<BoolFn>,
+    secret: bool,
+    closed: bool,
+    reveals: bool,
+    confirm: Option<String>,
+    version: Option<VersionFn>,
+    controlled_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedRevealLink {
+    revealer_ref: Option<String>,
+    revealer_id: Option<String>,
+    revealer_target: Option<String>,
+    value: Value,
+    action: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct OffPageEntry {
+    r#ref: String,
+    id: String,
+    explicit_id: bool,
+    component: String,
+    label: Option<String>,
+    section: Option<String>,
+    closed: bool,
+    confirm: Option<String>,
+    disabled: bool,
+    items: Option<Vec<AgentItem>>,
+    reveal_chain: Vec<ResolvedRevealLink>,
+    snapshot: AgentComponent,
+}
+
+#[derive(Clone)]
+struct ObserveSubscription {
+    id: u64,
+    options: ObserveOptions,
+    listener: ObserveListener,
+}
+
+struct RegistryInner {
+    next_ref_num: u64,
+    next_auto_id: u64,
+    next_token: u64,
+    next_sub_id: u64,
+    commit_seq: u64,
+    change_seq: u64,
+    live_order: Vec<String>,
+    entries_by_ref: HashMap<String, Arc<LiveEntry>>,
+    entries_by_id: HashMap<String, Arc<LiveEntry>>,
+    off_page_order: Vec<String>,
+    off_page_by_ref: HashMap<String, OffPageEntry>,
+    subscriptions: Vec<ObserveSubscription>,
+    last_commit_by_id: HashMap<String, u64>,
+    last_change_by_id: HashMap<String, u64>,
+    settle_hook: Option<SettleHook>,
+}
+
+impl RegistryInner {
+    fn new() -> Self {
+        Self {
+            next_ref_num: 1,
+            next_auto_id: 1,
+            next_token: 1,
+            next_sub_id: 1,
+            commit_seq: 0,
+            change_seq: 0,
+            live_order: Vec::new(),
+            entries_by_ref: HashMap::new(),
+            entries_by_id: HashMap::new(),
+            off_page_order: Vec::new(),
+            off_page_by_ref: HashMap::new(),
+            subscriptions: Vec::new(),
+            last_commit_by_id: HashMap::new(),
+            last_change_by_id: HashMap::new(),
+            settle_hook: None,
+        }
+    }
+
+    fn snapshot_live_entries(&self) -> Vec<Arc<LiveEntry>> {
+        self.live_order
+            .iter()
+            .filter_map(|r| self.entries_by_ref.get(r).cloned())
+            .collect()
+    }
+
+    fn snapshot_off_page_entries(&self) -> Vec<OffPageEntry> {
+        self.off_page_order
+            .iter()
+            .filter_map(|r| self.off_page_by_ref.get(r).cloned())
+            .collect()
+    }
+
+    fn remove_off_page(&mut self, ref_id: &str) -> Option<OffPageEntry> {
+        let removed = self.off_page_by_ref.remove(ref_id);
+        if removed.is_some() {
+            self.off_page_order.retain(|r| r != ref_id);
+        }
+        removed
+    }
+
+    fn insert_off_page(&mut self, entry: OffPageEntry) {
+        let ref_id = entry.r#ref.clone();
+        if !self.off_page_by_ref.contains_key(&ref_id) {
+            self.off_page_order.push(ref_id.clone());
+        }
+        self.off_page_by_ref.insert(ref_id, entry);
+    }
+
+    fn purge_off_page_depending_on(&mut self, revealer_id: &str, revealer_ref: &str) {
+        let to_purge: Vec<(String, String)> = self
+            .off_page_by_ref
+            .values()
+            .filter(|off| {
+                off.reveal_chain.iter().any(|link| {
+                    link.revealer_id.as_deref() == Some(revealer_id)
+                        || link.revealer_ref.as_deref() == Some(revealer_ref)
+                })
+            })
+            .map(|off| (off.id.clone(), off.r#ref.clone()))
+            .collect();
+
+        for (child_id, child_ref) in to_purge {
+            self.remove_off_page(&child_ref);
+            self.purge_off_page_depending_on(&child_id, &child_ref);
+        }
+    }
+}
+
+/// Thread-safe, clonable `Arc`-backed registry implementing the `nsh-agent/0.2` protocol.
+#[derive(Clone)]
+pub struct AgentRegistry {
+    inner: Arc<Mutex<RegistryInner>>,
+}
+
+impl Default for AgentRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for AgentRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("AgentRegistry")
+            .field("live_count", &guard.entries_by_ref.len())
+            .field("off_page_count", &guard.off_page_by_ref.len())
+            .field("subscriptions", &guard.subscriptions.len())
+            .finish()
+    }
+}
+
+/// RAII guard returned by [`AgentRegistry::register`].
+///
+/// Dropping the guard unmounts the component, either retaining an `offPage: true`
+/// entry if its immediate revealer is still alive or cascade-purging dependent
+/// `offPage` entries when a revealer tears down.
+pub struct RegistrationGuard {
+    registry: AgentRegistry,
+    token: u64,
+    r#ref: String,
+    id: String,
+    active: bool,
+}
+
+impl RegistrationGuard {
+    /// Returns the component's stable runtime `ref` (e.g. `"c1"`).
+    pub fn ref_id(&self) -> &str {
+        &self.r#ref
+    }
+
+    /// Returns the component's internal instance `id`.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Emits a state transition event for this component.
+    pub fn emit_change(
+        &self,
+        key: impl Into<String>,
+        value: Value,
+        previous: Value,
+        reason: impl Into<String>,
+        source: ChangeSource,
+    ) {
+        self.registry
+            .emit_change(&self.id, key, value, previous, reason, source);
+    }
+
+    /// Emits a state transition event using [`current_change_source`] if inside `act()`,
+    /// falling back to `default_source` otherwise.
+    pub fn emit_change_auto(
+        &self,
+        key: impl Into<String>,
+        value: Value,
+        previous: Value,
+        reason: impl Into<String>,
+        default_source: ChangeSource,
+    ) {
+        let source = current_change_source().unwrap_or(default_source);
+        self.registry
+            .emit_change(&self.id, key, value, previous, reason, source);
+    }
+
+    /// Records a commit event on this component for post-action settle verification.
+    pub fn emit_commit(&self) {
+        self.registry.emit_commit(&self.id);
+    }
+
+    /// Explicitly unregisters this component immediately.
+    pub fn unregister(mut self) {
+        if self.active {
+            self.active = false;
+            self.registry
+                .unregister_entry(self.token, &self.id, &self.r#ref);
+        }
+    }
+}
+
+impl Drop for RegistrationGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.registry
+                .unregister_entry(self.token, &self.id, &self.r#ref);
+        }
+    }
+}
+
+/// RAII guard returned by [`AgentRegistry::observe`].
+pub struct ObserveGuard {
+    registry: AgentRegistry,
+    sub_id: u64,
+    active: bool,
+}
+
+impl ObserveGuard {
+    /// Explicitly removes the subscription immediately.
+    pub fn unsubscribe(mut self) {
+        if self.active {
+            self.active = false;
+            self.registry.remove_subscription(self.sub_id);
+        }
+    }
+}
+
+impl Drop for ObserveGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.registry.remove_subscription(self.sub_id);
+        }
+    }
+}
+
+impl AgentRegistry {
+    /// Creates an empty `AgentRegistry`.
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(RegistryInner::new())),
+        }
+    }
+
+    /// Configures a registry-wide settle hook invoked after revealer expansion and after
+    /// each action in `act()` (e.g. to flush reactive effects or host layout updates).
+    pub fn set_settle_hook<F>(&self, hook: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.settle_hook = Some(Arc::new(hook));
+    }
+
+    /// Clears any previously installed registry-wide settle hook.
+    pub fn clear_settle_hook(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.settle_hook = None;
+    }
+
+    /// Registers a semantic control and returns an RAII [`RegistrationGuard`].
+    ///
+    /// If the component mounts inside a reveal chain matching a retained `offPage` entry,
+    /// it automatically reclaims that entry's prior `ref`.
+    pub fn register(&self, descriptor: ComponentDescriptor) -> RegistrationGuard {
+        let initial_label = descriptor
+            .label
+            .as_ref()
+            .and_then(|f| f())
+            .filter(|s| !s.is_empty());
+
+        let (live_snapshot, off_page_snapshot) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                inner.snapshot_live_entries(),
+                inner.snapshot_off_page_entries(),
+            )
+        };
+
+        let reveal_chain =
+            snapshot_reveal_chain(&descriptor.scope, &live_snapshot, &off_page_snapshot);
+
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let token = inner.next_token;
+        inner.next_token += 1;
+
+        let explicit_id = descriptor.id.is_some();
+        let id = descriptor.id.unwrap_or_else(|| {
+            let n = inner.next_auto_id;
+            inner.next_auto_id += 1;
+            format!("{}-{n}", descriptor.component)
+        });
+
+        let matched_ref = find_matching_off_page(
+            &inner.off_page_order,
+            &inner.off_page_by_ref,
+            &descriptor.component,
+            &id,
+            explicit_id,
+            initial_label.as_deref(),
+            descriptor.scope.section.as_deref(),
+            &reveal_chain,
+        );
+
+        let r#ref = if let Some(reclaimed) = matched_ref {
+            inner.remove_off_page(&reclaimed);
+            if !inner.entries_by_ref.contains_key(&reclaimed) {
+                reclaimed
+            } else {
+                let n = inner.next_ref_num;
+                inner.next_ref_num += 1;
+                format!("c{n}")
+            }
+        } else {
+            let n = inner.next_ref_num;
+            inner.next_ref_num += 1;
+            format!("c{n}")
+        };
+
+        let entry = Arc::new(LiveEntry {
+            token,
+            r#ref: r#ref.clone(),
+            id: id.clone(),
+            explicit_id,
+            component: descriptor.component,
+            scope: descriptor.scope,
+            label: descriptor.label,
+            state: descriptor.state,
+            actions: descriptor.actions,
+            items: descriptor.items,
+            text: descriptor.text,
+            disabled: descriptor.disabled,
+            hidden: descriptor.hidden,
+            secret: descriptor.secret,
+            closed: descriptor.closed,
+            reveals: descriptor.reveals,
+            confirm: descriptor.confirm,
+            version: descriptor.version,
+            controlled_keys: descriptor.controlled_keys,
+        });
+
+        if !inner.entries_by_ref.contains_key(&r#ref) {
+            inner.live_order.push(r#ref.clone());
+        }
+        inner
+            .entries_by_ref
+            .insert(r#ref.clone(), Arc::clone(&entry));
+        inner.entries_by_id.insert(id.clone(), entry);
+
+        RegistrationGuard {
+            registry: self.clone(),
+            token,
+            r#ref,
+            id,
+            active: true,
+        }
+    }
+
+    fn unregister_entry(&self, token: u64, id: &str, ref_id: &str) {
+        let (entry, live_snapshot, off_page_snapshot) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(existing) = inner.entries_by_ref.get(ref_id) else {
+                return;
+            };
+            if existing.token != token {
+                return;
+            }
+            let entry = inner.entries_by_ref.remove(ref_id).unwrap();
+            inner.live_order.retain(|r| r != ref_id);
+            if inner
+                .entries_by_id
+                .get(id)
+                .is_some_and(|e| e.token == token)
+            {
+                inner.entries_by_id.remove(id);
+            }
+            inner.last_commit_by_id.remove(id);
+            inner.last_change_by_id.remove(id);
+
+            (
+                entry,
+                inner.snapshot_live_entries(),
+                inner.snapshot_off_page_entries(),
+            )
+        };
+
+        // Evaluate callbacks strictly outside the lock.
+        let hidden = is_hidden(&entry);
+        let reveal_chain = snapshot_reveal_chain(&entry.scope, &live_snapshot, &off_page_snapshot);
+        let immediate_revealer = reveal_chain.last();
+        let should_retain = !hidden
+            && immediate_revealer
+                .is_some_and(|link| revealer_exists(link, &live_snapshot, &off_page_snapshot));
+
+        if should_retain {
+            let mut snap = serialize_entry(&entry);
+            snap.off_page = Some(true);
+            let raw_state = read_raw_state(&entry);
+            let off_entry = OffPageEntry {
+                r#ref: entry.r#ref.clone(),
+                id: entry.id.clone(),
+                explicit_id: entry.explicit_id,
+                component: entry.component.clone(),
+                label: read_label(&entry),
+                section: non_empty_opt(entry.scope.section.as_deref()),
+                closed: entry.closed,
+                confirm: effective_confirm(&entry),
+                disabled: is_disabled(&entry, &raw_state),
+                items: read_items(&entry),
+                reveal_chain,
+                snapshot: snap,
+            };
+
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !inner.entries_by_ref.contains_key(&off_entry.r#ref) {
+                inner.insert_off_page(off_entry);
+            }
+        } else {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.purge_off_page_depending_on(&entry.id, &entry.r#ref);
+        }
+    }
+
+    /// Emits a state transition event for the registered component with `id`.
+    ///
+    /// Hidden components never emit events; secret components have both `value`
+    /// and `previous` replaced with `"[redacted]"`.
+    pub fn emit_change(
+        &self,
+        id: &str,
+        key: impl Into<String>,
+        value: Value,
+        previous: Value,
+        reason: impl Into<String>,
+        source: ChangeSource,
+    ) {
+        let (entry, subs) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = inner.entries_by_id.get(id).cloned() else {
+                return;
+            };
+            inner.change_seq += 1;
+            let seq = inner.change_seq;
+            inner.last_change_by_id.insert(id.to_string(), seq);
+            (entry, inner.subscriptions.clone())
+        };
+
+        if is_hidden(&entry) {
+            return;
+        }
+
+        let raw_state = read_raw_state(&entry);
+        let secret = is_secret(&entry, &raw_state);
+        let change = ObservedChange {
+            r#ref: entry.r#ref.clone(),
+            component: entry.component.clone(),
+            id: entry.id.clone(),
+            label: read_label(&entry),
+            section: non_empty_opt(entry.scope.section.as_deref()),
+            key: key.into(),
+            value: redact_value(value, secret),
+            previous: redact_value(previous, secret),
+            reason: reason.into(),
+            source,
+        };
+
+        for sub in subs {
+            if matches_observe_options(&change, &sub.options) {
+                (sub.listener)(&change);
+            }
+        }
+    }
+
+    /// Records a commit event on component `id` for settle verification.
+    pub fn emit_commit(&self, id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.entries_by_id.contains_key(id) {
+            inner.commit_seq += 1;
+            let seq = inner.commit_seq;
+            inner.last_commit_by_id.insert(id.to_string(), seq);
+        }
+    }
+
+    /// Subscribes to [`ObservedChange`] transitions matching `options`.
+    ///
+    /// Dropping the returned [`ObserveGuard`] automatically unsubscribes.
+    pub fn observe<F>(&self, listener: F, options: ObserveOptions) -> ObserveGuard
+    where
+        F: Fn(&ObservedChange) + Send + Sync + 'static,
+    {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let sub_id = inner.next_sub_id;
+        inner.next_sub_id += 1;
+        inner.subscriptions.push(ObserveSubscription {
+            id: sub_id,
+            options,
+            listener: Arc::new(listener),
+        });
+        ObserveGuard {
+            registry: self.clone(),
+            sub_id,
+            active: true,
+        }
+    }
+
+    fn remove_subscription(&self, sub_id: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.subscriptions.retain(|sub| sub.id != sub_id);
+    }
+
+    /// Returns a semantic snapshot of all visible live (and optionally `offPage`) controls.
+    pub fn snapshot(&self, options: &AgentSnapshotOptions) -> Vec<AgentComponent> {
+        let include_off_page = options.include_off_page_or_default();
+        let (live_entries, off_page_entries) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                inner.snapshot_live_entries(),
+                if include_off_page {
+                    inner.snapshot_off_page_entries()
+                } else {
+                    Vec::new()
+                },
+            )
+        };
+
+        let sec_needle = options
+            .section
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+
+        let mut list = Vec::new();
+        for entry in live_entries {
+            if is_hidden(&entry) {
+                continue;
+            }
+            if let Some(needle) = &sec_needle {
+                let matches = entry
+                    .scope
+                    .section
+                    .as_deref()
+                    .is_some_and(|s| s.to_lowercase().contains(needle));
+                if !matches {
+                    continue;
+                }
+            }
+            list.push(serialize_entry(&entry));
+        }
+
+        for off in off_page_entries {
+            if let Some(needle) = &sec_needle {
+                let matches = off
+                    .section
+                    .as_deref()
+                    .is_some_and(|s| s.to_lowercase().contains(needle));
+                if !matches {
+                    continue;
+                }
+            }
+            list.push(off.snapshot);
+        }
+
+        list
+    }
+
+    /// Queries registered components or performs uncapped item search when `options.within` is set.
+    pub fn query(&self, options: &AgentQueryOptions) -> AgentQueryResult {
+        if let Some(within) = options.within.as_deref().filter(|s| !s.is_empty()) {
+            let include_off_page = options.include_off_page_or_default();
+            let (live_entries, off_page_entries) = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    inner.snapshot_live_entries(),
+                    if include_off_page {
+                        inner.snapshot_off_page_entries()
+                    } else {
+                        Vec::new()
+                    },
+                )
+            };
+
+            let needle = options
+                .text
+                .as_deref()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty());
+
+            if let Some(live) = find_live_entry(&live_entries, within) {
+                let items = read_items(&live).unwrap_or_default();
+                let filtered = filter_items(items, needle.as_deref());
+                return AgentQueryResult {
+                    components: vec![serialize_entry(&live)],
+                    items: Some(filtered),
+                };
+            }
+
+            if include_off_page && let Some(off) = find_off_page_entry(&off_page_entries, within) {
+                let items = off.items.clone().unwrap_or_default();
+                let filtered = filter_items(items, needle.as_deref());
+                return AgentQueryResult {
+                    components: vec![off.snapshot.clone()],
+                    items: Some(filtered),
+                };
+            }
+
+            return AgentQueryResult {
+                components: Vec::new(),
+                items: Some(Vec::new()),
+            };
+        }
+
+        let text = options
+            .text
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let comp = options
+            .component
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let sec = options
+            .section
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let components = self
+            .snapshot(&AgentSnapshotOptions {
+                section: None,
+                include_off_page: options.include_off_page,
+            })
+            .into_iter()
+            .filter(|c| {
+                if let Some(comp_needle) = &comp
+                    && c.component.to_lowercase() != *comp_needle
+                {
+                    return false;
+                }
+                if let Some(sec_needle) = &sec {
+                    let matches = c
+                        .section
+                        .as_deref()
+                        .is_some_and(|s| s.to_lowercase().contains(sec_needle));
+                    if !matches {
+                        return false;
+                    }
+                }
+                if let Some(text_needle) = &text {
+                    let mut parts: Vec<&str> = vec![
+                        &c.r#ref,
+                        &c.component,
+                        c.label.as_deref().unwrap_or(""),
+                        c.section.as_deref().unwrap_or(""),
+                    ];
+                    if let Some(lines) = &c.text {
+                        for line in lines {
+                            parts.push(line.as_str());
+                        }
+                    }
+                    let hay = parts.join(" ").to_lowercase();
+                    if !hay.contains(text_needle) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        AgentQueryResult {
+            components,
+            items: None,
+        }
+    }
+
+    /// Executes semantic action steps sequentially with guardrails, synonyms,
+    /// automatic `offPage`/`reveals` expansion, and post-action settle verification.
+    pub fn act(
+        &self,
+        steps: &[AgentStep],
+        allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
+    ) -> Vec<AgentStepResult> {
+        self.act_with_options(
+            steps,
+            ActOptions {
+                allow,
+                settle: None,
+            },
+        )
+    }
+
+    /// Executes semantic action steps sequentially with custom [`ActOptions`] (including
+    /// an optional per-call `settle` hook).
+    pub fn act_with_options(
+        &self,
+        steps: &[AgentStep],
+        options: ActOptions<'_>,
+    ) -> Vec<AgentStepResult> {
+        let mut results = Vec::with_capacity(steps.len());
+
+        for step in steps {
+            let result = self.execute_step(step, &options);
+            results.push(result);
+        }
+
+        results
+    }
+
+    fn run_settle(&self, options: &ActOptions<'_>) {
+        if let Some(settle) = options.settle {
+            settle();
+        }
+        let registry_hook = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.settle_hook.clone()
+        };
+        if let Some(hook) = registry_hook {
+            hook();
+        }
+    }
+
+    fn execute_step(&self, step: &AgentStep, options: &ActOptions<'_>) -> AgentStepResult {
+        let (live_entries, off_page_entries) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                inner.snapshot_live_entries(),
+                inner.snapshot_off_page_entries(),
+            )
+        };
+
+        let mut live_entry = find_live_entry(&live_entries, &step.r#ref);
+        let off_page_entry = if live_entry.is_none() {
+            find_off_page_entry(&off_page_entries, &step.r#ref).cloned()
+        } else {
+            None
+        };
+
+        if live_entry.is_none() && off_page_entry.is_none() {
+            return AgentStepResult::failure(&step.r#ref, &step.action, AgentErrorCode::NotFound);
+        }
+
+        // Stage 2: Extract target metadata and check disabled.
+        let (
+            target_ref,
+            target_component,
+            target_label,
+            target_section,
+            target_confirm,
+            target_disabled,
+            available_actions,
+            current_state,
+            target_items,
+            target_closed,
+        ) = if let Some(entry) = &live_entry {
+            let raw_state = read_raw_state(entry);
+            let disabled = is_disabled(entry, &raw_state);
+            let actions = if disabled {
+                Vec::new()
+            } else {
+                list_actions(entry)
+            };
+            (
+                entry.r#ref.clone(),
+                entry.component.clone(),
+                read_label(entry),
+                non_empty_opt(entry.scope.section.as_deref()),
+                effective_confirm(entry),
+                disabled,
+                actions,
+                raw_state,
+                read_items(entry),
+                entry.closed,
+            )
+        } else {
+            let off = off_page_entry.as_ref().unwrap();
+            (
+                off.r#ref.clone(),
+                off.component.clone(),
+                off.label.clone(),
+                off.section.clone(),
+                off.confirm.clone(),
+                off.disabled,
+                off.snapshot.actions.clone(),
+                off.snapshot.state.clone(),
+                off.items.clone(),
+                off.closed,
+            )
+        };
+
+        if target_disabled {
+            return AgentStepResult::failure(&target_ref, &step.action, AgentErrorCode::Disabled);
+        }
+
+        // Stage 3: Action & synonym resolution.
+        let mut resolved = match resolve_action_synonym(
+            &step.action,
+            &step.args,
+            &available_actions,
+            &current_state,
+        ) {
+            Some(r) => r,
+            None => {
+                return AgentStepResult::failure(
+                    &target_ref,
+                    &step.action,
+                    AgentErrorCode::UnsupportedAction,
+                );
+            }
+        };
+
+        // Stage 4: Closed-option validation.
+        if let Some(err) = validate_closed_item(
+            target_closed,
+            target_items.as_deref(),
+            &resolved.action,
+            &resolved.args,
+        ) {
+            return AgentStepResult::failure(&target_ref, &step.action, err);
+        }
+
+        let mut auth_args = resolved.args.clone();
+        if target_closed
+            && (resolved.action == "setValue" || resolved.action == "select")
+            && let Some(canonical) =
+                resolve_closed_item_value(target_items.as_deref(), auth_args.first())
+            && !auth_args.is_empty()
+        {
+            auth_args[0] = Value::String(canonical);
+        }
+
+        // Stage 5: Authorization (BEFORE expanding revealers!).
+        let auth_req = AgentActionRequest {
+            r#ref: target_ref.clone(),
+            component: target_component,
+            label: target_label,
+            section: target_section,
+            action: resolved.action.clone(),
+            args: auth_args,
+            confirm: target_confirm,
+        };
+        if let Err(err) = authorize_action(&auth_req, options.allow) {
+            return AgentStepResult::failure(&target_ref, &step.action, err);
+        }
+
+        // Stage 6: Auto-expand offPage revealer chain outermost -> innermost.
+        if live_entry.is_none()
+            && let Some(off) = &off_page_entry
+        {
+            if !self.expand_reveal_chain(&off.reveal_chain, options) {
+                return AgentStepResult::failure(
+                    &off.r#ref,
+                    &step.action,
+                    AgentErrorCode::NotFound,
+                );
+            }
+
+            // Re-resolve live entry (reclaimed ref first, then identity + reveal chain fallback).
+            let (fresh_live, fresh_off) = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    inner.snapshot_live_entries(),
+                    inner.snapshot_off_page_entries(),
+                )
+            };
+
+            let mut re_resolved = fresh_live
+                .iter()
+                .find(|e| e.r#ref == off.r#ref && !is_hidden(e))
+                .cloned();
+
+            if re_resolved.is_none() {
+                for candidate in &fresh_live {
+                    if is_hidden(candidate) || candidate.component != off.component {
+                        continue;
+                    }
+                    let cand_label = read_label(candidate);
+                    let cand_section = non_empty_opt(candidate.scope.section.as_deref());
+                    if cand_label == off.label && cand_section == off.section {
+                        let cand_chain =
+                            snapshot_reveal_chain(&candidate.scope, &fresh_live, &fresh_off);
+                        if same_reveal_chain(&cand_chain, &off.reveal_chain) {
+                            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            inner.remove_off_page(&off.r#ref);
+                            re_resolved = Some(Arc::clone(candidate));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let Some(mounted) = re_resolved else {
+                return AgentStepResult::failure(
+                    &off.r#ref,
+                    &step.action,
+                    AgentErrorCode::NotFound,
+                );
+            };
+
+            let live_state = read_raw_state(&mounted);
+            if is_disabled(&mounted, &live_state) {
+                return AgentStepResult::failure(
+                    &mounted.r#ref,
+                    &step.action,
+                    AgentErrorCode::Disabled,
+                );
+            }
+
+            // Re-resolve against live state (e.g. `toggle` flips actual live boolean state).
+            let live_actions = list_actions(&mounted);
+            resolved = match resolve_action_synonym(
+                &step.action,
+                &step.args,
+                &live_actions,
+                &live_state,
+            ) {
+                Some(r) => r,
+                None => {
+                    return AgentStepResult::failure(
+                        &mounted.r#ref,
+                        &step.action,
+                        AgentErrorCode::UnsupportedAction,
+                    );
+                }
+            };
+
+            live_entry = Some(mounted);
+        }
+
+        let entry = live_entry.unwrap();
+        let live_items = read_items(&entry);
+        let mut final_args = resolved.args.clone();
+        if entry.closed
+            && (resolved.action == "setValue" || resolved.action == "select")
+            && let Some(canonical) =
+                resolve_closed_item_value(live_items.as_deref(), final_args.first())
+            && !final_args.is_empty()
+        {
+            final_args[0] = Value::String(canonical);
+        }
+
+        // Stage 7: Capture pre-action state and invoke under source = "agent".
+        let before_state = read_raw_state(&entry);
+        let before_version = entry.version.as_ref().map(|f| f());
+        let (before_commit, before_change) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                inner.last_commit_by_id.get(&entry.id).copied().unwrap_or(0),
+                inner.last_change_by_id.get(&entry.id).copied().unwrap_or(0),
+            )
+        };
+
+        let mutation = infer_state_mutation(&resolved.action, &final_args, &before_state, &entry);
+
+        let handler = entry
+            .actions
+            .iter()
+            .find(|(name, _)| name == &resolved.action)
+            .map(|(_, h)| Arc::clone(h));
+
+        let Some(handler) = handler else {
+            return AgentStepResult::failure(
+                &entry.r#ref,
+                &step.action,
+                AgentErrorCode::UnsupportedAction,
+            );
+        };
+
+        let outcome = with_source(ChangeSource::Agent, || handler(&final_args));
+
+        let mut ok = true;
+        let mut error = None;
+        match outcome {
+            ActionOutcome::Ok => {}
+            ActionOutcome::Canceled => {
+                ok = false;
+                error = Some(AgentErrorCode::Canceled);
+            }
+            ActionOutcome::Error(msg) => {
+                ok = false;
+                error = Some(AgentErrorCode::Other(msg));
+            }
+        }
+
+        // Stage 8: Settle & verify.
+        if ok {
+            self.run_settle(options);
+
+            if mutation.verifiable && !mutation.is_idempotent {
+                let (still_mounted, after_commit, after_change) = {
+                    let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let mounted = inner
+                        .entries_by_id
+                        .get(&entry.id)
+                        .is_some_and(|e| e.token == entry.token);
+                    let commit = inner.last_commit_by_id.get(&entry.id).copied().unwrap_or(0);
+                    let change = inner.last_change_by_id.get(&entry.id).copied().unwrap_or(0);
+                    (mounted, commit, change)
+                };
+
+                if still_mounted {
+                    let after_state = read_raw_state(&entry);
+                    let after_version = entry.version.as_ref().map(|f| f());
+                    let state_changed =
+                        after_state != before_state || after_version != before_version;
+                    let is_controlled = mutation
+                        .key
+                        .as_deref()
+                        .is_some_and(|k| entry.controlled_keys.iter().any(|ck| ck == k));
+                    let took = if is_controlled {
+                        state_changed
+                    } else {
+                        state_changed
+                            || after_commit != before_commit
+                            || after_change != before_change
+                    };
+                    if !took {
+                        ok = false;
+                        error = Some(AgentErrorCode::DidNotTake);
+                    }
+                }
+            }
+        }
+
+        AgentStepResult {
+            ok,
+            r#ref: entry.r#ref.clone(),
+            action: step.action.clone(),
+            error,
+        }
+    }
+
+    fn expand_reveal_chain(&self, chain: &[ResolvedRevealLink], options: &ActOptions<'_>) -> bool {
+        for link in chain {
+            let live_entries = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.snapshot_live_entries()
+            };
+
+            let Some(revealer) = resolve_revealer_live(
+                &live_entries,
+                link.revealer_target.as_deref(),
+                link.revealer_id.as_deref(),
+                link.revealer_ref.as_deref(),
+            ) else {
+                return false;
+            };
+
+            let current_state = read_raw_state(&revealer);
+            if is_disabled(&revealer, &current_state) {
+                return false;
+            }
+
+            let reveal_action = link
+                .action
+                .as_deref()
+                .unwrap_or(if link.value.is_boolean() {
+                    "setOpen"
+                } else {
+                    "setValue"
+                });
+
+            let available = list_actions(&revealer);
+            let Some(resolved) = resolve_action_synonym(
+                reveal_action,
+                std::slice::from_ref(&link.value),
+                &available,
+                &current_state,
+            ) else {
+                return false;
+            };
+
+            let state_key = match resolved.action.as_str() {
+                "setOpen" => Some("open"),
+                "setValue" => Some("value"),
+                _ => None,
+            };
+            let already_revealed = state_key.is_some_and(|k| {
+                current_state.contains_key(k) && current_state.get(k) == resolved.args.first()
+            });
+
+            if !already_revealed {
+                let Some(handler) = revealer
+                    .actions
+                    .iter()
+                    .find(|(name, _)| name == &resolved.action)
+                    .map(|(_, h)| Arc::clone(h))
+                else {
+                    return false;
+                };
+
+                let outcome = with_source(ChangeSource::Agent, || handler(&resolved.args));
+                if !matches!(outcome, ActionOutcome::Ok) {
+                    return false;
+                }
+                self.run_settle(options);
+            }
+        }
+        true
+    }
+}
+
+fn non_empty_opt(s: Option<&str>) -> Option<String> {
+    s.filter(|v| !v.is_empty()).map(str::to_string)
+}
+
+fn read_label(entry: &LiveEntry) -> Option<String> {
+    entry
+        .label
+        .as_ref()
+        .and_then(|f| f())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_raw_state(entry: &LiveEntry) -> BTreeMap<String, Value> {
+    (entry.state)()
+}
+
+fn read_items(entry: &LiveEntry) -> Option<Vec<AgentItem>> {
+    entry.items.as_ref().map(|f| f())
+}
+
+fn is_hidden(entry: &LiveEntry) -> bool {
+    if entry.scope.hidden.unwrap_or(false) {
+        return true;
+    }
+    if entry.hidden.as_ref().is_some_and(|f| f()) {
+        return true;
+    }
+    false
+}
+
+fn is_secret(entry: &LiveEntry, raw_state: &BTreeMap<String, Value>) -> bool {
+    entry.secret
+        || entry.scope.secret.unwrap_or(false)
+        || raw_state.get("masked") == Some(&Value::Bool(true))
+}
+
+fn is_disabled(entry: &LiveEntry, raw_state: &BTreeMap<String, Value>) -> bool {
+    if let Some(f) = &entry.disabled {
+        return f();
+    }
+    raw_state.get("disabled") == Some(&Value::Bool(true))
+}
+
+fn effective_confirm(entry: &LiveEntry) -> Option<String> {
+    non_empty_opt(entry.confirm.as_deref())
+        .or_else(|| non_empty_opt(entry.scope.confirm.as_deref()))
+}
+
+fn list_actions(entry: &LiveEntry) -> Vec<String> {
+    entry.actions.iter().map(|(name, _)| name.clone()).collect()
+}
+
+fn is_reserved_component_field(key: &str) -> bool {
+    matches!(
+        key,
+        "ref"
+            | "component"
+            | "label"
+            | "section"
+            | "confirm"
+            | "offPage"
+            | "reveals"
+            | "items"
+            | "more"
+            | "text"
+            | "actions"
+    )
+}
+
+fn serialize_entry(entry: &LiveEntry) -> AgentComponent {
+    let raw_state = read_raw_state(entry);
+    let secret = is_secret(entry, &raw_state);
+    let disabled = is_disabled(entry, &raw_state);
+    let label = read_label(entry);
+    let raw_items = read_items(entry);
+
+    let actions = if disabled {
+        Vec::new()
+    } else {
+        list_actions(entry)
+    };
+
+    let mut state_out = BTreeMap::new();
+    let mut state_text: Option<Vec<String>> = None;
+
+    for (k, v) in raw_state {
+        if k == "text" {
+            if let Value::Array(arr) = v {
+                let lines: Vec<String> = arr
+                    .into_iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect();
+                if !lines.is_empty() {
+                    state_text = Some(lines);
+                }
+            }
+            continue;
+        }
+        if is_reserved_component_field(&k) {
+            continue;
+        }
+        let val = if is_redacted_field(&k) {
+            redact_value(v, secret)
+        } else {
+            v
+        };
+        state_out.insert(k, val);
+    }
+
+    if disabled && !state_out.contains_key("disabled") {
+        state_out.insert("disabled".to_string(), Value::Bool(true));
+    }
+
+    let raw_text = entry
+        .text
+        .as_ref()
+        .map(|f| f())
+        .filter(|lines| !lines.is_empty())
+        .or(state_text);
+
+    let text = raw_text.map(|lines| {
+        if secret {
+            vec![REDACTED.to_string()]
+        } else {
+            lines
+        }
+    });
+
+    let (items, more) = match raw_items {
+        Some(list) if !list.is_empty() => {
+            if list.len() > MAX_SNAPSHOT_ITEMS {
+                let extra = list.len() - MAX_SNAPSHOT_ITEMS;
+                (
+                    Some(list.into_iter().take(MAX_SNAPSHOT_ITEMS).collect()),
+                    Some(extra),
+                )
+            } else {
+                (Some(list), None)
+            }
+        }
+        _ => (None, None),
+    };
+
+    AgentComponent {
+        r#ref: entry.r#ref.clone(),
+        component: entry.component.clone(),
+        label,
+        section: non_empty_opt(entry.scope.section.as_deref()),
+        confirm: effective_confirm(entry),
+        off_page: None,
+        reveals: if entry.reveals { Some(true) } else { None },
+        items,
+        more,
+        text,
+        actions,
+        state: state_out,
+    }
+}
+
+fn find_live_entry(live_entries: &[Arc<LiveEntry>], ref_or_label: &str) -> Option<Arc<LiveEntry>> {
+    if let Some(by_ref) = live_entries
+        .iter()
+        .find(|e| e.r#ref == ref_or_label && !is_hidden(e))
+    {
+        return Some(Arc::clone(by_ref));
+    }
+
+    let needle = ref_or_label.trim().to_lowercase();
+    for entry in live_entries {
+        if is_hidden(entry) {
+            continue;
+        }
+        if let Some(label) = read_label(entry)
+            && label.trim().to_lowercase() == needle
+        {
+            return Some(Arc::clone(entry));
+        }
+    }
+    None
+}
+
+fn find_off_page_entry<'a>(
+    off_page_entries: &'a [OffPageEntry],
+    ref_or_label: &str,
+) -> Option<&'a OffPageEntry> {
+    if let Some(by_ref) = off_page_entries.iter().find(|e| e.r#ref == ref_or_label) {
+        return Some(by_ref);
+    }
+
+    let needle = ref_or_label.trim().to_lowercase();
+    off_page_entries.iter().find(|e| {
+        e.label
+            .as_deref()
+            .is_some_and(|l| l.trim().to_lowercase() == needle)
+    })
+}
+
+fn resolve_revealer_live(
+    live_entries: &[Arc<LiveEntry>],
+    target: Option<&str>,
+    revealer_id: Option<&str>,
+    revealer_ref: Option<&str>,
+) -> Option<Arc<LiveEntry>> {
+    if let Some(id) = revealer_id
+        && let Some(e) = live_entries.iter().find(|e| e.id == id && !is_hidden(e))
+    {
+        return Some(Arc::clone(e));
+    }
+    if let Some(r) = revealer_ref
+        && let Some(e) = live_entries.iter().find(|e| e.r#ref == r && !is_hidden(e))
+    {
+        return Some(Arc::clone(e));
+    }
+    if let Some(t) = target {
+        if let Some(e) = live_entries.iter().find(|e| e.r#ref == t && !is_hidden(e)) {
+            return Some(Arc::clone(e));
+        }
+        if let Some(e) = live_entries.iter().find(|e| e.id == t && !is_hidden(e)) {
+            return Some(Arc::clone(e));
+        }
+        let needle = t.trim().to_lowercase();
+        for e in live_entries {
+            if is_hidden(e) {
+                continue;
+            }
+            if let Some(label) = read_label(e)
+                && label.trim().to_lowercase() == needle
+            {
+                return Some(Arc::clone(e));
+            }
+        }
+    }
+    None
+}
+
+fn revealer_exists(
+    link: &ResolvedRevealLink,
+    live_entries: &[Arc<LiveEntry>],
+    off_page_entries: &[OffPageEntry],
+) -> bool {
+    if resolve_revealer_live(
+        live_entries,
+        link.revealer_target.as_deref(),
+        link.revealer_id.as_deref(),
+        link.revealer_ref.as_deref(),
+    )
+    .is_some()
+    {
+        return true;
+    }
+
+    for off in off_page_entries {
+        if link.revealer_ref.as_deref() == Some(off.r#ref.as_str()) {
+            return true;
+        }
+        if link.revealer_id.as_deref() == Some(off.id.as_str()) {
+            return true;
+        }
+        if let Some(target) = link.revealer_target.as_deref() {
+            if off.r#ref == target || off.id == target {
+                return true;
+            }
+            if off
+                .label
+                .as_deref()
+                .is_some_and(|l| l.trim().to_lowercase() == target.trim().to_lowercase())
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn snapshot_reveal_chain(
+    scope: &AgentScopeMeta,
+    live_entries: &[Arc<LiveEntry>],
+    off_page_entries: &[OffPageEntry],
+) -> Vec<ResolvedRevealLink> {
+    scope
+        .normalized_reveals()
+        .into_iter()
+        .map(|binding| {
+            if let Some(live) =
+                resolve_revealer_live(live_entries, Some(&binding.revealer), None, None)
+            {
+                return ResolvedRevealLink {
+                    revealer_ref: Some(live.r#ref.clone()),
+                    revealer_id: Some(live.id.clone()),
+                    revealer_target: Some(binding.revealer),
+                    value: binding.value,
+                    action: binding.action,
+                };
+            }
+            let target_lower = binding.revealer.trim().to_lowercase();
+            if let Some(off) = off_page_entries.iter().find(|off| {
+                off.r#ref == binding.revealer
+                    || off.id == binding.revealer
+                    || off
+                        .label
+                        .as_deref()
+                        .is_some_and(|l| l.trim().to_lowercase() == target_lower)
+            }) {
+                return ResolvedRevealLink {
+                    revealer_ref: Some(off.r#ref.clone()),
+                    revealer_id: Some(off.id.clone()),
+                    revealer_target: Some(binding.revealer),
+                    value: binding.value,
+                    action: binding.action,
+                };
+            }
+            ResolvedRevealLink {
+                revealer_ref: None,
+                revealer_id: None,
+                revealer_target: Some(binding.revealer),
+                value: binding.value,
+                action: binding.action,
+            }
+        })
+        .collect()
+}
+
+fn same_reveal_link(a: &ResolvedRevealLink, b: &ResolvedRevealLink) -> bool {
+    if a.value != b.value {
+        return false;
+    }
+    if let (Some(ar), Some(br)) = (&a.revealer_ref, &b.revealer_ref) {
+        return ar == br;
+    }
+    if let (Some(ai), Some(bi)) = (&a.revealer_id, &b.revealer_id) {
+        return ai == bi;
+    }
+    if let (Some(at), Some(bt)) = (&a.revealer_target, &b.revealer_target) {
+        return at.trim().to_lowercase() == bt.trim().to_lowercase();
+    }
+    false
+}
+
+fn same_reveal_chain(a: &[ResolvedRevealLink], b: &[ResolvedRevealLink]) -> bool {
+    if a.is_empty() || a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(x, y)| same_reveal_link(x, y))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_matching_off_page(
+    off_page_order: &[String],
+    off_page_by_ref: &HashMap<String, OffPageEntry>,
+    component: &str,
+    id: &str,
+    explicit_id: bool,
+    label: Option<&str>,
+    section: Option<&str>,
+    reveal_chain: &[ResolvedRevealLink],
+) -> Option<String> {
+    if reveal_chain.is_empty() || off_page_by_ref.is_empty() {
+        return None;
+    }
+
+    for r in off_page_order {
+        let Some(off) = off_page_by_ref.get(r) else {
+            continue;
+        };
+        if off.component != component {
+            continue;
+        }
+        if !same_reveal_chain(&off.reveal_chain, reveal_chain) {
+            continue;
+        }
+        if explicit_id && off.explicit_id && off.id == id {
+            return Some(off.r#ref.clone());
+        }
+        if off.label.as_deref().unwrap_or("") == label.unwrap_or("")
+            && off.section.as_deref().unwrap_or("") == section.unwrap_or("")
+        {
+            return Some(off.r#ref.clone());
+        }
+    }
+    None
+}
+
+fn filter_items(items: Vec<AgentItem>, needle: Option<&str>) -> Vec<AgentItem> {
+    match needle {
+        Some(n) => items
+            .into_iter()
+            .filter(|item| {
+                item.label.to_lowercase().contains(n) || item.value.to_lowercase().contains(n)
+            })
+            .collect(),
+        None => items,
+    }
+}
+
+fn matches_observe_options(change: &ObservedChange, opts: &ObserveOptions) -> bool {
+    if let Some(ref_filter) = opts.r#ref.as_deref().filter(|s| !s.is_empty())
+        && change.r#ref != ref_filter
+    {
+        return false;
+    }
+    if let Some(comp_filter) = opts.component.as_deref().filter(|s| !s.is_empty())
+        && change.component.to_lowercase() != comp_filter.trim().to_lowercase()
+    {
+        return false;
+    }
+    if let Some(sec_filter) = opts.section.as_deref().filter(|s| !s.is_empty()) {
+        let needle = sec_filter.trim().to_lowercase();
+        let matches = change
+            .section
+            .as_deref()
+            .is_some_and(|s| s.to_lowercase().contains(&needle));
+        if !matches {
+            return false;
+        }
+    }
+    true
+}
+
+struct MutationCheck {
+    verifiable: bool,
+    key: Option<String>,
+    is_idempotent: bool,
+}
+
+fn extract_setter_key(action: &str) -> Option<String> {
+    let rest = action.strip_prefix("set")?;
+    let mut chars = rest.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_uppercase() {
+        return None;
+    }
+    let mut key = String::with_capacity(rest.len());
+    key.push(first.to_ascii_lowercase());
+    key.push_str(chars.as_str());
+    Some(key)
+}
+
+fn infer_state_mutation(
+    resolved_action: &str,
+    final_args: &[Value],
+    before_state: &BTreeMap<String, Value>,
+    entry: &LiveEntry,
+) -> MutationCheck {
+    if let Some(key) = extract_setter_key(resolved_action) {
+        let is_tracked =
+            before_state.contains_key(&key) || entry.controlled_keys.iter().any(|ck| ck == &key);
+        if is_tracked {
+            let is_idempotent =
+                before_state.contains_key(&key) && before_state.get(&key) == final_args.first();
+            return MutationCheck {
+                verifiable: true,
+                key: Some(key),
+                is_idempotent,
+            };
+        }
+    }
+
+    if resolved_action == "select" && before_state.contains_key("value") {
+        return MutationCheck {
+            verifiable: true,
+            key: Some("value".to_string()),
+            is_idempotent: before_state.get("value") == final_args.first(),
+        };
+    }
+
+    if matches!(resolved_action, "open" | "show") && before_state.contains_key("open") {
+        return MutationCheck {
+            verifiable: true,
+            key: Some("open".to_string()),
+            is_idempotent: before_state.get("open") == Some(&Value::Bool(true)),
+        };
+    }
+
+    if matches!(resolved_action, "close" | "hide") && before_state.contains_key("open") {
+        return MutationCheck {
+            verifiable: true,
+            key: Some("open".to_string()),
+            is_idempotent: before_state.get("open") == Some(&Value::Bool(false)),
+        };
+    }
+
+    if resolved_action == "toggle" {
+        let key = if before_state.contains_key("open") {
+            Some("open")
+        } else if before_state.contains_key("checked") {
+            Some("checked")
+        } else if before_state.contains_key("pressed") {
+            Some("pressed")
+        } else {
+            None
+        };
+        if let Some(k) = key {
+            return MutationCheck {
+                verifiable: true,
+                key: Some(k.to_string()),
+                is_idempotent: false,
+            };
+        }
+    }
+
+    if resolved_action == "clear" {
+        let key = if before_state.contains_key("value") {
+            Some("value")
+        } else if before_state.contains_key("query") {
+            Some("query")
+        } else if before_state.contains_key("values") {
+            Some("values")
+        } else {
+            None
+        };
+        if let Some(k) = key {
+            let is_idempotent = match before_state.get(k) {
+                Some(Value::String(s)) => s.is_empty(),
+                Some(Value::Null) => true,
+                Some(Value::Array(arr)) => arr.is_empty(),
+                _ => false,
+            };
+            return MutationCheck {
+                verifiable: true,
+                key: Some(k.to_string()),
+                is_idempotent,
+            };
+        }
+    }
+
+    if resolved_action == "reorder" && before_state.contains_key("order") {
+        return MutationCheck {
+            verifiable: true,
+            key: Some("order".to_string()),
+            is_idempotent: before_state.get("order") == final_args.first(),
+        };
+    }
+
+    if matches!(resolved_action, "move" | "moveUp" | "moveDown")
+        && let Some(Value::Array(order)) = before_state.get("order")
+    {
+        let idx = final_args
+            .first()
+            .and_then(|target| order.iter().position(|item| item == target));
+        let is_idempotent = match (resolved_action, idx) {
+            ("move", Some(i)) => final_args
+                .get(1)
+                .and_then(Value::as_u64)
+                .is_some_and(|dest| dest as usize == i),
+            ("moveUp", Some(0)) => true,
+            ("moveDown", Some(i)) => i + 1 == order.len(),
+            _ => false,
+        };
+        return MutationCheck {
+            verifiable: true,
+            key: Some("order".to_string()),
+            is_idempotent,
+        };
+    }
+
+    MutationCheck {
+        verifiable: false,
+        key: None,
+        is_idempotent: false,
+    }
+}

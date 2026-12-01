@@ -53,4 +53,15 @@ description: Compose headless cross-platform NSH UI behaviors (`nsh-ui-sdk`), `d
 ### 4. Verify contracts & protocol conformance
 
 - Use `checkPattern` from `nsh-ui-sdk/testing` to validate roving focus single tab-stop, disabled item skip, Escape dismissal, and `selects` O(1) notification isolation.
-- Keep TSX and future Rust (`crates/nsh-ui-agent`) implementations aligned against `spec/agent-protocol.md` and the golden JSON vectors in `spec/fixtures/`.
+- Keep TSX and Rust (`crates/nsh-ui-agent`) implementations aligned against `spec/agent-protocol.md` and the golden JSON vectors in `spec/fixtures/`.
+
+## Rust Crates (`crates/` — Dual-Stack Native NSH)
+
+Pure-Rust NSH apps (`nsh-core 0.7.2`) use the isolated workspace at `crates/Cargo.toml` (the repo root stays pure TSX `nshm` with no root `Cargo.toml`):
+
+- **`nsh-ui-agent`** (UI-free): `nsh-agent/0.2` wire types, `AgentRegistry`, RAII `RegistrationGuard` (`offPage`/`reveals`, ref reclamation, fail-closed `confirm`, synonyms, `observe()`), `ipc-unix` (`0o600` NDJSON Unix socket), and optional `mcp` tool schemas.
+- **`nsh-ui-behaviors`** (UI-free): composable `SelectionModel`, `Typeahead`, `Reorder`, `PopupState`/`LayerStack`, and `UndoStack` state machines.
+- **`nsh-ui-nsh`** (`nsh-core 0.7.2` integration):
+  - Ambient context: `provide_agent_registry(registry)` / `use_agent_registry()`, `provide_agent_scope(scope)` / `with_agent_scope(AgentScope::section("..."), || ...)` (joining nested sections with `" > "` and inheriting `secret`/`hidden`/`confirm`/`reveal`).
+  - Zero-teardown registration: `register_control(descriptor)` and `register_signal_control(SignalControl::new(kind, key, sig))` bind `RegistrationGuard` to `nsh-core` `Owner` `cleanup` and automatically emit `ObservedChange` on signal updates.
+  - Native `RovingFocus`: uses `nsh_core::element::watch_order` and `ElementRef::focus()` to track real shadow-tree order across nested/reordered children with single tab-stop, disabled skip, looping, RTL, and automatic/manual activation.
