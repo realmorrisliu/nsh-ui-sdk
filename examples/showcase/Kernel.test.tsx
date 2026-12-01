@@ -1,0 +1,811 @@
+import { expect, test } from "nsh/test";
+import {
+  createChange,
+  createController,
+  createStore,
+  defineFeature,
+  definePrimitive,
+  selects,
+  subscribePart,
+  withSource,
+} from "nsh-ui-sdk";
+import {
+  REDACTED,
+  captureScopeFor,
+  createAgent,
+  resolveActionSynonym,
+} from "nsh-ui-sdk/agent";
+import {
+  arrayMove,
+  computeDragDelta,
+  createLayerStack,
+  createPopup,
+  createReorder,
+  createSelection,
+  createTypeahead,
+} from "nsh-ui-sdk/behaviors";
+import { observe, type ObservedChange } from "nsh-ui-sdk/observe";
+import { combobox, sortableList, tabs } from "nsh-ui-sdk/primitives";
+import {
+  assertPattern,
+  checkPattern,
+  createKeyEvent,
+  createMockViewRef,
+  createPanEvent,
+} from "nsh-ui-sdk/testing";
+import actSynonymsFixture from "../../spec/fixtures/act-synonyms.json";
+import guardrailsFixture from "../../spec/fixtures/guardrails.json";
+import ipcWireFixture from "../../spec/fixtures/ipc-wire.json";
+import offpageRevealsFixture from "../../spec/fixtures/offpage-reveals.json";
+import snapshotBasicFixture from "../../spec/fixtures/snapshot-basic.json";
+
+test("kernel store + subscribePart O(1) selects notifies only affected parts (a, b) and 0 for c", () => {
+  const store = createStore({ highlighted: "a", unrelated: 0 }, ["highlighted"]);
+  let hitsA = 0;
+  let hitsB = 0;
+  let hitsC = 0;
+
+  const partA = {
+    slot: "item",
+    key: "a",
+    mapKey: "item:a",
+    id: "list-1",
+    api: {},
+    store,
+    props: { value: "a" },
+    ref: undefined,
+  };
+  const partB = { ...partA, key: "b", mapKey: "item:b", props: { value: "b" } };
+  const partC = { ...partA, key: "c", mapKey: "item:c", props: { value: "c" } };
+
+  const spec = selects<{ highlighted: string; unrelated: number }>({
+    highlighted: ({ key }) => [key],
+  });
+
+  const unsubA = subscribePart(store, partA, spec, () => {
+    hitsA++;
+  });
+  const unsubB = subscribePart(store, partB, spec, () => {
+    hitsB++;
+  });
+  const unsubC = subscribePart(store, partC, spec, () => {
+    hitsC++;
+  });
+
+  // Move highlighted a -> b: a and b notify once, c receives 0 notifications
+  store.set({ highlighted: "b" });
+  expect(hitsA).toBe(1);
+  expect(hitsB).toBe(1);
+  expect(hitsC).toBe(0);
+
+  // Unrelated key change notifies none of the 3 parts
+  store.set({ unrelated: 1 });
+  expect(hitsA).toBe(1);
+  expect(hitsB).toBe(1);
+  expect(hitsC).toBe(0);
+
+  // Move highlighted b -> c: b and c notify, a stays at 1
+  store.set({ highlighted: "c" });
+  expect(hitsA).toBe(1);
+  expect(hitsB).toBe(2);
+  expect(hitsC).toBe(1);
+
+  unsubA();
+  unsubB();
+  unsubC();
+});
+
+test("defineFeature + instance.use extends slots and api cleanly and restores on dispose", () => {
+  const keyLog: string[] = [];
+  const box = definePrimitive({
+    name: "feature-box",
+    state: () => ({ count: 0 }),
+    api: (ctx) => ({
+      inc: () => {
+        ctx.store.set({ count: ctx.store.get().count + 1 });
+        return true;
+      },
+    }),
+    slots: (slot) => ({
+      trigger: slot({
+        bindings: () => ({
+          role: "button",
+          captureKeys: ["enter"],
+          onKeyDown: (e) => {
+            keyLog.push(`base:${e.key}`);
+          },
+        }),
+      }),
+    }),
+  });
+
+  const shortcutFeature = defineFeature({
+    name: "double-inc",
+    setup(ctx) {
+      ctx.extendSlot("trigger", {
+        bindings: () => ({
+          captureKeys: ["space"],
+          accessibilityHint: "Double increments",
+          onKeyDown: (e) => {
+            keyLog.push(`feat:${e.key}`);
+          },
+        }),
+      });
+      return {
+        api: {
+          doubleInc: () => {
+            ctx.api.inc();
+            ctx.api.inc();
+          },
+        },
+      };
+    },
+  });
+
+  const instA = box.create({ id: "fb-a" });
+  const instB = box.create({ id: "fb-b" });
+
+  let slotChanges = 0;
+  instA.onSlotsChange(() => {
+    slotChanges++;
+  });
+
+  const dispose = instA.use(shortcutFeature);
+  expect(instA.features.has("double-inc")).toBe(true);
+  expect(instB.features.has("double-inc")).toBe(false);
+  expect(slotChanges).toBe(1);
+
+  // API extension works on instA and does not leak to instB
+  (instA.api as any).doubleInc();
+  expect(instA.store.get().count).toBe(2);
+  expect((instB.api as any).doubleInc).toBe(undefined);
+
+  // Slot bindings merge captureKeys and chain event handlers on instA only
+  const partA = instA.part("trigger", {});
+  const bindingA = instA.slots.trigger.bindings!(instA.store.get(), partA);
+  expect(bindingA.accessibilityHint).toBe("Double increments");
+  expect(bindingA.captureKeys).toEqual(["enter", "space"]);
+  bindingA.onKeyDown?.(createKeyEvent("Enter"));
+  expect(keyLog).toEqual(["base:Enter", "feat:Enter"]);
+
+  const partB = instB.part("trigger", {});
+  const bindingB = instB.slots.trigger.bindings!(instB.store.get(), partB);
+  expect(bindingB.accessibilityHint).toBe(undefined);
+  expect(bindingB.captureKeys).toEqual(["enter"]);
+
+  // Disposing restores original slot definition and removes extended api
+  dispose();
+  expect(instA.features.has("double-inc")).toBe(false);
+  expect((instA.api as any).doubleInc).toBe(undefined);
+  const restored = instA.slots.trigger.bindings!(instA.store.get(), partA);
+  expect(restored.accessibilityHint).toBe(undefined);
+  expect(restored.captureKeys).toEqual(["enter"]);
+
+  instA.destroy();
+  instB.destroy();
+});
+
+test("createPopup nested overlay layer stack dismisses only the top-most layer", () => {
+  const stack = createLayerStack();
+
+  const makePopupPrimitive = (name: string) =>
+    definePrimitive({
+      name,
+      state: (opts: { defaultOpen?: boolean }) => ({
+        open: opts.defaultOpen ?? false,
+      }),
+      api: (ctx) => ({
+        popup: createPopup(ctx, { stack }),
+      }),
+      slots: () => ({}),
+    });
+
+  const outerInst = makePopupPrimitive("dialog").create({ id: "dialog-1" });
+  const innerInst = makePopupPrimitive("popover").create({ id: "popover-1" });
+  const outer = outerInst.api.popup;
+  const inner = innerInst.api.popup;
+
+  outer.open();
+  expect(outer.isOpen()).toBe(true);
+  expect(outer.isTop()).toBe(true);
+  expect(stack.ids()).toEqual(["dialog-1"]);
+
+  inner.open();
+  expect(inner.isOpen()).toBe(true);
+  expect(inner.isTop()).toBe(true);
+  expect(outer.isTop()).toBe(false);
+  expect(stack.ids()).toEqual(["dialog-1", "popover-1"]);
+
+  // Non-top layer ignores Escape (onCancel) and press-outside while nested child is open
+  outer.onCancel();
+  outer.onPressOutside();
+  expect(outer.isOpen()).toBe(true);
+  expect(inner.isOpen()).toBe(true);
+
+  // First Escape dismisses ONLY top-most inner popup
+  inner.onCancel();
+  expect(inner.isOpen()).toBe(false);
+  expect(outer.isOpen()).toBe(true);
+  expect(outer.isTop()).toBe(true);
+  expect(stack.ids()).toEqual(["dialog-1"]);
+
+  // Second dismissal (press outside) now closes outer popup
+  outer.onPressOutside();
+  expect(outer.isOpen()).toBe(false);
+  expect(stack.size()).toBe(0);
+
+  outerInst.destroy();
+  innerInst.destroy();
+});
+
+test("createReorder pan gesture support computes drag delta, commits drag, and cancels cleanly", () => {
+  expect(computeDragDelta({ x: 0, y: 10 }, { itemExtent: 44 })).toBe(0);
+  expect(computeDragDelta({ x: 0, y: 24 }, { itemExtent: 44 })).toBe(1);
+  expect(computeDragDelta({ x: 0, y: 92 }, { itemExtent: 44 })).toBe(2);
+  expect(computeDragDelta({ x: 0, y: -50 }, { itemExtent: 44 })).toBe(-1);
+  expect(computeDragDelta({ x: 60, y: 0 }, { axis: "horizontal", itemExtent: 50 })).toBe(1);
+
+  let order = ["Alpha", "Beta", "Gamma", "Delta"];
+  let lastReason = "";
+  let lastSource = "";
+
+  const r = createReorder({
+    keys: () => order,
+    itemExtent: 40,
+    onCommit: (next, details) => {
+      order = next;
+      lastReason = details.reason;
+      lastSource = details.source;
+    },
+  });
+
+  // Start drag on "Alpha" (index 0), preview move down 2 slots, commit on pan end
+  r.onPanStart("Alpha", createPanEvent({ x: 0, y: 0 }));
+  r.onPanMove({ translation: { x: 0, y: 80 } });
+  expect(r.draft()?.order).toEqual(["Beta", "Gamma", "Alpha", "Delta"]);
+  expect(r.onPanEnd(createPanEvent({ x: 0, y: 80 }))).toBe(true);
+  expect(order).toEqual(["Beta", "Gamma", "Alpha", "Delta"]);
+  expect(lastReason).toBe("drag");
+  expect(lastSource).toBe("pointer");
+
+  // Cancelled pan restores without committing
+  r.onPanStart("Delta", createPanEvent({ x: 0, y: 0 }));
+  expect(r.onPanEnd(createPanEvent({ x: 0, y: -120 }, { cancelled: true }))).toBe(false);
+  expect(order).toEqual(["Beta", "Gamma", "Alpha", "Delta"]);
+  expect(r.draft()).toBe(null);
+
+  // Also test SortableList primitive's item slot pan bindings end-to-end
+  const sl = sortableList.create({
+    id: "sl-pan-1",
+    defaultOrder: ["One", "Two", "Three"],
+  });
+  const partOne = sl.part("item", { value: "One", label: "One" });
+  const bindings = sl.slots.item.bindings!(sl.store.get(), partOne);
+  bindings.onLayout?.({
+    bounds: { origin: { x: 0, y: 0 }, size: { width: 200, height: 50 } },
+  });
+  bindings.onPanStart?.(createPanEvent({ x: 0, y: 0 }));
+  expect(sl.store.get().grabbed).toBe("One");
+  bindings.onPanEnd?.(createPanEvent({ x: 0, y: 100 }));
+  expect(sl.store.get().order).toEqual(["Two", "Three", "One"]);
+  sl.destroy();
+});
+
+test("nsh-ui-sdk/testing checkPattern verifies roving focus, disabled skip, Escape dismissal, and selects O(1)", () => {
+  const tabsInst = tabs.create({ id: "chk-tabs-1", defaultValue: "a" });
+  const tabsRes = assertPattern(tabsInst, {
+    roving: {
+      slot: "tab",
+      items: [
+        { value: "a", label: "Tab A" },
+        { value: "b", label: "Tab B", disabled: true },
+        { value: "c", label: "Tab C" },
+      ],
+    },
+    selects: {
+      slot: "tab",
+      items: [{ value: "a" }, { value: "b" }, { value: "c" }],
+      stateKey: "value",
+      from: "a",
+      to: "b",
+      unaffectedValue: "c",
+    },
+  });
+  expect(tabsRes.ok).toBe(true);
+  expect(tabsRes.passed).toEqual([
+    "roving:single-tab-stop",
+    "roving:disabled-item-skip",
+    "selects:o1-isolation",
+  ]);
+  tabsInst.destroy();
+
+  const comboInst = combobox.create({ id: "chk-combo-1" });
+  const comboRes = assertPattern(comboInst, {
+    dismiss: {
+      open: () => comboInst.api.setOpen(true),
+      isOpen: () => comboInst.api.isOpen(),
+      slot: "content",
+      keySlot: "trigger",
+      mode: "both",
+    },
+    selects: {
+      slot: "item",
+      items: [{ value: "rust" }, { value: "ts" }, { value: "swift" }],
+      stateKey: "highlighted",
+      from: "rust",
+      to: "ts",
+      unaffectedValue: "swift",
+    },
+  });
+  expect(comboRes.ok).toBe(true);
+  expect(comboRes.passed).toEqual([
+    "dismiss:onCancel",
+    "dismiss:escape-key",
+    "selects:o1-isolation",
+  ]);
+  comboInst.destroy();
+
+  // Negative test: broken roving focus with all items focusable fails checkPattern
+  const broken = definePrimitive({
+    name: "broken-tabs",
+    state: () => ({ value: "a" }),
+    api: () => ({}),
+    slots: (slot) => ({
+      tab: slot<{ value: string; disabled?: boolean }>({
+        bindings: () => ({ focusable: true }),
+      }),
+    }),
+  }).create({ id: "broken-1" });
+
+  const brokenRes = checkPattern(broken, {
+    roving: {
+      slot: "tab",
+      items: [{ value: "a" }, { value: "b", disabled: true }],
+    },
+  });
+  expect(brokenRes.ok).toBe(false);
+  expect(brokenRes.failures.length).toBeGreaterThan(0);
+  broken.destroy();
+});
+
+test("createChange honors controlled mode, details.cancel(), and withSource()", () => {
+  let canceledCount = 0;
+  const counter = definePrimitive({
+    name: "counter",
+    state: (opts: { value?: number; defaultValue?: number }) => ({
+      value: opts.value ?? opts.defaultValue ?? 0,
+    }),
+    controlled: ["value"],
+    sync: (opts) => (opts.value === undefined ? {} : { value: opts.value }),
+    api: (ctx) => {
+      const change = createChange<any, { value: number }>(ctx);
+      return {
+        setValue: (v: number) => change("value", v, { reason: "imperative" }),
+      };
+    },
+    slots: () => ({}),
+    agent: { actions: ["setValue"] },
+  });
+
+  const events: ObservedChange[] = [];
+  const unsub = observe((c) => events.push(c));
+
+  const inst = counter.create({
+    id: "counter-test-1",
+    defaultValue: 1,
+    onValueChange: (val: number, details: any) => {
+      if (val < 0) {
+        canceledCount++;
+        details.cancel();
+      }
+    },
+  } as any);
+
+  expect(inst.api.setValue(-5)).toBe(false);
+  expect(canceledCount).toBe(1);
+  expect(inst.store.get().value).toBe(1);
+
+  withSource("agent", () => {
+    expect(inst.api.setValue(42)).toBe(true);
+  });
+  expect(inst.store.get().value).toBe(42);
+  expect(events.length).toBe(1);
+  expect(events[0].source).toBe("agent");
+  expect(events[0].previous).toBe(1);
+  expect(events[0].value).toBe(42);
+
+  unsub();
+  inst.destroy();
+});
+
+test("createController attaches, forwards calls, hides internal, and detaches safely", () => {
+  const ctrl = createController<{ getValue: () => number; setValue: (n: number) => boolean }>();
+  expect(ctrl.getValue()).toBe(undefined);
+
+  const p = definePrimitive({
+    name: "ctrl-box",
+    options: { controller: "value" },
+    state: () => ({ value: 10 }),
+    api: (ctx) => ({
+      getValue: () => ctx.store.get().value,
+      setValue: (n: number) => {
+        ctx.store.set({ value: n });
+        return true;
+      },
+      internal: { secretMethod: () => "hidden" },
+    }),
+    slots: () => ({}),
+  });
+
+  const inst = p.create({ id: "ctrl-1", controller: ctrl });
+  expect(ctrl.getValue()).toBe(10);
+  expect((ctrl as any).internal).toBe(undefined);
+  ctrl.setValue(99);
+  expect(ctrl.getValue()).toBe(99);
+
+  inst.destroy();
+  expect(ctrl.getValue()).toBe(undefined);
+});
+
+test("createSelection handles single, multiple, Shift-range extend, and cancellation", () => {
+  let current: string[] = [];
+  let multi = true;
+  let cancelNext = false;
+
+  const sel = createSelection({
+    keys: () => current,
+    set: (next) => {
+      if (cancelNext) return false;
+      current = next;
+      return true;
+    },
+    order: () => ["a", "b", "c", "d"],
+    selectable: (k) => k !== "c",
+    multiple: () => multi,
+  });
+
+  sel.replace("a", { reason: "item-press" });
+  expect(current).toEqual(["a"]);
+
+  sel.extend("d", { additive: false }, { reason: "item-press" });
+  expect(current).toEqual(["a", "b", "d"]);
+
+  cancelNext = true;
+  expect(sel.toggle("b", { reason: "item-press" })).toBe(false);
+  expect(current).toEqual(["a", "b", "d"]);
+
+  cancelNext = false;
+  sel.toggleAll({ reason: "keyboard" });
+  expect(current).toEqual([]);
+
+  multi = false;
+  sel.select("b", { reason: "item-press" });
+  expect(current).toEqual(["b"]);
+});
+
+test("createTypeahead cycles matching labels and skips disabled items", () => {
+  let active: string | null = null;
+  let lastMatch = "";
+  const ta = createTypeahead({
+    items: () => [
+      { key: "apple", label: "Apple" },
+      { key: "apricot", label: "Apricot", disabled: true },
+      { key: "avocado", label: "Avocado" },
+      { key: "banana", label: "Banana" },
+    ],
+    activeKey: () => active,
+    onMatch: (key) => {
+      active = key;
+      lastMatch = key;
+    },
+  });
+
+  expect(ta.onKeyDown(createKeyEvent("a"))).toBe(true);
+  expect(lastMatch).toBe("apple");
+
+  // Repeated "a" skips disabled Apricot and wraps to Avocado
+  expect(ta.onKeyDown(createKeyEvent("a"))).toBe(true);
+  expect(lastMatch).toBe("avocado");
+  ta.reset();
+});
+
+test("createReorder and arrayMove commit reordered keys with source attribution", () => {
+  expect(arrayMove(["a", "b", "c"], 2, 0)).toEqual(["c", "a", "b"]);
+
+  let order = ["one", "two", "three"];
+  let lastSource = "";
+  const r = createReorder({
+    keys: () => order,
+    onCommit: (next, details) => {
+      order = next;
+      lastSource = details.source;
+    },
+  });
+
+  r.start("three");
+  r.moveBy(-2);
+  expect(r.draft()?.order).toEqual(["three", "one", "two"]);
+  expect(r.commit("keyboard")).toBe(true);
+  expect(order).toEqual(["three", "one", "two"]);
+  expect(lastSource).toBe("keyboard");
+});
+
+test("Agent Bridge watches earlier-mounted instances and enforces secret/closed guards", async () => {
+  const tokenBox = definePrimitive({
+    name: "token-box",
+    state: () => ({ value: "super-secret" }),
+    api: (ctx) => ({
+      setValue: (v: string) => {
+        ctx.store.set({ value: v });
+        return true;
+      },
+    }),
+    slots: () => ({}),
+    agent: {
+      actions: ["setValue"],
+      secret: true,
+      label: () => "API Token",
+    },
+  });
+
+  // Mounted BEFORE createAgent() is called -> tests watchEarlier()
+  const inst = tokenBox.create({ id: "tok-1" });
+  const agent = createAgent();
+
+  const snap = agent.snapshot();
+  const found = snap.find((c) => c.label === "API Token");
+  expect(found).toBeTruthy();
+  expect(found?.value).toBe(REDACTED);
+
+  const res = await agent.act([
+    { ref: "API Token", action: "setValue", args: ["new-secret"] },
+  ]);
+  expect(res[0].ok).toBe(true);
+  expect(inst.store.get().value).toBe("new-secret");
+
+  inst.destroy();
+});
+
+test("Agent Bridge act() synonyms and settle verification match spec/fixtures/act-synonyms.json", async () => {
+  // Golden conformance against every case in spec/fixtures/act-synonyms.json
+  expect(actSynonymsFixture.schemaVersion).toBe("0.2.0");
+  for (const tc of actSynonymsFixture.cases) {
+    const resolved = resolveActionSynonym(
+      tc.step.action,
+      (tc.step as { args?: unknown[] }).args ?? [],
+      tc.availableActions,
+      tc.state
+    );
+    if (tc.resolved === null) {
+      expect(resolved).toBe(null);
+    } else {
+      expect(resolved?.action).toBe(tc.resolved.action);
+      expect(resolved?.args).toEqual(tc.resolved.args);
+    }
+  }
+
+  // End-to-end act() with synonyms and post-action settle verification (did-not-take vs idempotent noop)
+  const agent = createAgent();
+
+  const combo = combobox.create({
+    id: "syn-combo-1",
+    accessibilityLabel: "Synonym Combo",
+  });
+  const [rOpen] = await agent.act([{ ref: "Synonym Combo", action: "open" }]);
+  expect(rOpen.ok).toBe(true);
+  expect(combo.api.isOpen()).toBe(true);
+
+  const [rHide] = await agent.act([{ ref: "Synonym Combo", action: "hide" }]);
+  expect(rHide.ok).toBe(true);
+  expect(combo.api.isOpen()).toBe(false);
+
+  const [rToggle] = await agent.act([{ ref: "Synonym Combo", action: "toggle" }]);
+  expect(rToggle.ok).toBe(true);
+  expect(combo.api.isOpen()).toBe(true);
+  combo.destroy();
+
+  // Controlled primitive that silently rejects value writes -> reports "did-not-take"
+  const silentReject = definePrimitive({
+    name: "silent-reject",
+    state: (opts: { value?: string }) => ({ value: opts.value ?? "same" }),
+    controlled: ["value"],
+    sync: (opts) => (opts.value === undefined ? {} : { value: opts.value }),
+    api: (ctx) => {
+      const change = createChange<any, { value: string }>(ctx);
+      return {
+        setValue: (v: string) => change("value", v),
+      };
+    },
+    slots: () => ({}),
+    agent: { actions: ["setValue"], label: () => "Silent Reject Field" },
+  });
+
+  const sr = silentReject.create({
+    id: "sr-1",
+    value: "same",
+    onValueChange: () => {
+      // Deliberately do NOT sync back -> silent rejection
+    },
+  } as any);
+
+  const [rejectRes] = await agent.act([
+    { ref: "Silent Reject Field", action: "setValue", args: ["ignored"] },
+  ]);
+  expect(rejectRes.ok).toBe(false);
+  expect(rejectRes.error).toBe("did-not-take");
+
+  // Idempotent no-op to the same value succeeds cleanly
+  const [noopRes] = await agent.act([
+    { ref: "Silent Reject Field", action: "setValue", args: ["same"] },
+  ]);
+  expect(noopRes.ok).toBe(true);
+  sr.destroy();
+});
+
+test("Agent Bridge offPage + reveals auto-expansion & confirm fail-closed match spec/fixtures/offpage-reveals.json", async () => {
+  expect(offpageRevealsFixture.schemaVersion).toBe("0.2.0");
+  const agent = createAgent();
+
+  const tabInst = tabs.create({
+    id: "offpage-tabs-1",
+    defaultValue: "general",
+    accessibilityLabel: "OffPage Demo Tabs",
+  });
+  // Mount tab items so closed-option validation recognizes "general" and "security"
+  const unbindGen = tabInst.bindRef(
+    tabInst.part("tab", { value: "general", label: "General" }),
+    createMockViewRef("general")
+  );
+  const unbindSec = tabInst.bindRef(
+    tabInst.part("tab", { value: "security", label: "Security" }),
+    createMockViewRef("security")
+  );
+
+  const switchPrim = definePrimitive({
+    name: "switch",
+    state: (opts: { defaultChecked?: boolean }) => ({
+      checked: opts.defaultChecked ?? false,
+    }),
+    controlled: ["checked"],
+    api: (ctx) => {
+      const change = createChange<any, { checked: boolean }>(ctx);
+      return {
+        setChecked: (v: boolean) => change("checked", v),
+      };
+    },
+    slots: () => ({}),
+    agent: { actions: ["setChecked"] },
+  });
+
+  let generalChild: ReturnType<typeof switchPrim.create> | undefined;
+  let securityChild: ReturnType<typeof switchPrim.create> | undefined;
+
+  const mountGeneralChild = (checked = false) => {
+    generalChild = switchPrim.create({
+      id: "compact-mode-headless",
+      defaultChecked: checked,
+      accessibilityLabel: "Headless Compact Mode",
+    } as any);
+    captureScopeFor(generalChild, {
+      section: "Workspace",
+      reveal: { revealer: tabInst, value: "general" },
+    });
+  };
+
+  const mountSecurityChild = () => {
+    securityChild = switchPrim.create({
+      id: "2fa-headless",
+      defaultChecked: false,
+      accessibilityLabel: "Headless 2FA",
+    } as any);
+    captureScopeFor(securityChild, {
+      section: "Workspace",
+      confirm: "Approve security change",
+      reveal: { revealer: tabInst, value: "security" },
+    });
+  };
+
+  // Simulate reactive panel mount/unmount when Tabs value changes
+  const unsubTabs = tabInst.store.subscribe((changed) => {
+    if (!changed.includes("value")) return;
+    const val = tabInst.store.get().value;
+    if (val === "general") {
+      securityChild?.destroy();
+      securityChild = undefined;
+      if (!generalChild) mountGeneralChild(false);
+    } else if (val === "security") {
+      generalChild?.destroy();
+      generalChild = undefined;
+      if (!securityChild) mountSecurityChild();
+    }
+  });
+
+  // Phase 1: General tab active
+  mountGeneralChild(false);
+  const snap1 = agent.snapshot({ section: "Workspace" });
+  const compact1 = snap1.find((c) => c.label === "Headless Compact Mode");
+  expect(compact1).toBeTruthy();
+  expect(compact1?.offPage).toBe(undefined);
+  const originalRef = compact1!.ref;
+
+  // Phase 2: Switch to Security tab -> Compact Mode becomes offPage: true
+  tabInst.api.setValue("security");
+  const snap2 = agent.snapshot({ section: "Workspace" });
+  const compact2 = snap2.find((c) => c.ref === originalRef);
+  expect(compact2?.offPage).toBe(true);
+  const twoFa = snap2.find((c) => c.label === "Headless 2FA");
+  expect(twoFa?.confirm).toBe("Approve security change");
+
+  // Phase 3: act() on offPage Compact Mode auto-switches tab to general, reuses ref, and toggles
+  const [toggleRes] = await agent.act([{ ref: originalRef, action: "toggle" }]);
+  expect(toggleRes).toEqual({ ok: true, ref: originalRef, action: "toggle" });
+  expect(tabInst.api.getValue()).toBe("general");
+  expect(generalChild?.store.get().checked).toBe(true);
+  const snap3 = agent.snapshot({ section: "Workspace" });
+  const compact3 = snap3.find((c) => c.ref === originalRef);
+  expect(compact3?.offPage).toBe(undefined);
+  expect(compact3?.checked).toBe(true);
+
+  // Phase 4: Denied confirm on now-offPage 2FA fails closed WITHOUT switching tab away from general
+  const [deniedRes] = await agent.act(
+    [{ ref: twoFa!.ref, action: "setChecked", args: [true] }],
+    { allow: () => false }
+  );
+  expect(deniedRes.ok).toBe(false);
+  expect(deniedRes.error).toBe("confirmation-denied");
+  expect(tabInst.api.getValue()).toBe("general");
+
+  unsubTabs();
+  generalChild?.destroy();
+  securityChild?.destroy();
+  unbindGen();
+  unbindSec();
+  tabInst.destroy();
+});
+
+test("spec/fixtures golden schemas (snapshot-basic, guardrails, ipc-wire) conform to runtime", async () => {
+  expect(snapshotBasicFixture.schemaVersion).toBe("0.2.0");
+  expect(guardrailsFixture.redactedSentinel).toBe(REDACTED);
+  expect(ipcWireFixture.protocol).toBe("nsh-agent/0.2");
+
+  // Verify 25-item snapshot truncation + `more` + uncapped `query({ within })` matches snapshot-basic.json
+  const agent = createAgent();
+  const bigCombo = combobox.create({
+    id: "big-combo-1",
+    defaultValue: "opt-01",
+    accessibilityLabel: "Fixture Country",
+  });
+  captureScopeFor(bigCombo, { section: "Fixture > Profile" });
+
+  const unbinds: (() => void)[] = [];
+  for (let i = 1; i <= 30; i++) {
+    const num = String(i).padStart(2, "0");
+    const part = bigCombo.part("item", {
+      value: `opt-${num}`,
+      label: `Option ${num}`,
+      order: i,
+    });
+    unbinds.push(bigCombo.bindRef(part, createMockViewRef(`opt-${num}`)));
+  }
+
+  const snap = agent.snapshot({ section: "Fixture" });
+  const country = snap.find((c) => c.label === "Fixture Country");
+  expect(country).toBeTruthy();
+  expect(country?.items?.length).toBe(25);
+  expect(country?.more).toBe(5);
+
+  const qWithin = agent.query({ within: "Fixture Country", text: "28" });
+  expect(qWithin.items).toEqual([
+    { value: "opt-28", label: "Option 28", disabled: false },
+  ]);
+
+  // Verify closed-option validation matches guardrails.json
+  const [badOpt] = await agent.act([
+    { ref: "Fixture Country", action: "setValue", args: ["cobol"] },
+  ]);
+  expect(badOpt.ok).toBe(false);
+  expect(badOpt.error).toBe("invalid-option:cobol");
+
+  for (const u of unbinds) u();
+  bigCombo.destroy();
+});

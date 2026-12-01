@@ -1,0 +1,18 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "nsh-ui-sdk",
+      "version": "0.2.0",
+      "path": "../..",
+      "exports": {
+        "nsh-ui-sdk": "src/index.tsx",
+        "nsh-ui-sdk/agent": "src/agent/index.tsx",
+        "nsh-ui-sdk/behaviors": "src/behaviors/index.ts",
+        "nsh-ui-sdk/observe": "src/observe/index.ts",
+        "nsh-ui-sdk/primitives": "src/primitives/index.ts",
+        "nsh-ui-sdk/testing": "src/testing/index.ts"
+      }
+    }
+  ]
+}

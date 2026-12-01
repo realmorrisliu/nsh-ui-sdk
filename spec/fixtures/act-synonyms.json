@@ -1,0 +1,92 @@
+{
+  "schemaVersion": "0.2.0",
+  "name": "act-synonyms",
+  "description": "Canonical action synonym resolution rules shared by TSX and Rust Agent Bridges.",
+  "cases": [
+    {
+      "id": "open-maps-to-setOpen-true",
+      "availableActions": ["setValue", "setOpen", "setQuery"],
+      "state": { "open": false },
+      "step": { "ref": "c1", "action": "open" },
+      "resolved": { "action": "setOpen", "args": [true] },
+      "expectedResult": { "ok": true, "ref": "c1", "action": "open" }
+    },
+    {
+      "id": "show-maps-to-setOpen-true",
+      "availableActions": ["setOpen"],
+      "state": { "open": false },
+      "step": { "ref": "c1", "action": "show" },
+      "resolved": { "action": "setOpen", "args": [true] },
+      "expectedResult": { "ok": true, "ref": "c1", "action": "show" }
+    },
+    {
+      "id": "close-maps-to-setOpen-false",
+      "availableActions": ["setOpen"],
+      "state": { "open": true },
+      "step": { "ref": "c1", "action": "close" },
+      "resolved": { "action": "setOpen", "args": [false] },
+      "expectedResult": { "ok": true, "ref": "c1", "action": "close" }
+    },
+    {
+      "id": "hide-maps-to-setOpen-false",
+      "availableActions": ["setOpen"],
+      "state": { "open": true },
+      "step": { "ref": "c1", "action": "hide" },
+      "resolved": { "action": "setOpen", "args": [false] },
+      "expectedResult": { "ok": true, "ref": "c1", "action": "hide" }
+    },
+    {
+      "id": "toggle-maps-to-setOpen",
+      "availableActions": ["setOpen"],
+      "state": { "open": false },
+      "step": { "ref": "c1", "action": "toggle" },
+      "resolved": { "action": "setOpen", "args": [true] },
+      "expectedResult": { "ok": true, "ref": "c1", "action": "toggle" }
+    },
+    {
+      "id": "toggle-maps-to-setChecked",
+      "availableActions": ["setChecked"],
+      "state": { "checked": true },
+      "step": { "ref": "c2", "action": "toggle" },
+      "resolved": { "action": "setChecked", "args": [false] },
+      "expectedResult": { "ok": true, "ref": "c2", "action": "toggle" }
+    },
+    {
+      "id": "toggle-maps-to-setPressed",
+      "availableActions": ["setPressed"],
+      "state": { "pressed": false },
+      "step": { "ref": "c3", "action": "toggle" },
+      "resolved": { "action": "setPressed", "args": [true] },
+      "expectedResult": { "ok": true, "ref": "c3", "action": "toggle" }
+    },
+    {
+      "id": "select-maps-to-setValue",
+      "availableActions": ["setValue"],
+      "state": { "value": "general" },
+      "step": { "ref": "c4", "action": "select", "args": ["security"] },
+      "resolved": { "action": "setValue", "args": ["security"] },
+      "expectedResult": { "ok": true, "ref": "c4", "action": "select" }
+    },
+    {
+      "id": "native-action-takes-precedence",
+      "availableActions": ["toggle", "setChecked"],
+      "state": { "checked": false },
+      "step": { "ref": "c5", "action": "toggle", "args": [] },
+      "resolved": { "action": "toggle", "args": [] },
+      "expectedResult": { "ok": true, "ref": "c5", "action": "toggle" }
+    },
+    {
+      "id": "unsupported-synonym-fails",
+      "availableActions": ["setValue"],
+      "state": { "value": "a" },
+      "step": { "ref": "c6", "action": "open" },
+      "resolved": null,
+      "expectedResult": {
+        "ok": false,
+        "ref": "c6",
+        "action": "open",
+        "error": "unsupported-action"
+      }
+    }
+  ]
+}

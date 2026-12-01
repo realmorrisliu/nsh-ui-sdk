@@ -1,0 +1,150 @@
+{
+  "schemaVersion": "0.2.0",
+  "name": "ipc-wire",
+  "description": "Golden NDJSON wire envelopes for ipc-unix transport shared between TSX and Phase 2 Rust crates/nsh-ui-agent.",
+  "protocol": "nsh-agent/0.2",
+  "exchanges": [
+    {
+      "method": "ping",
+      "request": { "id": "req-1", "method": "ping", "params": {} },
+      "response": {
+        "id": "req-1",
+        "ok": true,
+        "result": {
+          "protocol": "nsh-agent/0.2",
+          "runtime": "rust",
+          "pid": 42100,
+          "capabilities": ["snapshot", "query", "act", "observe", "offPage", "synonyms"]
+        }
+      }
+    },
+    {
+      "method": "snapshot",
+      "request": {
+        "id": "req-2",
+        "method": "snapshot",
+        "params": { "section": "Workspace", "includeOffPage": true }
+      },
+      "response": {
+        "id": "req-2",
+        "ok": true,
+        "result": {
+          "components": [
+            {
+              "ref": "c1",
+              "component": "tabs",
+              "label": "Main Tabs",
+              "section": "Workspace",
+              "reveals": true,
+              "value": "general",
+              "actions": ["setValue"]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "method": "query",
+      "request": {
+        "id": "req-3",
+        "method": "query",
+        "params": { "within": "c1", "text": "sec" }
+      },
+      "response": {
+        "id": "req-3",
+        "ok": true,
+        "result": {
+          "components": [
+            {
+              "ref": "c1",
+              "component": "tabs",
+              "label": "Main Tabs",
+              "section": "Workspace",
+              "reveals": true,
+              "value": "general",
+              "actions": ["setValue"]
+            }
+          ],
+          "items": [
+            { "value": "security", "label": "Security", "disabled": false }
+          ]
+        }
+      }
+    },
+    {
+      "method": "act",
+      "request": {
+        "id": "req-4",
+        "method": "act",
+        "params": {
+          "steps": [
+            { "ref": "c1", "action": "select", "args": ["security"] }
+          ]
+        }
+      },
+      "response": {
+        "id": "req-4",
+        "ok": true,
+        "result": {
+          "results": [
+            { "ok": true, "ref": "c1", "action": "select" }
+          ]
+        }
+      }
+    },
+    {
+      "method": "observe",
+      "request": {
+        "id": "req-5",
+        "method": "observe",
+        "params": { "section": "Workspace" }
+      },
+      "response": {
+        "id": "req-5",
+        "ok": true,
+        "result": { "subscriptionId": "sub-1" }
+      },
+      "streamEvent": {
+        "event": "change",
+        "subscriptionId": "sub-1",
+        "data": {
+          "ref": "c1",
+          "component": "tabs",
+          "id": "tabs-1",
+          "label": "Main Tabs",
+          "section": "Workspace",
+          "key": "value",
+          "value": "security",
+          "previous": "general",
+          "reason": "imperative",
+          "source": "agent"
+        }
+      }
+    },
+    {
+      "method": "unobserve",
+      "request": {
+        "id": "req-6",
+        "method": "unobserve",
+        "params": { "subscriptionId": "sub-1" }
+      },
+      "response": {
+        "id": "req-6",
+        "ok": true,
+        "result": { "unsubscribed": true }
+      }
+    },
+    {
+      "method": "unknown-method-error",
+      "request": { "id": "req-7", "method": "bogus", "params": {} },
+      "response": {
+        "id": "req-7",
+        "ok": false,
+        "error": {
+          "code": "unknown-method",
+          "message": "Unknown method: bogus"
+        }
+      }
+    }
+  ]
+}

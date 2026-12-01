@@ -1,0 +1,159 @@
+{
+  "schemaVersion": "0.2.0",
+  "name": "guardrails",
+  "description": "Security and correctness guardrails: secret redaction, hidden exclusion, confirm fail-closed, allow denial, disabled actions, closed option validation, cancellation, and did-not-take verification.",
+  "redactedSentinel": "[redacted]",
+  "cases": [
+    {
+      "id": "secret-redacts-snapshot-and-observe",
+      "component": {
+        "ref": "c1",
+        "component": "search-field",
+        "label": "API Secret",
+        "section": "Credentials",
+        "value": "[redacted]",
+        "text": ["[redacted]"],
+        "actions": ["setValue", "clear"]
+      },
+      "observedChange": {
+        "ref": "c1",
+        "component": "search-field",
+        "id": "secret-1",
+        "label": "API Secret",
+        "section": "Credentials",
+        "key": "value",
+        "value": "[redacted]",
+        "previous": "[redacted]",
+        "reason": "imperative",
+        "source": "agent"
+      }
+    },
+    {
+      "id": "hidden-excluded-from-snapshot-and-act",
+      "step": { "ref": "Hidden Debug", "action": "setValue", "args": ["x"] },
+      "expected": {
+        "ok": false,
+        "ref": "Hidden Debug",
+        "action": "setValue",
+        "error": "not-found"
+      }
+    },
+    {
+      "id": "confirm-fail-closed-without-allow",
+      "component": {
+        "ref": "c2",
+        "component": "switch",
+        "label": "Auto Renew",
+        "section": "Billing",
+        "confirm": "Approve billing change",
+        "checked": false,
+        "actions": ["setChecked"]
+      },
+      "step": { "ref": "c2", "action": "setChecked", "args": [true] },
+      "allowMode": "omitted",
+      "expected": {
+        "ok": false,
+        "ref": "c2",
+        "action": "setChecked",
+        "error": "confirmation-denied"
+      }
+    },
+    {
+      "id": "confirm-approved-by-allow",
+      "step": { "ref": "c2", "action": "setChecked", "args": [true] },
+      "allowMode": "approve",
+      "expected": {
+        "ok": true,
+        "ref": "c2",
+        "action": "setChecked"
+      }
+    },
+    {
+      "id": "non-confirm-denied-by-allow",
+      "step": { "ref": "c3", "action": "setChecked", "args": [false] },
+      "allowMode": "deny",
+      "expected": {
+        "ok": false,
+        "ref": "c3",
+        "action": "setChecked",
+        "error": "denied"
+      }
+    },
+    {
+      "id": "disabled-has-empty-actions-and-rejects-act",
+      "component": {
+        "ref": "c4",
+        "component": "switch",
+        "label": "Readonly Toggle",
+        "disabled": true,
+        "checked": false,
+        "actions": []
+      },
+      "step": { "ref": "c4", "action": "setChecked", "args": [true] },
+      "expected": {
+        "ok": false,
+        "ref": "c4",
+        "action": "setChecked",
+        "error": "disabled"
+      }
+    },
+    {
+      "id": "closed-rejects-invalid-and-disabled-options",
+      "items": [
+        { "value": "rust", "label": "Rust", "disabled": false },
+        { "value": "legacy", "label": "Legacy", "disabled": true }
+      ],
+      "invalidStep": { "ref": "c5", "action": "setValue", "args": ["cobol"] },
+      "expectedInvalid": {
+        "ok": false,
+        "ref": "c5",
+        "action": "setValue",
+        "error": "invalid-option:cobol"
+      },
+      "disabledItemStep": { "ref": "c5", "action": "setValue", "args": ["legacy"] },
+      "expectedDisabledItem": {
+        "ok": false,
+        "ref": "c5",
+        "action": "setValue",
+        "error": "invalid-option:legacy"
+      },
+      "labelResolutionStep": { "ref": "c5", "action": "select", "args": ["rust"] },
+      "expectedLabelResolution": {
+        "ok": true,
+        "ref": "c5",
+        "action": "select",
+        "resolvedValue": "rust"
+      }
+    },
+    {
+      "id": "canceled-by-change-handler",
+      "step": { "ref": "c6", "action": "setValue", "args": [-5] },
+      "expected": {
+        "ok": false,
+        "ref": "c6",
+        "action": "setValue",
+        "error": "canceled"
+      }
+    },
+    {
+      "id": "controlled-silent-rejection-reports-did-not-take",
+      "step": { "ref": "c7", "action": "setValue", "args": ["ignored"] },
+      "expected": {
+        "ok": false,
+        "ref": "c7",
+        "action": "setValue",
+        "error": "did-not-take"
+      }
+    },
+    {
+      "id": "idempotent-noop-succeeds",
+      "initialValue": "same",
+      "step": { "ref": "c7", "action": "setValue", "args": ["same"] },
+      "expected": {
+        "ok": true,
+        "ref": "c7",
+        "action": "setValue"
+      }
+    }
+  ]
+}

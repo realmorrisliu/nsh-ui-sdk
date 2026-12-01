@@ -1,0 +1,98 @@
+{
+  "schemaVersion": "0.2.0",
+  "name": "offpage-reveals",
+  "description": "offPage retention when a reveals:true parent switches away, automatic revealer expansion in act(), ref preservation on re-mount, confirm fail-closed before expansion, and cascade purge on revealer teardown.",
+  "phases": [
+    {
+      "phase": "initial-general-tab",
+      "activeTab": "general",
+      "snapshot": [
+        {
+          "ref": "c1",
+          "component": "tabs",
+          "label": "Main Tabs",
+          "section": "Workspace",
+          "reveals": true,
+          "value": "general",
+          "items": [
+            { "value": "general", "label": "General", "disabled": false },
+            { "value": "security", "label": "Security", "disabled": false }
+          ],
+          "actions": ["setValue"]
+        },
+        {
+          "ref": "c2",
+          "component": "switch",
+          "label": "Compact Mode",
+          "section": "Workspace",
+          "checked": false,
+          "actions": ["setChecked"]
+        }
+      ]
+    },
+    {
+      "phase": "after-switching-to-security-tab",
+      "activeTab": "security",
+      "snapshot": [
+        {
+          "ref": "c1",
+          "component": "tabs",
+          "label": "Main Tabs",
+          "section": "Workspace",
+          "reveals": true,
+          "value": "security",
+          "items": [
+            { "value": "general", "label": "General", "disabled": false },
+            { "value": "security", "label": "Security", "disabled": false }
+          ],
+          "actions": ["setValue"]
+        },
+        {
+          "ref": "c3",
+          "component": "switch",
+          "label": "Two-Factor Auth",
+          "section": "Workspace",
+          "confirm": "Approve security change",
+          "checked": false,
+          "actions": ["setChecked"]
+        },
+        {
+          "ref": "c2",
+          "component": "switch",
+          "label": "Compact Mode",
+          "section": "Workspace",
+          "offPage": true,
+          "checked": false,
+          "actions": ["setChecked"]
+        }
+      ]
+    },
+    {
+      "phase": "act-on-offpage-expands-revealer-and-reuses-ref",
+      "step": { "ref": "c2", "action": "toggle" },
+      "expectedResult": { "ok": true, "ref": "c2", "action": "toggle" },
+      "expectedActiveTabAfter": "general",
+      "expectedComponentAfter": {
+        "ref": "c2",
+        "component": "switch",
+        "label": "Compact Mode",
+        "section": "Workspace",
+        "checked": true,
+        "actions": ["setChecked"]
+      }
+    },
+    {
+      "phase": "denied-confirm-on-offpage-does-not-switch-tab",
+      "activeTabBefore": "general",
+      "step": { "ref": "c3", "action": "setChecked", "args": [true] },
+      "allowMode": "deny",
+      "expectedResult": {
+        "ok": false,
+        "ref": "c3",
+        "action": "setChecked",
+        "error": "confirmation-denied"
+      },
+      "expectedActiveTabAfter": "general"
+    }
+  ]
+}

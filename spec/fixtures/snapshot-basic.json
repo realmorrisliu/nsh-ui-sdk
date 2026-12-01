@@ -1,0 +1,91 @@
+{
+  "schemaVersion": "0.2.0",
+  "name": "snapshot-basic",
+  "description": "Basic AgentComponent serialization, reveals flag, 25-item snapshot truncation with `more`, and AgentQuery filtering.",
+  "snapshot": [
+    {
+      "ref": "c1",
+      "component": "search-field",
+      "label": "Filter items",
+      "section": "Search",
+      "value": "",
+      "actions": ["setValue", "clear"]
+    },
+    {
+      "ref": "c2",
+      "component": "tabs",
+      "label": "Main Tabs",
+      "section": "Workspace",
+      "reveals": true,
+      "value": "general",
+      "items": [
+        { "value": "general", "label": "General", "disabled": false },
+        { "value": "security", "label": "Security", "disabled": false }
+      ],
+      "actions": ["setValue"]
+    },
+    {
+      "ref": "c3",
+      "component": "combobox",
+      "label": "Country",
+      "section": "Workspace > Profile",
+      "value": "us",
+      "open": false,
+      "query": "",
+      "items": [
+        { "value": "opt-01", "label": "Option 01", "disabled": false },
+        { "value": "opt-02", "label": "Option 02", "disabled": false },
+        { "value": "opt-03", "label": "Option 03", "disabled": false },
+        { "value": "opt-04", "label": "Option 04", "disabled": false },
+        { "value": "opt-05", "label": "Option 05", "disabled": false },
+        { "value": "opt-06", "label": "Option 06", "disabled": false },
+        { "value": "opt-07", "label": "Option 07", "disabled": false },
+        { "value": "opt-08", "label": "Option 08", "disabled": false },
+        { "value": "opt-09", "label": "Option 09", "disabled": false },
+        { "value": "opt-10", "label": "Option 10", "disabled": false },
+        { "value": "opt-11", "label": "Option 11", "disabled": false },
+        { "value": "opt-12", "label": "Option 12", "disabled": false },
+        { "value": "opt-13", "label": "Option 13", "disabled": false },
+        { "value": "opt-14", "label": "Option 14", "disabled": false },
+        { "value": "opt-15", "label": "Option 15", "disabled": false },
+        { "value": "opt-16", "label": "Option 16", "disabled": false },
+        { "value": "opt-17", "label": "Option 17", "disabled": false },
+        { "value": "opt-18", "label": "Option 18", "disabled": false },
+        { "value": "opt-19", "label": "Option 19", "disabled": false },
+        { "value": "opt-20", "label": "Option 20", "disabled": false },
+        { "value": "opt-21", "label": "Option 21", "disabled": false },
+        { "value": "opt-22", "label": "Option 22", "disabled": false },
+        { "value": "opt-23", "label": "Option 23", "disabled": false },
+        { "value": "opt-24", "label": "Option 24", "disabled": false },
+        { "value": "opt-25", "label": "Option 25", "disabled": false }
+      ],
+      "more": 5,
+      "actions": ["setValue", "setOpen", "setQuery"]
+    }
+  ],
+  "queries": [
+    {
+      "name": "filter-by-section",
+      "options": { "section": "workspace" },
+      "expectedRefs": ["c2", "c3"]
+    },
+    {
+      "name": "filter-by-component",
+      "options": { "component": "tabs" },
+      "expectedRefs": ["c2"]
+    },
+    {
+      "name": "filter-by-text",
+      "options": { "text": "profile" },
+      "expectedRefs": ["c3"]
+    },
+    {
+      "name": "within-uncapped-item-search",
+      "options": { "within": "Country", "text": "28" },
+      "expectedRefs": ["c3"],
+      "expectedItems": [
+        { "value": "opt-28", "label": "Option 28", "disabled": false }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "name": "Showcase",
+  "id": "dev.nsh.ui-sdk.showcase",
+  "version": "0.2.0",
+  "build": 1,
+  "dependencies": {
+    "nsh-ui-sdk": { "path": "../.." }
+  }
+}

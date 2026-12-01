@@ -1,0 +1,517 @@
+import type { ViewRef } from "nsh";
+import { connectController } from "./controller";
+import { createStore } from "./store";
+import type {
+  AnySlot,
+  BaseSlotProps,
+  Feature,
+  FeatureContext,
+  Part,
+  Primitive,
+  PrimitiveContext,
+  PrimitiveDefinition,
+  PrimitiveInstance,
+  SlotBinding,
+  SlotDefinition,
+  SlotFactory,
+  SlotProps,
+} from "./types";
+import { watchWhileKept } from "./watchers";
+
+const DEFAULT_CONTROLLED = ["open", "value", "checked"];
+
+const EVENT_BINDING_KEYS = new Set<string>([
+  "onPress",
+  "onLongPress",
+  "onPressDown",
+  "onPressUp",
+  "onKeyDown",
+  "onKeyUp",
+  "onFocus",
+  "onBlur",
+  "onFocusIn",
+  "onFocusOut",
+  "onMouseEnter",
+  "onMouseLeave",
+  "onLayout",
+  "onPanStart",
+  "onPanEnd",
+  "onChange",
+  "onSubmit",
+  "onPressOutside",
+  "onCancel",
+  "onPosition",
+  "onScroll",
+  "onScrollEnd",
+]);
+
+function keyOf(props: BaseSlotProps & { value?: unknown } = {}): string {
+  if (props.id !== undefined) return String(props.id);
+  if (props.value !== undefined && props.value !== null) {
+    return String(props.value);
+  }
+  return "";
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  if (typeof v !== "object" || v === null) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+function mergeCaptureKeys(
+  a: SlotBinding["captureKeys"],
+  b: SlotBinding["captureKeys"]
+): SlotBinding["captureKeys"] {
+  if (!a || a === "none") return b;
+  if (!b || b === "none") return a;
+  if (a === "all" || b === "all") return "all";
+  if (a === "text" || b === "text") return "text";
+  return [...new Set([...a, ...b])];
+}
+
+function mergeSlotBindings(base: SlotBinding, ext: SlotBinding): SlotBinding {
+  const out: Record<string, unknown> = { ...base };
+  for (const key of Object.keys(ext)) {
+    const extVal = (ext as Record<string, unknown>)[key];
+    if (extVal === undefined) continue;
+    const baseVal = out[key];
+
+    if (key === "accessibilityState" && isPlainObject(baseVal) && isPlainObject(extVal)) {
+      out[key] = { ...baseVal, ...extVal };
+    } else if (key === "captureKeys") {
+      out[key] = mergeCaptureKeys(
+        baseVal as SlotBinding["captureKeys"],
+        extVal as SlotBinding["captureKeys"]
+      );
+    } else if (
+      EVENT_BINDING_KEYS.has(key) &&
+      typeof baseVal === "function" &&
+      typeof extVal === "function"
+    ) {
+      const fnA = baseVal as (...args: unknown[]) => void;
+      const fnB = extVal as (...args: unknown[]) => void;
+      out[key] = (...args: unknown[]) => {
+        fnA(...args);
+        fnB(...args);
+      };
+    } else {
+      out[key] = extVal;
+    }
+  }
+  return out as SlotBinding;
+}
+
+function composeSlotPair(
+  base: AnySlot | undefined,
+  ext: Partial<AnySlot>
+): AnySlot {
+  if (!base) return { ...ext };
+  return {
+    props:
+      base.props || ext.props
+        ? { ...base.props, ...ext.props }
+        : undefined,
+    selects:
+      base.selects || ext.selects
+        ? { ...base.selects, ...ext.selects }
+        : undefined,
+    present:
+      base.present && ext.present
+        ? (state, part) => base.present!(state, part) && ext.present!(state, part)
+        : (ext.present ?? base.present),
+    state:
+      base.state && ext.state
+        ? (state, part) => {
+            const a = base.state!(state, part);
+            const b = ext.state!(state, part);
+            if (isPlainObject(a) && isPlainObject(b)) {
+              return { ...a, ...b };
+            }
+            return b;
+          }
+        : (ext.state ?? base.state),
+    bindings:
+      base.bindings && ext.bindings
+        ? (state, part) =>
+            mergeSlotBindings(base.bindings!(state, part), ext.bindings!(state, part))
+        : (ext.bindings ?? base.bindings),
+    press:
+      base.press && ext.press
+        ? (part, event) => {
+            base.press!(part, event);
+            ext.press!(part, event);
+          }
+        : (ext.press ?? base.press),
+    bind:
+      base.bind && ext.bind
+        ? (ref, part) => {
+            const cleanBase = base.bind!(ref, part);
+            const cleanExt = ext.bind!(ref, part);
+            return () => {
+              if (typeof cleanExt === "function") cleanExt();
+              if (typeof cleanBase === "function") cleanBase();
+            };
+          }
+        : (ext.bind ?? base.bind),
+  };
+}
+
+/**
+ * Defines a composable primitive Feature extension that can be attached
+ * to any compatible primitive instance via `instance.use(feature)` or
+ * declared in `PrimitiveDefinition.features`.
+ */
+export function defineFeature<
+  Options extends object = any,
+  State extends object = any,
+  Api extends object = any,
+  Slots extends Record<string, AnySlot> = any,
+  Ext extends Record<string, unknown> = Record<string, unknown>,
+>(
+  feature: Feature<Options, State, Api, Slots, Ext>
+): Feature<Options, State, Api, Slots, Ext> {
+  return feature;
+}
+
+/**
+ * Defines a markup-free UI primitive composed of state, controlled sync,
+ * composable behaviors (`api`), typed NSH slots, optional Feature extensions,
+ * and optional Agent Bridge metadata.
+ */
+export function definePrimitive<
+  Options extends object,
+  State extends object,
+  Api extends object,
+  Slots extends Record<string, AnySlot>,
+>(
+  definition: PrimitiveDefinition<Options, State, Api, Slots>
+): Primitive<Options, State, Api, Slots> {
+  const slotFactory: SlotFactory<State, Api> = (def) => def;
+  const templateSlots = definition.slots(slotFactory);
+  const name = definition.name;
+  const label = definition.label ?? name;
+
+  type SlotKey = keyof Slots & string;
+
+  return {
+    name,
+    label,
+    definition,
+    slots: templateSlots,
+    create(initialOptions) {
+      let options: Options = initialOptions;
+      const id = initialOptions.id;
+      const baseState = definition.state(options);
+      const initialSync = definition.sync?.(options);
+      const initialState = initialSync
+        ? { ...baseState, ...initialSync }
+        : baseState;
+
+      const store = createStore(initialState, definition.live ?? []);
+      const instanceSlots: Record<string, AnySlot> = { ...templateSlots };
+      const slotExtensions = new Map<string, Partial<AnySlot>[]>();
+      const slotChangeListeners = new Set<(slot: string) => void>();
+      const partsMap = new Map<string, Part<State, Api, any>>();
+      const optionsListeners = new Set<(opts: Options) => void>();
+      const destroyCallbacks = new Set<() => void>();
+      const attachedFeatures = new Map<string, () => void>();
+      const featureNames = new Set<string>();
+      let destroyed = false;
+
+      const recomputeSlot = (slotName: string) => {
+        const list = slotExtensions.get(slotName);
+        const base = (templateSlots as Record<string, AnySlot>)[slotName];
+        if (!list || list.length === 0) {
+          if (base) {
+            instanceSlots[slotName] = base;
+          } else {
+            delete instanceSlots[slotName];
+          }
+        } else {
+          let current: AnySlot | undefined = base;
+          for (const ext of list) {
+            current = composeSlotPair(current, ext);
+          }
+          if (current) {
+            instanceSlots[slotName] = current;
+          }
+        }
+        for (const listener of [...slotChangeListeners]) {
+          listener(slotName);
+        }
+      };
+
+      const controlledKeys =
+        definition.controlled ??
+        DEFAULT_CONTROLLED.filter((key) => key in initialState);
+      const commitKeys = definition.commits ?? [];
+
+      const context: PrimitiveContext<Options, State, string> = {
+        id,
+        label,
+        store,
+        options: () => options,
+        onOptions(listener) {
+          optionsListeners.add(listener);
+          return () => optionsListeners.delete(listener);
+        },
+        onDestroy(cleanup) {
+          if (destroyed) {
+            cleanup();
+            return;
+          }
+          destroyCallbacks.add(cleanup);
+        },
+        ref(slot, key) {
+          if (key !== undefined) {
+            return partsMap.get(`${slot}:${key}`)?.ref;
+          }
+          for (const part of partsMap.values()) {
+            if (part.slot === slot && part.ref) {
+              return part.ref;
+            }
+          }
+          return undefined;
+        },
+        refs(slot) {
+          const out: { key: string; ref: ViewRef; props: any }[] = [];
+          for (const part of partsMap.values()) {
+            if (part.slot === slot && part.ref) {
+              out.push({ key: part.key, ref: part.ref, props: part.props });
+            }
+          }
+          return out;
+        },
+        parts() {
+          return partsMap.values();
+        },
+      };
+
+      const api = definition.api(context);
+
+      const extendSlot = <S extends string>(
+        slotName: S,
+        extension: Partial<SlotDefinition<State, Api, any, any>>
+      ): (() => void) => {
+        let list = slotExtensions.get(slotName);
+        if (!list) {
+          list = [];
+          slotExtensions.set(slotName, list);
+        }
+        list.push(extension as Partial<AnySlot>);
+        recomputeSlot(slotName);
+
+        let removed = false;
+        return () => {
+          if (removed) return;
+          removed = true;
+          const active = slotExtensions.get(slotName);
+          if (!active) return;
+          const idx = active.indexOf(extension as Partial<AnySlot>);
+          if (idx >= 0) {
+            active.splice(idx, 1);
+            if (active.length === 0) {
+              slotExtensions.delete(slotName);
+            }
+            recomputeSlot(slotName);
+          }
+        };
+      };
+
+      const extendApi = (methods: Record<string, unknown>): (() => void) => {
+        const target = api as Record<string, unknown>;
+        const previous = new Map<string, { existed: boolean; value: unknown }>();
+        for (const key of Object.keys(methods)) {
+          previous.set(key, {
+            existed: Object.prototype.hasOwnProperty.call(target, key),
+            value: target[key],
+          });
+          target[key] = methods[key];
+        }
+        let undone = false;
+        return () => {
+          if (undone) return;
+          undone = true;
+          for (const [key, prev] of previous) {
+            if (prev.existed) {
+              target[key] = prev.value;
+            } else {
+              delete target[key];
+            }
+          }
+        };
+      };
+
+      const instance: PrimitiveInstance<Options, State, Api, Slots> = {
+        id,
+        name,
+        label,
+        store,
+        api,
+        slots: instanceSlots as Slots,
+        partsMap,
+        agent: definition.agent,
+        controlledKeys,
+        commitKeys,
+        features: featureNames,
+        options: () => options,
+        syncOptions(next) {
+          options = next;
+          const synced = definition.sync?.(next);
+          if (synced) {
+            store.set(synced);
+          }
+          for (const listener of [...optionsListeners]) {
+            listener(next);
+          }
+        },
+        part<S extends SlotKey>(
+          slot: S,
+          props: SlotProps<Slots[S]> = {} as SlotProps<Slots[S]>
+        ) {
+          const key = keyOf(props as BaseSlotProps & { value?: unknown });
+          const mapKey = `${slot}:${key}`;
+          let existing = partsMap.get(mapKey);
+          if (!existing) {
+            existing = {
+              slot,
+              key,
+              mapKey,
+              id,
+              api,
+              store,
+              props,
+              ref: undefined,
+            };
+            partsMap.set(mapKey, existing);
+          } else {
+            existing.props = props;
+          }
+          return existing as Part<State, Api, SlotProps<Slots[S]>>;
+        },
+        bindRef(part, ref) {
+          part.ref = ref;
+          if (!ref) {
+            return () => {};
+          }
+          const slotDef = instanceSlots[part.slot];
+          const clean = slotDef?.bind?.(ref, part);
+          return () => {
+            if (typeof clean === "function") {
+              clean();
+            }
+            if (part.ref === ref) {
+              part.ref = undefined;
+            }
+          };
+        },
+        use(feature) {
+          if (destroyed) {
+            return () => {};
+          }
+          const existingDispose = attachedFeatures.get(feature.name);
+          if (existingDispose) {
+            return existingDispose;
+          }
+
+          const localCleanups: (() => void)[] = [];
+          const featureCtx: FeatureContext<Options, State, Api, Slots> = {
+            instance,
+            id,
+            store,
+            api,
+            options: () => options,
+            onOptions(listener) {
+              const off = context.onOptions(listener);
+              localCleanups.push(off);
+              return off;
+            },
+            onDestroy(cb) {
+              localCleanups.push(cb);
+            },
+            extendSlot(slotName, ext) {
+              const off = extendSlot(slotName, ext);
+              localCleanups.push(off);
+              return off;
+            },
+            extendApi(methods) {
+              const off = extendApi(methods);
+              localCleanups.push(off);
+              return off;
+            },
+          };
+
+          const result = feature.setup(featureCtx);
+          if (typeof result === "function") {
+            localCleanups.push(result);
+          } else if (result && typeof result === "object") {
+            if (result.api) {
+              localCleanups.push(extendApi(result.api));
+            }
+            if (result.cleanup) {
+              localCleanups.push(result.cleanup);
+            }
+          }
+
+          let disposed = false;
+          const dispose = () => {
+            if (disposed) return;
+            disposed = true;
+            attachedFeatures.delete(feature.name);
+            featureNames.delete(feature.name);
+            destroyCallbacks.delete(dispose);
+            for (let i = localCleanups.length - 1; i >= 0; i--) {
+              localCleanups[i]();
+            }
+            localCleanups.length = 0;
+          };
+
+          attachedFeatures.set(feature.name, dispose);
+          featureNames.add(feature.name);
+          destroyCallbacks.add(dispose);
+          return dispose;
+        },
+        onSlotsChange(listener) {
+          slotChangeListeners.add(listener);
+          return () => slotChangeListeners.delete(listener);
+        },
+        destroy() {
+          if (destroyed) return;
+          destroyed = true;
+          for (const cb of [...destroyCallbacks]) {
+            cb();
+          }
+          destroyCallbacks.clear();
+          attachedFeatures.clear();
+          featureNames.clear();
+          optionsListeners.clear();
+          slotChangeListeners.clear();
+          slotExtensions.clear();
+          partsMap.clear();
+        },
+      };
+
+      if (definition.features) {
+        for (const feature of definition.features) {
+          instance.use(feature);
+        }
+      }
+
+      if (
+        "controller" in options ||
+        definition.options?.["controller" as keyof Options]
+      ) {
+        connectController(
+          context as PrimitiveContext<{ controller?: unknown }, State, string>,
+          api
+        );
+      }
+
+      const stopWatching = watchWhileKept(instance);
+      destroyCallbacks.add(stopWatching);
+
+      return instance;
+    },
+  };
+}

@@ -1,0 +1,6 @@
+nsh-ui-sdk
+Copyright 2026 Morris Liu
+
+This product includes pure state-machine designs and behavioral algorithms
+inspired by and adapted from Vercel Labs UI SDK (https://github.com/vercel-labs/ui),
+licensed under the Apache License, Version 2.0.
