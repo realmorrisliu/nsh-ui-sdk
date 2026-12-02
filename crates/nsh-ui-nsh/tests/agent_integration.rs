@@ -2122,3 +2122,284 @@ fn testing_harness_covers_off_page_confirm_and_ipc_contract() {
         }
     });
 }
+
+#[test]
+fn parts_core_harness_covers_all_five_parts_with_ui_and_agent_parity() {
+    use nsh_core::prelude::{ParentElement, view};
+    use nsh_ui_nsh::{
+        AgentCoreHarness, DialogParts, DialogPartsConfig, ListParts, ListPartsConfig,
+        OffPageDescriptor, SelectParts, SelectPartsConfig, SwitchParts, SwitchPartsConfig,
+        TabsParts, TabsPartsConfig, assert_parts_parity, use_dialog_parts, use_list_parts,
+        use_select_parts, use_switch_parts, use_tabs_parts,
+    };
+
+    #[derive(Clone)]
+    struct PartsState {
+        tabs: TabsParts,
+        tabs_sig: nsh_core::prelude::Signal<String>,
+        select: SelectParts,
+        select_sig: nsh_core::prelude::Signal<String>,
+        switch: SwitchParts,
+        switch_sig: nsh_core::prelude::Signal<bool>,
+        dialog: DialogParts,
+        dialog_sig: nsh_core::prelude::Signal<bool>,
+        list: ListParts,
+        list_sig: nsh_core::prelude::Signal<Option<String>>,
+    }
+
+    let (mut harness, parts) = AgentCoreHarness::mount_with(|| {
+        let tabs_sig = signal("a".to_string());
+        let select_sig = signal("fast".to_string());
+        let switch_sig = signal(false);
+        let dialog_sig = signal(false);
+        let list_sig = signal(Some("item-1".to_string()));
+
+        let tabs = use_tabs_parts(TabsPartsConfig::new(
+            "demo.tabs",
+            "Demo Tabs",
+            vec![
+                AgentItem::new("a", "Alpha"),
+                AgentItem::new("b", "Beta"),
+                AgentItem::new("c", "Gamma"),
+            ],
+            move || tabs_sig.get(),
+            move |next| {
+                tabs_sig.set(next.to_string());
+                Ok(())
+            },
+        ));
+
+        let select = use_select_parts(SelectPartsConfig::new(
+            "demo.select",
+            "Quality Mode",
+            vec![
+                AgentItem::new("fast", "Fast"),
+                AgentItem::new("balanced", "Balanced"),
+                AgentItem::new("accurate", "Accurate"),
+            ],
+            move || Some(select_sig.get()),
+            move |next| {
+                select_sig.set(next.to_string());
+                Ok(())
+            },
+        ));
+
+        let switch = use_switch_parts(SwitchPartsConfig::new(
+            "demo.switch",
+            "Auto Refresh",
+            move || switch_sig.get(),
+            move |next| {
+                switch_sig.set(next);
+                Ok(())
+            },
+        ));
+
+        let dialog = use_dialog_parts(
+            DialogPartsConfig::new("demo.dialog", "Inspector Drawer", dialog_sig, move |next| {
+                dialog_sig.set(next)
+            })
+            .off_page(vec![
+                OffPageDescriptor::new("button")
+                    .id("demo.dialog.inside")
+                    .label("Inside Action"),
+            ]),
+        );
+
+        let list = use_list_parts(
+            ListPartsConfig::new(
+                "demo.list",
+                "Queue Items",
+                move || {
+                    vec![
+                        AgentItem::new("item-1", "Item One"),
+                        AgentItem::new("item-2", "Item Two"),
+                        AgentItem::new("item-3", "Item Three"),
+                    ]
+                },
+                move |key| {
+                    list_sig.set(Some(key.to_string()));
+                    Ok(())
+                },
+            )
+            .selected_fn(move || list_sig.get()),
+        );
+
+        let (dialog_surface, _scope) =
+            dialog.bind_content(view().child(dialog.bind_close(view(), "Close Drawer")));
+
+        let root = view()
+            .child(
+                tabs.bind_list(view())
+                    .child(tabs.bind_trigger(view(), "a", "Alpha"))
+                    .child(tabs.bind_trigger(view(), "b", "Beta"))
+                    .child(tabs.bind_trigger(view(), "c", "Gamma")),
+            )
+            .child(
+                select
+                    .bind_group(view())
+                    .child(select.bind_option(view(), "fast", "Fast"))
+                    .child(select.bind_option(view(), "balanced", "Balanced"))
+                    .child(select.bind_option(view(), "accurate", "Accurate")),
+            )
+            .child(switch.bind(view()))
+            .child(dialog.bind_trigger(view(), "Toggle Drawer"))
+            .child(dialog.bind_backdrop(view()))
+            .child(dialog_surface)
+            .child(
+                list.bind_list(view())
+                    .child(list.bind_item(view(), "item-1", "Item One"))
+                    .child(list.bind_item(view(), "item-2", "Item Two"))
+                    .child(list.bind_item(view(), "item-3", "Item Three")),
+            );
+
+        (
+            root,
+            PartsState {
+                tabs,
+                tabs_sig,
+                select,
+                select_sig,
+                switch,
+                switch_sig,
+                dialog,
+                dialog_sig,
+                list,
+                list_sig,
+            },
+        )
+    });
+
+    harness.with_agent(move |registry| {
+        assert_parts_parity(
+            registry,
+            "demo.tabs",
+            "value",
+            || {
+                parts.tabs.select("b").expect("tabs select");
+            },
+            json!("b"),
+            AgentStep::new("demo.tabs", "select").with_arg(json!("c")),
+            json!("c"),
+        );
+        assert_eq!(parts.tabs_sig.get_untracked(), "c");
+
+        assert_parts_parity(
+            registry,
+            "demo.select",
+            "value",
+            || {
+                parts.select.select("balanced").expect("select option");
+            },
+            json!("balanced"),
+            AgentStep::new("demo.select", "select").with_arg(json!("accurate")),
+            json!("accurate"),
+        );
+        assert_eq!(parts.select_sig.get_untracked(), "accurate");
+
+        assert_parts_parity(
+            registry,
+            "demo.switch",
+            "checked",
+            || {
+                parts.switch.toggle().expect("switch toggle");
+            },
+            json!(true),
+            AgentStep::new("demo.switch", "setChecked").with_arg(json!(false)),
+            json!(false),
+        );
+        assert!(!parts.switch_sig.get_untracked());
+
+        assert_parts_parity(
+            registry,
+            "demo.dialog",
+            "open",
+            || {
+                parts.dialog.open();
+            },
+            json!(true),
+            AgentStep::new("demo.dialog", "setOpen").with_arg(json!(false)),
+            json!(false),
+        );
+        assert!(!parts.dialog_sig.get_untracked());
+
+        assert_parts_parity(
+            registry,
+            "demo.list",
+            "value",
+            || {
+                parts.list.select("item-2").expect("list select");
+            },
+            json!("item-2"),
+            AgentStep::new("demo.list", "select").with_arg(json!("item-3")),
+            json!("item-3"),
+        );
+        assert_eq!(parts.list_sig.get_untracked().as_deref(), Some("item-3"));
+    });
+
+    let _dirty_after_mutations = harness.commit();
+}
+
+#[test]
+fn testing_harness_with_setup_flushes_effects_synchronously_for_parts_reveal() {
+    use nsh_core::prelude::{Owner, effect};
+    use nsh_ui_nsh::{
+        AgentScope, AgentTestHarness, DialogPartsConfig, OffPageDescriptor, SwitchPartsConfig,
+        assert_off_page_auto_reveal, use_dialog_parts, use_switch_parts, with_agent_scope,
+    };
+
+    AgentTestHarness::with_setup(
+        |_registry| {
+            let open = signal(false);
+            let flag = signal(false);
+            let child_owner: Arc<Mutex<Option<Owner>>> = Arc::new(Mutex::new(None));
+            let child_owner_eff = Arc::clone(&child_owner);
+
+            effect(move || {
+                if open.get() {
+                    if child_owner_eff.lock().unwrap().is_some() {
+                        return;
+                    }
+                    let (o, ()) = create_root(move || {
+                        with_agent_scope(
+                            AgentScope::new().reveal_by("demo.modal", true),
+                            move || {
+                                let _ = use_switch_parts(SwitchPartsConfig::new(
+                                    "demo.modal.flag",
+                                    "Verbose Mode",
+                                    move || flag.get(),
+                                    move |next| {
+                                        flag.set(next);
+                                        Ok(())
+                                    },
+                                ));
+                            },
+                        );
+                    });
+                    *child_owner_eff.lock().unwrap() = Some(o);
+                } else if let Some(prev) = child_owner_eff.lock().unwrap().take() {
+                    prev.dispose();
+                }
+            });
+
+            let _dialog = use_dialog_parts(
+                DialogPartsConfig::new("demo.modal", "Modal Settings", open, move |next| {
+                    open.set(next)
+                })
+                .off_page(vec![
+                    OffPageDescriptor::new("switch")
+                        .id("demo.modal.flag")
+                        .label("Verbose Mode"),
+                ]),
+            );
+
+            (flag, child_owner)
+        },
+        |registry, (flag, child_owner)| {
+            assert_off_page_auto_reveal(&registry, "demo.modal.flag", "setChecked", &[json!(true)]);
+            assert!(flag.get_untracked());
+            if let Some(prev) = child_owner.lock().unwrap().take() {
+                prev.dispose();
+            }
+        },
+    );
+}

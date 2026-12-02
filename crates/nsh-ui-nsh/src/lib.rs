@@ -1,4 +1,4 @@
-//! Native Shell (`nsh-core 0.7.2`) integration for `nsh-ui-sdk`.
+//! Native Shell (`nsh-core 0.8.0`) integration for `nsh-ui-sdk`.
 //!
 //! This crate connects the UI-agnostic [`nsh_ui_agent`] semantic Agent Bridge
 //! and [`nsh_ui_behaviors`] state machines to `nsh-core`'s reactive runtime:
@@ -23,6 +23,7 @@ pub mod focus;
 pub mod inline;
 #[cfg(all(feature = "ipc-unix", unix))]
 pub mod ipc;
+pub mod parts;
 pub mod roving;
 pub mod testing;
 pub mod view_ext;
@@ -64,9 +65,20 @@ pub use ipc::{
     ConfirmRequestHook as IpcConfirmRequestHook, DEFAULT_DISPATCH_TIMEOUT, PendingIpcRequest,
     spawn_agent_ipc, start_agent_ipc,
 };
+pub use parts::{
+    DialogParts, DialogPartsConfig, ListParts, ListPartsConfig, SelectParts, SelectPartsConfig,
+    SwitchParts, SwitchPartsConfig, TabsParts, TabsPartsConfig, use_dialog_parts, use_list_parts,
+    use_select_parts, use_switch_parts, use_tabs_parts,
+};
 pub use roving::{
     RovingActivation, RovingFocus, RovingFocusOptions, RovingItemOptions, RovingMember,
     RovingOrientation, RovingStep, provide_roving_focus, use_roving_focus,
+};
+#[cfg(all(feature = "ipc-unix", unix))]
+pub use testing::assert_ipc_socket_contract;
+pub use testing::{
+    AgentCoreHarness, AgentTestHarness, assert_confirm_token_guardrail,
+    assert_off_page_auto_reveal, assert_parts_parity,
 };
 pub use view_ext::AgentViewExt;
 

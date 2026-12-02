@@ -3,7 +3,7 @@
   "packages": [
     {
       "name": "nsh-ui-sdk",
-      "version": "0.6.0",
+      "version": "0.7.0",
       "path": "../..",
       "exports": {
         "nsh-ui-sdk": "src/index.tsx",

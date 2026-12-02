@@ -4,9 +4,16 @@
 //! `create_root`, cold-start `offPage` auto-reveal verification, two-phase
 //! `confirmToken` guardrail checks, and Unix-socket IPC round-trip contracts.
 
-use nsh_core::element::{Runtime, create_root};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use nsh_core::element::{AnyElement, IntoElement, Root, Runtime, create_root};
+use nsh_core::geometry::{px, size};
+use nsh_core::{ApproxTextEngine, Core};
 use nsh_ui_agent::{
-    ActOptions, AgentRegistry, AgentSnapshotOptions, AgentStep, AgentStepResult, AllowDecision,
+    ActOptions, AgentComponent, AgentRegistry, AgentSnapshotOptions, AgentStep, AgentStepResult,
+    AllowDecision, ChangeSource, ObserveOptions, ObservedChange,
 };
 use serde_json::Value;
 
@@ -14,6 +21,42 @@ use crate::{provide_agent_registry, provide_layer_stack};
 
 #[cfg(all(feature = "ipc-unix", unix))]
 static TEST_SOCK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+type CoreMountBuilder = Box<dyn FnOnce() -> AnyElement>;
+type CoreDispatchFn = Box<dyn FnMut(&AgentRegistry)>;
+
+struct PendingCoreMount {
+    registry: AgentRegistry,
+    build: CoreMountBuilder,
+}
+
+thread_local! {
+    static PENDING_CORE_MOUNT: RefCell<Option<PendingCoreMount>> = const { RefCell::new(None) };
+    static CORE_EVENT_DISPATCH: RefCell<Option<CoreDispatchFn>> = const { RefCell::new(None) };
+}
+
+mod core_harness {
+    use nsh_core::prelude::*;
+
+    use super::{CORE_EVENT_DISPATCH, PENDING_CORE_MOUNT};
+    use crate::{provide_agent_registry, provide_layer_stack};
+
+    #[component]
+    pub fn CoreHarnessRoot() -> impl IntoElement {
+        let pending = PENDING_CORE_MOUNT
+            .with(|slot| slot.borrow_mut().take())
+            .expect("AgentCoreHarness pending mount missing");
+        let reg = pending.registry.clone();
+        provide_agent_registry(pending.registry);
+        let _ = provide_layer_stack();
+        on_host_event("__nsh_agent_core_exec", move |_| {
+            if let Some(mut cb) = CORE_EVENT_DISPATCH.with(|slot| slot.borrow_mut().take()) {
+                cb(&reg);
+            }
+        });
+        (pending.build)()
+    }
+}
 
 /// Headless NSH runtime harness for fast unit and integration tests.
 pub struct AgentTestHarness;
@@ -36,6 +79,234 @@ impl AgentTestHarness {
             f(registry);
         });
         owner.dispose();
+    }
+
+    /// Two-phase reactive harness: runs `setup(registry)` inside `create_root`
+    /// (establishing signals, `effect`s, and component registrations), then runs
+    /// `check(registry, state)` *after* `create_root` returns so reactive
+    /// `effect`s flush synchronously on `signal.set(...)`.
+    pub fn with_setup<T, S, C>(setup: S, check: C)
+    where
+        S: FnOnce(AgentRegistry) -> T,
+        C: FnOnce(AgentRegistry, T),
+    {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let registry = AgentRegistry::new();
+        let setup_registry = registry.clone();
+        let (owner, state) = create_root(move || {
+            provide_agent_registry(setup_registry.clone());
+            let _ = provide_layer_stack();
+            setup(setup_registry)
+        });
+        check(registry, state);
+        owner.dispose();
+    }
+}
+
+/// Real `nsh_core::Core` view-mounting harness (`ApproxTextEngine`, `800x600`)
+/// providing ambient [`AgentRegistry`] and [`crate::AgentLayerStack`] across
+/// real element mounting, layout commits, focus scopes, and `watch_order`.
+pub struct AgentCoreHarness {
+    core: Core<ApproxTextEngine>,
+    registry: AgentRegistry,
+}
+
+impl AgentCoreHarness {
+    /// Mounts a component builder returning `(element, state)` inside a real
+    /// `Core<ApproxTextEngine>` instance and commits the initial view tree.
+    pub fn mount_with<T: 'static, F, E>(build: F) -> (Self, T)
+    where
+        F: FnOnce() -> (E, T) + 'static,
+        E: IntoElement + 'static,
+    {
+        let registry = AgentRegistry::new();
+        let state_slot: Rc<RefCell<Option<T>>> = Rc::new(RefCell::new(None));
+        let state_capture = Rc::clone(&state_slot);
+        let builder: CoreMountBuilder = Box::new(move || {
+            let (el, state) = build();
+            *state_capture.borrow_mut() = Some(state);
+            el.into_element()
+        });
+
+        PENDING_CORE_MOUNT.with(|slot| {
+            *slot.borrow_mut() = Some(PendingCoreMount {
+                registry: registry.clone(),
+                build: builder,
+            });
+        });
+
+        let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+        core.mount_root(&Root::new::<core_harness::CoreHarnessRoot>(|| ()));
+        core.commit();
+
+        let state = state_slot
+            .borrow_mut()
+            .take()
+            .expect("AgentCoreHarness builder must populate state during mount_root");
+        (Self { core, registry }, state)
+    }
+
+    /// Mounts a component builder inside `Core<ApproxTextEngine>` and commits
+    /// the initial view tree.
+    pub fn mount<F, E>(build: F) -> Self
+    where
+        F: FnOnce() -> E + 'static,
+        E: IntoElement + 'static,
+    {
+        let (harness, ()) = Self::mount_with(move || (build(), ()));
+        harness
+    }
+
+    /// Returns a reference to the ambient [`AgentRegistry`].
+    pub fn registry(&self) -> &AgentRegistry {
+        &self.registry
+    }
+
+    /// Commits pending reactive changes and returns whether a mount batch was emitted.
+    pub fn commit(&mut self) -> bool {
+        self.core.commit().is_some()
+    }
+
+    /// Executes `f(&registry)` inside `Core`'s reactive owner via host event
+    /// and flushes `commit()`.
+    pub fn with_agent<R: 'static>(&mut self, f: impl FnOnce(&AgentRegistry) -> R + 'static) -> R {
+        let out: Rc<RefCell<Option<R>>> = Rc::new(RefCell::new(None));
+        let out_capture = Rc::clone(&out);
+        let mut opt_f = Some(f);
+        CORE_EVENT_DISPATCH.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |reg| {
+                if let Some(cb) = opt_f.take() {
+                    *out_capture.borrow_mut() = Some(cb(reg));
+                }
+            }));
+        });
+        self.core.host_event("__nsh_agent_core_exec", &Value::Null);
+        self.core.commit();
+        out.borrow_mut()
+            .take()
+            .expect("AgentCoreHarness dispatch did not execute")
+    }
+
+    /// Takes a snapshot inside `Core`'s reactive context.
+    pub fn snapshot(&mut self, opts: AgentSnapshotOptions) -> Vec<AgentComponent> {
+        self.with_agent(move |reg| reg.snapshot(&opts))
+    }
+
+    /// Executes agent steps inside `Core`'s reactive context (allow-all policy)
+    /// and commits any resulting view updates.
+    pub fn act(&mut self, steps: &[AgentStep]) -> Vec<AgentStepResult> {
+        let steps_owned = steps.to_vec();
+        self.with_agent(move |reg| reg.act(&steps_owned, Some(&|_| true)))
+    }
+}
+
+/// Asserts that mutating a headless parts control via a simulated UI action
+/// (`ChangeSource::Pointer`) and via an Agent `act` step (`ChangeSource::Agent`)
+/// produce matching `state_key` snapshot values and emit attributed [`ObservedChange`]
+/// events on `target_id`.
+pub fn assert_parts_parity(
+    registry: &AgentRegistry,
+    target_id: &str,
+    state_key: &str,
+    ui_action: impl FnOnce(),
+    expected_after_ui: Value,
+    agent_step: AgentStep,
+    expected_after_agent: Value,
+) {
+    let events: Arc<Mutex<Vec<ObservedChange>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = Arc::clone(&events);
+    let _guard = registry.observe(
+        move |change| {
+            events_sink
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(change.clone());
+        },
+        ObserveOptions::default(),
+    );
+
+    let matches_target = |comp: &AgentComponent| -> bool {
+        comp.r#ref == target_id
+            || comp.label.as_deref() == Some(target_id)
+            || comp.state.get("id").and_then(Value::as_str) == Some(target_id)
+    };
+    let change_matches = |ev: &ObservedChange| -> bool {
+        ev.id == target_id || ev.r#ref == target_id || ev.label.as_deref() == Some(target_id)
+    };
+
+    ui_action();
+
+    let resolved_ui_ref = {
+        let recorded = events.lock().unwrap_or_else(|e| e.into_inner());
+        let ev = recorded
+            .iter()
+            .find(|ev| {
+                change_matches(ev)
+                    && ev.source == ChangeSource::Pointer
+                    && ev.value == expected_after_ui
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected ObservedChange from ChangeSource::Pointer with value {expected_after_ui} for `{target_id}`, got: {recorded:?}"
+                )
+            });
+        ev.r#ref.clone()
+    };
+
+    let snap_ui = registry.snapshot(&AgentSnapshotOptions {
+        include_off_page: Some(true),
+        ..Default::default()
+    });
+    let comp_ui = snap_ui
+        .iter()
+        .find(|c| c.r#ref == resolved_ui_ref || matches_target(c))
+        .unwrap_or_else(|| {
+            panic!("assert_parts_parity: control `{target_id}` ({resolved_ui_ref}) missing after UI action")
+        });
+    assert_eq!(
+        comp_ui.state.get(state_key),
+        Some(&expected_after_ui),
+        "assert_parts_parity: `{target_id}` state[{state_key}] mismatch after UI action"
+    );
+
+    events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let results = registry.act(&[agent_step], Some(&|_| true));
+    let res = results
+        .into_iter()
+        .next()
+        .expect("act must return one result");
+    assert!(
+        res.ok,
+        "assert_parts_parity: agent step on `{target_id}` failed: {res:?}"
+    );
+    let resolved_agent_ref = res.r#ref.clone();
+
+    let snap_agent = registry.snapshot(&AgentSnapshotOptions {
+        include_off_page: Some(true),
+        ..Default::default()
+    });
+    let comp_agent = snap_agent
+        .iter()
+        .find(|c| c.r#ref == resolved_agent_ref || matches_target(c))
+        .unwrap_or_else(|| {
+            panic!("assert_parts_parity: control `{target_id}` ({resolved_agent_ref}) missing after Agent act")
+        });
+    assert_eq!(
+        comp_agent.state.get(state_key),
+        Some(&expected_after_agent),
+        "assert_parts_parity: `{target_id}` state[{state_key}] mismatch after Agent act"
+    );
+    {
+        let recorded = events.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            recorded
+                .iter()
+                .any(|ev| (change_matches(ev) || ev.r#ref == resolved_agent_ref)
+                    && ev.source == ChangeSource::Agent
+                    && ev.value == expected_after_agent),
+            "expected ObservedChange from ChangeSource::Agent with value {expected_after_agent} for `{target_id}`, got: {recorded:?}"
+        );
     }
 }
 
