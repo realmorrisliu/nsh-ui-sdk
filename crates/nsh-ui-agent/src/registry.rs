@@ -168,6 +168,7 @@ pub struct ComponentDescriptor {
     pub secret: bool,
     pub closed: bool,
     pub reveals: bool,
+    pub auto_observe: bool,
     pub confirm: Option<String>,
     pub scope: AgentScopeMeta,
     pub version: Option<VersionFn>,
@@ -191,6 +192,7 @@ impl ComponentDescriptor {
             secret: false,
             closed: false,
             reveals: false,
+            auto_observe: false,
             confirm: None,
             scope: AgentScopeMeta::default(),
             version: None,
@@ -392,6 +394,14 @@ impl ComponentDescriptor {
         self.controlled_keys = keys.into_iter().map(Into::into).collect();
         self
     }
+
+    /// Automatically diffs pre/post action state during `act()` and emits
+    /// `ObservedChange` events whenever the handler didn't already call
+    /// `emit_change` manually.
+    pub fn auto_observe(mut self, enabled: bool) -> Self {
+        self.auto_observe = enabled;
+        self
+    }
 }
 
 /// Descriptor for declaring a cold-start `offPage: true` semantic control stub
@@ -577,6 +587,7 @@ struct LiveEntry {
     secret: bool,
     closed: bool,
     reveals: bool,
+    auto_observe: bool,
     confirm: Option<String>,
     version: Option<VersionFn>,
     controlled_keys: Vec<String>,
@@ -969,6 +980,7 @@ impl AgentRegistry {
             secret: descriptor.secret,
             closed: descriptor.closed,
             reveals: descriptor.reveals,
+            auto_observe: descriptor.auto_observe,
             confirm: descriptor.confirm,
             version: descriptor.version,
             controlled_keys: descriptor.controlled_keys,
@@ -2069,45 +2081,45 @@ impl AgentRegistry {
             }
         }
 
-        // Stage 8: Settle & verify.
+        // Stage 8: Settle, verify & auto-observe.
         if ok {
             self.run_settle(options);
 
-            if !is_pending && mutation.verifiable && !mutation.is_idempotent {
-                let (still_mounted, after_commit, after_change) = {
-                    let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    let mounted = inner
-                        .entries_by_id
-                        .get(&entry.id)
-                        .is_some_and(|e| e.token == entry.token);
-                    let commit = inner.last_commit_by_id.get(&entry.id).copied().unwrap_or(0);
-                    let change = inner.last_change_by_id.get(&entry.id).copied().unwrap_or(0);
-                    (mounted, commit, change)
-                };
+            let (still_mounted, after_commit, after_change) = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let mounted = inner
+                    .entries_by_id
+                    .get(&entry.id)
+                    .is_some_and(|e| e.token == entry.token);
+                let commit = inner.last_commit_by_id.get(&entry.id).copied().unwrap_or(0);
+                let change = inner.last_change_by_id.get(&entry.id).copied().unwrap_or(0);
+                (mounted, commit, change)
+            };
 
-                if still_mounted {
-                    let after_state = read_raw_state(&entry);
-                    let after_version = entry.version.as_ref().map(|f| f());
-                    let state_changed = match mutation.key.as_deref() {
-                        Some(key) => after_state.get(key) != before_state.get(key),
-                        None => after_state != before_state || after_version != before_version,
-                    };
-                    let is_controlled = mutation
-                        .key
-                        .as_deref()
-                        .is_some_and(|k| entry.controlled_keys.iter().any(|ck| ck == k));
-                    let took = if is_controlled {
-                        state_changed
-                    } else {
-                        state_changed
-                            || after_commit != before_commit
-                            || after_change != before_change
-                    };
-                    if !took {
-                        ok = false;
-                        error = Some(AgentErrorCode::DidNotTake);
-                    }
+            if !is_pending && mutation.verifiable && !mutation.is_idempotent && still_mounted {
+                let after_state = read_raw_state(&entry);
+                let after_version = entry.version.as_ref().map(|f| f());
+                let state_changed = match mutation.key.as_deref() {
+                    Some(key) => after_state.get(key) != before_state.get(key),
+                    None => after_state != before_state || after_version != before_version,
+                };
+                let is_controlled = mutation
+                    .key
+                    .as_deref()
+                    .is_some_and(|k| entry.controlled_keys.iter().any(|ck| ck == k));
+                let took = if is_controlled {
+                    state_changed
+                } else {
+                    state_changed || after_commit != before_commit || after_change != before_change
+                };
+                if !took {
+                    ok = false;
+                    error = Some(AgentErrorCode::DidNotTake);
                 }
+            }
+
+            if ok && !is_pending && still_mounted {
+                self.emit_auto_observe_diff(&entry, &before_state, before_change);
             }
         }
 
@@ -2203,6 +2215,14 @@ impl AgentRegistry {
                     return false;
                 };
 
+                let before_change = {
+                    let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner
+                        .last_change_by_id
+                        .get(&revealer.id)
+                        .copied()
+                        .unwrap_or(0)
+                };
                 let ctx = ActionContext {
                     registry: self.clone(),
                     r#ref: revealer.r#ref.clone(),
@@ -2214,9 +2234,50 @@ impl AgentRegistry {
                     return false;
                 }
                 self.run_settle(options);
+                self.emit_auto_observe_diff(&revealer, &current_state, before_change);
             }
         }
         true
+    }
+
+    fn emit_auto_observe_diff(
+        &self,
+        entry: &LiveEntry,
+        before_state: &BTreeMap<String, Value>,
+        before_change: u64,
+    ) {
+        if !entry.auto_observe {
+            return;
+        }
+        let after_change = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.last_change_by_id.get(&entry.id).copied().unwrap_or(0)
+        };
+        if after_change != before_change {
+            return;
+        }
+        let after_state = read_raw_state(entry);
+        let mut keys: Vec<String> = before_state
+            .keys()
+            .chain(after_state.keys())
+            .cloned()
+            .collect();
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            let prev = before_state.get(&key).cloned().unwrap_or(Value::Null);
+            let next = after_state.get(&key).cloned().unwrap_or(Value::Null);
+            if prev != next {
+                self.emit_change(
+                    &entry.id,
+                    key,
+                    next,
+                    prev,
+                    "agent-action",
+                    ChangeSource::Agent,
+                );
+            }
+        }
     }
 }
 

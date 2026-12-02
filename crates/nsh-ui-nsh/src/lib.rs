@@ -24,6 +24,8 @@ pub mod inline;
 #[cfg(all(feature = "ipc-unix", unix))]
 pub mod ipc;
 pub mod roving;
+pub mod testing;
+pub mod view_ext;
 
 pub use agent::{
     AgentControlHandle, AgentScope, MappedSignalControl, SignalControl, current_agent_scope,
@@ -38,7 +40,8 @@ pub use agent::{
 pub use base::{
     AgentMenuItem, agent_accordion, agent_button, agent_checkbox, agent_combobox, agent_dialog,
     agent_input, agent_menu, agent_number_input, agent_popover, agent_radio_group,
-    agent_secret_input, agent_select, agent_slider, agent_switch, agent_tabs_panel,
+    agent_searchable_select, agent_secret_input, agent_select, agent_slider, agent_switch,
+    agent_tabs_panel,
 };
 pub use behaviors::{
     AgentLayerStack, SelectionHandle, TypeaheadHandle, provide_layer_stack, use_layer_stack,
@@ -48,7 +51,13 @@ pub use focus::{
     FocusScopeHandle, FocusScopeOptions, provide_focus_scope, use_focus_scope,
     use_focus_scope_context,
 };
-pub use inline::{AgentDisclosureLayerOptions, use_agent_disclosure_layer};
+pub use inline::{
+    AgentActionBinding, AgentComboboxBinding, AgentCommandPaletteOptions,
+    AgentDisclosureLayerOptions, AgentListBinding, AgentSelectBinding, AgentStatusBinding,
+    AgentTextBinding, AgentToggleBinding, use_agent_action_ctl, use_agent_combobox_ctl,
+    use_agent_command_palette, use_agent_disclosure_layer, use_agent_list, use_agent_select,
+    use_agent_status, use_agent_tabs, use_agent_tabs_group, use_agent_text, use_agent_toggle,
+};
 #[cfg(all(feature = "ipc-unix", unix))]
 pub use ipc::{
     AgentIpcOptions, AgentIpcQueue, AgentIpcReceiver, AllowDecisionPolicy,
@@ -59,6 +68,7 @@ pub use roving::{
     RovingActivation, RovingFocus, RovingFocusOptions, RovingItemOptions, RovingMember,
     RovingOrientation, RovingStep, provide_roving_focus, use_roving_focus,
 };
+pub use view_ext::AgentViewExt;
 
 // Re-export sibling crates and key types for downstream app ergonomics.
 pub use nsh_ui_agent;

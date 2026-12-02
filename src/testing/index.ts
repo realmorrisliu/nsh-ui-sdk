@@ -40,6 +40,7 @@ export function createMockViewRef(label?: string): MockViewRef {
       ref.blurCount++;
     },
     clearSelection() {},
+    selectAll() {},
     async measure(): Promise<{ bounds: Bounds; pagePosition: Point } | null> {
       return {
         bounds: { origin: { x: 0, y: 0 }, size: { width: 100, height: 44 } },

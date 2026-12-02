@@ -1485,3 +1485,640 @@ fn base_extended_primitives_cover_form_and_disclosure_controls() {
 
     assert!(passed.load(std::sync::atomic::Ordering::SeqCst));
 }
+
+#[test]
+fn tier_b_getter_setter_hooks_drive_domain_state_and_auto_observe_without_emit_glue() {
+    use nsh_ui_nsh::{
+        AgentActionBinding, AgentComboboxBinding, AgentListBinding, AgentSelectBinding,
+        AgentStatusBinding, AgentTextBinding, AgentToggleBinding, OffPageDescriptor,
+        use_agent_action_ctl, use_agent_combobox_ctl, use_agent_list, use_agent_select,
+        use_agent_status, use_agent_tabs, use_agent_text, use_agent_toggle,
+    };
+
+    #[derive(Clone, Default)]
+    struct DomainStore {
+        tab: String,
+        bucket: Option<String>,
+        hidden_flag: bool,
+        compact: bool,
+        search: String,
+        secret_key: String,
+        combo_q: String,
+        combo_val: Option<String>,
+        selected_row: Option<String>,
+        opened_row: Option<String>,
+        synced_count: usize,
+    }
+
+    let store = Arc::new(Mutex::new(DomainStore {
+        tab: "overview".to_string(),
+        bucket: None,
+        hidden_flag: false,
+        compact: false,
+        search: String::new(),
+        secret_key: "sk-old".to_string(),
+        combo_q: String::new(),
+        combo_val: None,
+        selected_row: Some("AAPL".to_string()),
+        opened_row: None,
+        synced_count: 0,
+    }));
+
+    with_runtime(|| {
+        let registry = AgentRegistry::new();
+        provide_agent_registry(registry.clone());
+
+        let observed = Arc::new(Mutex::new(Vec::<ObservedChange>::new()));
+        let observed_cb = Arc::clone(&observed);
+        let _obs_guard = registry.observe(
+            move |ev| observed_cb.lock().unwrap().push(ev.clone()),
+            ObserveOptions::default(),
+        );
+
+        let _ = use_agent_tabs(
+            AgentSelectBinding::tabs(
+                "domain.tabs",
+                "Workspace Tabs",
+                vec![
+                    AgentItem::new("overview", "Overview"),
+                    AgentItem::new("settings", "Settings"),
+                ],
+                {
+                    let s = Arc::clone(&store);
+                    move || s.lock().unwrap().tab.clone()
+                },
+                {
+                    let s = Arc::clone(&store);
+                    move |next| {
+                        s.lock().unwrap().tab = next.to_string();
+                        Ok(())
+                    }
+                },
+            )
+            .off_page_for(
+                "settings",
+                OffPageDescriptor::new("switch")
+                    .id("domain.tabs.settings.auto")
+                    .label("Auto Refresh"),
+            ),
+        );
+
+        let _ = use_agent_select(
+            AgentSelectBinding::select(
+                "domain.bucket",
+                "Bucket",
+                vec![
+                    AgentItem::new("core", "Core"),
+                    AgentItem::new("watch", "Watchlist"),
+                ],
+                {
+                    let s = Arc::clone(&store);
+                    move || s.lock().unwrap().bucket.clone()
+                },
+                {
+                    let s = Arc::clone(&store);
+                    move |next| {
+                        s.lock().unwrap().bucket = Some(next.to_string());
+                        Ok(())
+                    }
+                },
+            )
+            .hidden_fn({
+                let s = Arc::clone(&store);
+                move || s.lock().unwrap().hidden_flag
+            }),
+        );
+
+        let _ = use_agent_toggle(AgentToggleBinding::new(
+            "domain.compact",
+            "Compact Mode",
+            {
+                let s = Arc::clone(&store);
+                move || s.lock().unwrap().compact
+            },
+            {
+                let s = Arc::clone(&store);
+                move |next| {
+                    s.lock().unwrap().compact = next;
+                    Ok(())
+                }
+            },
+        ));
+
+        let _ = use_agent_text(AgentTextBinding::search(
+            "domain.search",
+            "Search",
+            {
+                let s = Arc::clone(&store);
+                move || s.lock().unwrap().search.clone()
+            },
+            {
+                let s = Arc::clone(&store);
+                move |next| {
+                    s.lock().unwrap().search = next.to_string();
+                    Ok(())
+                }
+            },
+        ));
+
+        let _ = use_agent_text(AgentTextBinding::secret(
+            "domain.secret",
+            "Provider Key",
+            {
+                let s = Arc::clone(&store);
+                move || s.lock().unwrap().secret_key.clone()
+            },
+            {
+                let s = Arc::clone(&store);
+                move |next| {
+                    s.lock().unwrap().secret_key = next.to_string();
+                    Ok(())
+                }
+            },
+        ));
+
+        let _ = use_agent_action_ctl(
+            AgentActionBinding::new("domain.sync", "Sync All", {
+                let s = Arc::clone(&store);
+                move || {
+                    s.lock().unwrap().synced_count += 1;
+                    Ok(())
+                }
+            })
+            .confirm("Run full sync?"),
+        );
+
+        let _ = use_agent_combobox_ctl(
+            AgentComboboxBinding::new(
+                "domain.picker",
+                "Ticker Picker",
+                {
+                    let s = Arc::clone(&store);
+                    move || s.lock().unwrap().combo_q.clone()
+                },
+                {
+                    let s = Arc::clone(&store);
+                    move |q| {
+                        s.lock().unwrap().combo_q = q.to_string();
+                        Ok(())
+                    }
+                },
+                {
+                    let s = Arc::clone(&store);
+                    move || s.lock().unwrap().combo_val.clone()
+                },
+                {
+                    let s = Arc::clone(&store);
+                    move |v| {
+                        s.lock().unwrap().combo_val = Some(v.to_string());
+                        Ok(())
+                    }
+                },
+                || {
+                    vec![
+                        AgentItem::new("NVDA", "Nvidia"),
+                        AgentItem::new("MSFT", "Microsoft"),
+                    ]
+                },
+            )
+            .closed(true)
+            .on_clear({
+                let s = Arc::clone(&store);
+                move || {
+                    let mut st = s.lock().unwrap();
+                    st.combo_q.clear();
+                    st.combo_val = None;
+                    Ok(())
+                }
+            }),
+        );
+
+        let _ = use_agent_list(
+            AgentListBinding::new(
+                "domain.list",
+                "Watchlist Rows",
+                || {
+                    vec![
+                        AgentItem::new("AAPL", "Apple"),
+                        AgentItem::new("COST", "Costco"),
+                    ]
+                },
+                {
+                    let s = Arc::clone(&store);
+                    move |v| {
+                        s.lock().unwrap().selected_row = Some(v.to_string());
+                        Ok(())
+                    }
+                },
+            )
+            .selected_fn({
+                let s = Arc::clone(&store);
+                move || s.lock().unwrap().selected_row.clone()
+            })
+            .on_open({
+                let s = Arc::clone(&store);
+                move |v| {
+                    s.lock().unwrap().opened_row = Some(v.to_string());
+                    Ok(())
+                }
+            }),
+        );
+
+        let _ = use_agent_status(
+            AgentStatusBinding::new("domain.status", "Sync Status", {
+                let s = Arc::clone(&store);
+                move || {
+                    BTreeMap::from([("synced".to_string(), json!(s.lock().unwrap().synced_count))])
+                }
+            })
+            .text_fn(|| vec!["Idle".to_string()]),
+        );
+
+        let res = registry.act(
+            &[
+                AgentStep::new("domain.tabs", "setValue").with_arg("settings"),
+                AgentStep::new("domain.bucket", "setValue").with_arg("watch"),
+                AgentStep::new("domain.compact", "toggle"),
+                AgentStep::new("domain.search", "setQuery").with_arg("cost"),
+                AgentStep::new("domain.secret", "setValue").with_arg("sk-new"),
+                AgentStep::new("domain.picker", "setQuery").with_arg("nv"),
+                AgentStep::new("domain.picker", "select").with_arg("NVDA"),
+                AgentStep::new("domain.list", "select").with_arg("COST"),
+                AgentStep::new("domain.list", "open").with_arg("AAPL"),
+                AgentStep::new("domain.sync", "press"),
+            ],
+            Some(&|_| true),
+        );
+        assert!(res.iter().all(|r| r.ok), "tier B act failed: {res:?}");
+
+        let st = store.lock().unwrap();
+        assert_eq!(st.tab, "settings");
+        assert_eq!(st.bucket.as_deref(), Some("watch"));
+        assert!(st.compact);
+        assert_eq!(st.search, "cost");
+        assert_eq!(st.secret_key, "sk-new");
+        assert_eq!(st.combo_q, "nv");
+        assert_eq!(st.combo_val.as_deref(), Some("NVDA"));
+        assert_eq!(st.selected_row.as_deref(), Some("COST"));
+        assert_eq!(st.opened_row.as_deref(), Some("AAPL"));
+        assert_eq!(st.synced_count, 1);
+        drop(st);
+
+        // Auto-observe fired for every state mutation without manual emit_change calls,
+        // and secret key updates remained redacted.
+        let events = observed.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.id == "domain.tabs" && e.key == "value" && e.value == json!("settings"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.id == "domain.bucket" && e.key == "value" && e.value == json!("watch"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.id == "domain.compact" && e.key == "checked" && e.value == json!(true))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.id == "domain.search" && e.key == "query" && e.value == json!("cost"))
+        );
+        let sec_ev = events
+            .iter()
+            .find(|e| e.id == "domain.secret" && e.key == "value")
+            .expect("secret change observed");
+        assert_eq!(sec_ev.previous, json!(REDACTED));
+        assert_eq!(sec_ev.value, json!(REDACTED));
+    });
+}
+
+#[test]
+fn view_ext_binds_agent_controls_focus_and_roving_items_on_core_view() {
+    use std::cell::RefCell;
+
+    use nsh_core::element::Root;
+    use nsh_core::prelude::*;
+    use nsh_core::{ApproxTextEngine, Core};
+    use nsh_ui_nsh::{
+        AgentCommandPaletteOptions, AgentSelectBinding, AgentViewExt, FocusScopeOptions,
+        RovingFocusOptions, provide_layer_stack, use_agent_command_palette, use_agent_tabs_group,
+        use_focus_scope,
+    };
+
+    #[derive(Clone)]
+    struct Harness {
+        registry: AgentRegistry,
+        press_count: Arc<Mutex<usize>>,
+        deleted_count: Arc<Mutex<usize>>,
+        selected_item: Arc<Mutex<Option<String>>>,
+    }
+
+    thread_local! {
+        static HARNESS: RefCell<Option<Harness>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn ViewExtDemo() -> impl IntoElement {
+        let h = HARNESS.with(|cell| cell.borrow().clone().expect("harness set"));
+        nsh_ui_nsh::provide_agent_registry(h.registry.clone());
+        let _ = provide_layer_stack();
+
+        let checked = signal(false);
+        let palette_open = signal(false);
+        let palette_query = signal(String::new());
+        let tab = signal("overview".to_string());
+
+        let modal_box = element_ref();
+        let modal_open = signal(true);
+        let scope = use_focus_scope(modal_open, modal_box, None, FocusScopeOptions::new());
+
+        let _palette = use_agent_command_palette(
+            palette_open,
+            move |next| palette_open.set(next),
+            palette_query,
+            move |q| {
+                palette_query.set(q.to_string());
+                Ok(())
+            },
+            move || {
+                vec![
+                    AgentItem::new("AAPL", "Apple"),
+                    AgentItem::new("MSFT", "Microsoft"),
+                ]
+            },
+            {
+                let sel = Arc::clone(&h.selected_item);
+                move |id| {
+                    *sel.lock().unwrap() = Some(id.to_string());
+                    Ok(())
+                }
+            },
+            AgentCommandPaletteOptions::new("cmd.palette", "Command Palette")
+                .query_id("cmd.palette.query")
+                .results_id("cmd.palette.results"),
+        );
+
+        let (_tabs, roving) = use_agent_tabs_group(
+            AgentSelectBinding::tabs(
+                "nav.tabs",
+                "Sections",
+                vec![
+                    AgentItem::new("overview", "Overview"),
+                    AgentItem::new("settings", "Settings"),
+                ],
+                move || tab.get(),
+                move |next| {
+                    tab.set(next.to_string());
+                    Ok(())
+                },
+            ),
+            RovingFocusOptions::new(),
+        );
+
+        on_host_event("agent_cmd", {
+            let reg = h.registry.clone();
+            let pc = Arc::clone(&h.press_count);
+            let dc = Arc::clone(&h.deleted_count);
+            let sel = Arc::clone(&h.selected_item);
+            move |data| match data.as_str() {
+                Some("verify_basic") => {
+                    let snap = reg.snapshot(&AgentSnapshotOptions {
+                        include_off_page: Some(true),
+                        ..Default::default()
+                    });
+                    assert!(snap.iter().any(|c| c.label.as_deref() == Some("Save")));
+                    assert!(snap.iter().any(|c| {
+                        c.label.as_deref() == Some("Delete")
+                            && c.confirm.as_deref() == Some("Delete this item?")
+                    }));
+                    assert!(
+                        snap.iter()
+                            .any(|c| c.label.as_deref() == Some("Search")
+                                && c.off_page == Some(true))
+                    );
+                    assert!(
+                        snap.iter()
+                            .any(|c| c.label.as_deref() == Some("Results")
+                                && c.off_page == Some(true))
+                    );
+
+                    let allow_with_confirm = |req: &nsh_ui_nsh::AgentActionRequest| {
+                        if req.confirm.is_some() {
+                            nsh_ui_nsh::AllowDecision::RequireConfirmation
+                        } else {
+                            nsh_ui_nsh::AllowDecision::Allow
+                        }
+                    };
+                    let opts = || nsh_ui_nsh::ActOptions {
+                        allow_decision: Some(&allow_with_confirm),
+                        ..Default::default()
+                    };
+
+                    let res = reg.act_with_options(
+                        &[
+                            AgentStep::new("btn.save", "press"),
+                            AgentStep::new("sw.live", "toggle"),
+                            AgentStep::new("btn.delete", "press"),
+                        ],
+                        opts(),
+                    );
+                    assert!(res[0].ok);
+                    assert!(res[1].ok);
+                    assert!(!res[2].ok);
+                    assert!(res[2].confirm_token.is_some());
+                    assert_eq!(*pc.lock().unwrap(), 1);
+                    assert_eq!(*dc.lock().unwrap(), 0);
+
+                    let token = res[2].confirm_token.clone().unwrap();
+                    let confirm_res = reg.act_with_options(
+                        &[AgentStep::new("btn.delete", "press").with_confirm_token(token)],
+                        opts(),
+                    );
+                    assert!(confirm_res[0].ok);
+                    assert_eq!(*dc.lock().unwrap(), 1);
+
+                    let reveal_res = reg.act_with_options(
+                        &[AgentStep::new("cmd.palette.query", "setValue").with_arg("aapl")],
+                        opts(),
+                    );
+                    assert!(
+                        reveal_res[0].ok,
+                        "palette auto-reveal failed: {reveal_res:?}"
+                    );
+                }
+                Some("select_palette") => {
+                    let select_res = reg.act_with_options(
+                        &[AgentStep::new("cmd.palette.results", "select").with_arg("AAPL")],
+                        nsh_ui_nsh::ActOptions {
+                            allow_decision: Some(&|_| nsh_ui_nsh::AllowDecision::Allow),
+                            ..Default::default()
+                        },
+                    );
+                    assert!(select_res[0].ok, "palette select failed: {select_res:?}");
+                    assert_eq!(sel.lock().unwrap().as_deref(), Some("AAPL"));
+                }
+                _ => {}
+            }
+        });
+
+        let pc = Arc::clone(&h.press_count);
+        let dc = Arc::clone(&h.deleted_count);
+
+        view()
+            .child(
+                view()
+                    .agent_press("btn.save", "Save", move || {
+                        *pc.lock().unwrap() += 1;
+                    })
+                    .agent_focus_in(&scope, "save-key", false),
+            )
+            .child(view().agent_guarded_press(
+                "btn.delete",
+                "Delete",
+                "Delete this item?",
+                move || {
+                    *dc.lock().unwrap() += 1;
+                },
+            ))
+            .child(
+                view().agent_toggle("sw.live", "Live Mode", checked, move |next| {
+                    checked.set(next);
+                }),
+            )
+            .child(view().agent_roving_item(&roving, "overview", false))
+            .child(view().agent_roving_item(&roving, "settings", false))
+    }
+
+    let registry = AgentRegistry::new();
+    let press_count = Arc::new(Mutex::new(0usize));
+    let deleted_count = Arc::new(Mutex::new(0usize));
+    let selected_item = Arc::new(Mutex::new(None::<String>));
+
+    HARNESS.with(|cell| {
+        *cell.borrow_mut() = Some(Harness {
+            registry: registry.clone(),
+            press_count: Arc::clone(&press_count),
+            deleted_count: Arc::clone(&deleted_count),
+            selected_item: Arc::clone(&selected_item),
+        });
+    });
+
+    let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+    core.mount_root(&Root::new::<ViewExtDemo>(|| ()));
+    core.commit().expect("initial commit");
+
+    core.host_event("agent_cmd", &serde_json::json!("verify_basic"));
+    core.commit().expect("commit after verify_basic");
+
+    core.host_event("agent_cmd", &serde_json::json!("select_palette"));
+    core.commit();
+    assert_eq!(selected_item.lock().unwrap().as_deref(), Some("AAPL"));
+}
+
+#[test]
+fn testing_harness_covers_off_page_confirm_and_ipc_contract() {
+    use nsh_core::prelude::*;
+    use nsh_ui_nsh::testing::{
+        AgentTestHarness, assert_confirm_token_guardrail, assert_off_page_auto_reveal,
+    };
+    use nsh_ui_nsh::{
+        AgentActionBinding, AgentDisclosureLayerOptions, AgentTextBinding, OffPageDescriptor,
+        use_agent_action_ctl, use_agent_disclosure_layer, use_agent_text,
+    };
+    use serde_json::json;
+
+    AgentTestHarness::run(|registry| {
+        let open = signal(false);
+        let endpoint = signal("https://initial.local".to_string());
+        let reset_count = Arc::new(Mutex::new(0usize));
+
+        let reg_eff = registry.clone();
+        let child_owner: Arc<Mutex<Option<nsh_core::element::Owner>>> = Arc::new(Mutex::new(None));
+        let sync_mount = {
+            let child_owner = Arc::clone(&child_owner);
+            Arc::new(move |is_open: bool| {
+                if is_open {
+                    if child_owner.lock().unwrap().is_some() {
+                        return;
+                    }
+                    let reg = reg_eff.clone();
+                    let (o, ()) = nsh_core::element::create_root(move || {
+                        nsh_ui_nsh::provide_agent_registry(reg);
+                        nsh_ui_nsh::with_agent_scope(
+                            AgentScope::new().reveal_by("test.settings", true),
+                            || {
+                                let _ = use_agent_text(AgentTextBinding::input(
+                                    "test.settings.endpoint",
+                                    "Endpoint URL",
+                                    move || {
+                                        nsh_core::prelude::untracked(|| endpoint.try_get())
+                                            .unwrap_or_default()
+                                    },
+                                    move |next| {
+                                        endpoint.set(next.to_string());
+                                        Ok(())
+                                    },
+                                ));
+                            },
+                        );
+                    });
+                    if let Some(prev) = child_owner.lock().unwrap().replace(o) {
+                        prev.dispose();
+                    }
+                } else if let Some(prev) = child_owner.lock().unwrap().take() {
+                    prev.dispose();
+                }
+            })
+        };
+
+        let sync_setter = Arc::clone(&sync_mount);
+        let _layer = use_agent_disclosure_layer(
+            "test.settings",
+            "Settings",
+            open,
+            move |next| {
+                open.set(next);
+                sync_setter(next);
+            },
+            vec![
+                OffPageDescriptor::new("input")
+                    .id("test.settings.endpoint")
+                    .label("Endpoint URL"),
+            ],
+            AgentDisclosureLayerOptions::new(),
+        );
+
+        let _reset = use_agent_action_ctl(
+            AgentActionBinding::new("test.reset", "Reset Store", {
+                let rc = Arc::clone(&reset_count);
+                move || {
+                    *rc.lock().unwrap() += 1;
+                    Ok(())
+                }
+            })
+            .confirm("Reset local store?"),
+        );
+
+        assert_off_page_auto_reveal(
+            &registry,
+            "test.settings.endpoint",
+            "setValue",
+            &[json!("https://prod.example")],
+        );
+        assert_eq!(endpoint.get_untracked(), "https://prod.example");
+
+        assert_confirm_token_guardrail(&registry, "test.reset", "press", &[]);
+        assert_eq!(*reset_count.lock().unwrap(), 1);
+
+        #[cfg(all(feature = "ipc-unix", unix))]
+        nsh_ui_nsh::testing::assert_ipc_socket_contract(&registry, "harness-demo", 2);
+
+        if let Some(prev) = child_owner.lock().unwrap().take() {
+            prev.dispose();
+        }
+    });
+}

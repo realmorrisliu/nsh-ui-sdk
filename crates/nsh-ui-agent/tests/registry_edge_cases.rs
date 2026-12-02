@@ -1021,3 +1021,84 @@ fn cold_start_declare_off_page_reveals_and_reclaims_ref_before_first_mount() {
         1
     );
 }
+
+#[test]
+fn auto_observe_diffs_state_and_skips_duplicates_when_handler_emits_manually() {
+    let registry = AgentRegistry::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_cb = Arc::clone(&seen);
+    let _sub = registry.observe(
+        move |ev| {
+            seen_cb.lock().unwrap().push(ev.clone());
+        },
+        nsh_ui_agent::ObserveOptions::default(),
+    );
+
+    let secret_state = Arc::new(Mutex::new("old-token".to_string()));
+    let secret_r = Arc::clone(&secret_state);
+    let secret_w = Arc::clone(&secret_state);
+    let _g_secret = registry.register(
+        ComponentDescriptor::new("input")
+            .id("auth.token")
+            .label("API Token")
+            .secret(true)
+            .auto_observe(true)
+            .controlled_keys(["value"])
+            .state_fn(move || map_of(&[("value", json!(secret_r.lock().unwrap().clone()))]))
+            .action("setValue", move |args| {
+                let Some(next) = args.first().and_then(Value::as_str) else {
+                    return ActionOutcome::Error("expected string".into());
+                };
+                *secret_w.lock().unwrap() = next.to_string();
+                ActionOutcome::Ok
+            }),
+    );
+
+    let manual_state = Arc::new(Mutex::new(false));
+    let manual_r = Arc::clone(&manual_state);
+    let manual_w = Arc::clone(&manual_state);
+    let _g_manual = registry.register(
+        ComponentDescriptor::new("switch")
+            .id("manual.flag")
+            .label("Manual Flag")
+            .auto_observe(true)
+            .controlled_keys(["checked"])
+            .state_fn(move || map_of(&[("checked", json!(*manual_r.lock().unwrap()))]))
+            .action_with_context("setChecked", move |ctx, args| {
+                let next = args.first().and_then(Value::as_bool).unwrap_or(false);
+                let prev = {
+                    let mut lock = manual_w.lock().unwrap();
+                    let p = *lock;
+                    *lock = next;
+                    p
+                };
+                ctx.emit_change("checked", json!(next), json!(prev), "custom");
+                ActionOutcome::Ok
+            }),
+    );
+
+    let res = registry.act(
+        &[
+            AgentStep::new("auth.token", "setValue").with_arg("new-token"),
+            AgentStep::new("manual.flag", "setChecked").with_arg(true),
+        ],
+        None,
+    );
+    assert!(res.iter().all(|r| r.ok), "act failed: {res:?}");
+
+    let events = seen.lock().unwrap();
+    assert_eq!(
+        events.len(),
+        2,
+        "expected exact 2 events without duplicate: {events:?}"
+    );
+    assert_eq!(events[0].id, "auth.token");
+    assert_eq!(events[0].key, "value");
+    assert_eq!(events[0].previous, json!(nsh_ui_agent::REDACTED));
+    assert_eq!(events[0].value, json!(nsh_ui_agent::REDACTED));
+    assert_eq!(events[0].reason, "agent-action");
+    assert_eq!(events[0].source, ChangeSource::Agent);
+
+    assert_eq!(events[1].id, "manual.flag");
+    assert_eq!(events[1].reason, "custom");
+}

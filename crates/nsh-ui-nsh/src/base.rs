@@ -83,6 +83,79 @@ pub fn agent_select<T: AgentChoice>(
         })
 }
 
+/// Renders a searchable [`nsh_base::Select`] (NSH 0.8+) synchronized with an
+/// [`AgentChoice`] enum `value` and filter `query` (`value`, `query`, `setValue`,
+/// `setQuery`).
+pub fn agent_searchable_select<T: AgentChoice>(
+    label: impl Into<SharedString>,
+    value: Signal<T>,
+    query: Signal<String>,
+) -> SelectElement {
+    let label = label.into();
+    let choices = T::agent_items();
+    register_control(
+        ComponentDescriptor::new("select")
+            .label(label.to_string())
+            .closed(true)
+            .items(choices)
+            .controlled_keys(["value", "query"])
+            .state_fn(move || {
+                let mut map = BTreeMap::new();
+                if let Some(v) = untracked(|| value.try_get()) {
+                    map.insert("value".to_string(), Value::String(v.to_wire().to_string()));
+                }
+                if let Some(q) = untracked(|| query.try_get()) {
+                    map.insert("query".to_string(), Value::String(q));
+                }
+                map
+            })
+            .action("setValue", move |args| {
+                let Some(raw) = args.first().and_then(Value::as_str) else {
+                    return ActionOutcome::Error("expected option string".to_string());
+                };
+                let Some(choice) = T::from_wire(raw) else {
+                    return ActionOutcome::Error(format!("unknown option: {raw}"));
+                };
+                value.set(choice);
+                ActionOutcome::Ok
+            })
+            .action("setQuery", move |args| {
+                let Some(next) = args.first().and_then(Value::as_str) else {
+                    return ActionOutcome::Error("expected query string".to_string());
+                };
+                query.set(next.to_string());
+                ActionOutcome::Ok
+            }),
+    );
+
+    let items: Vec<SelectItem> = T::agent_items()
+        .into_iter()
+        .map(|item| {
+            SelectItem::new(
+                SharedString::from(item.value),
+                SharedString::from(item.label),
+            )
+            .disabled(item.disabled.unwrap_or(false))
+        })
+        .collect();
+    select()
+        .accessibility_label(Some(label))
+        .searchable(true)
+        .query(move || Some(SharedString::from(query.get())))
+        .on_query_change(move |q: &SharedString| {
+            query.set(q.to_string());
+        })
+        .items(items)
+        .value(move || SelectValue::Controlled(Some(SharedString::from(value.get().to_wire()))))
+        .on_change(move |next: &Option<SharedString>| {
+            if let Some(raw) = next
+                && let Some(choice) = T::from_wire(raw)
+            {
+                value.set(choice);
+            }
+        })
+}
+
 /// Renders an [`nsh_base::Input`] paired with ambient [`use_agent_input`] registration.
 pub fn agent_input(label: impl Into<SharedString>, value: Signal<String>) -> Input {
     let label = label.into();
@@ -868,8 +941,8 @@ where
         .child(render())
 }
 
-/// Semantic item definition for [`agent_menu`], carrying optional disabled and
-/// `confirm` guardrail metadata alongside its selection callback.
+/// Semantic item definition for [`agent_menu`], carrying optional disabled,
+/// `destructive`, and `confirm` guardrail metadata alongside its selection callback.
 #[derive(Clone)]
 pub struct AgentMenuItem {
     /// Stable item identifier sent over the Agent Bridge.
@@ -878,6 +951,8 @@ pub struct AgentMenuItem {
     pub label: String,
     /// Disables pointer, keyboard, and agent selection for this item.
     pub disabled: bool,
+    /// Marks the menu item as destructive in NSH (`data-destructive` attribute).
+    pub destructive: bool,
     /// Optional confirmation prompt triggering two-phase `confirmToken` protection.
     pub confirm: Option<String>,
     /// Callback invoked when the menu item is selected (UI or agent).
@@ -895,6 +970,7 @@ impl AgentMenuItem {
             value: value.into(),
             label: label.into(),
             disabled: false,
+            destructive: false,
             confirm: None,
             on_select: Arc::new(on_select),
         }
@@ -906,9 +982,17 @@ impl AgentMenuItem {
         self
     }
 
-    /// Attaches a mandatory confirmation prompt enforced via `confirmToken`.
+    /// Marks this item as visually destructive (`MenuItemProps::destructive`).
+    pub fn destructive(mut self, destructive: bool) -> Self {
+        self.destructive = destructive;
+        self
+    }
+
+    /// Attaches a mandatory confirmation prompt enforced via `confirmToken` and
+    /// defaults [`Self::destructive`] to `true` (can be overridden afterward).
     pub fn confirm(mut self, prompt: impl Into<String>) -> Self {
         self.confirm = Some(prompt.into());
+        self.destructive = true;
         self
     }
 }
@@ -1040,6 +1124,7 @@ where
                         let on_select_action = Arc::clone(&item.on_select);
                         let on_select_ui = Arc::clone(&item.on_select);
                         let item_disabled = item.disabled;
+                        let item_destructive = item.destructive;
                         let mut desc = ComponentDescriptor::new("menu-item")
                             .id(item_id)
                             .label(item_label.clone())
@@ -1068,6 +1153,7 @@ where
                             menu_item()
                                 .accessibility_label(Some(SharedString::from(item_label.clone())))
                                 .disabled(item_disabled)
+                                .destructive(item_destructive)
                                 .on_select(move || {
                                     on_select_ui();
                                     open.set(false);
