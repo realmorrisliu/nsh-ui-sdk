@@ -27,8 +27,9 @@ import {
 import { Input, type InputProps } from "nsh/base";
 import { AgentScope } from "../agent/index";
 import { captureScopeFor } from "../agent/registry";
+import { keyOf as partKeyOf } from "../kernel/primitive";
 import { subscribePart } from "../kernel/selects";
-import { sameSlotState } from "../kernel/store";
+import { sameSlotBinding, sameSlotState } from "../kernel/store";
 import type {
   ApiOf,
   BaseSlotProps,
@@ -339,7 +340,8 @@ function createSlotRenderer<
 
     const initialSlotProps = untracked(buildSlotProps);
     const slotPropsSig = signal<Record<string, unknown>>(initialSlotProps);
-    const part = instance.part(slotName, initialSlotProps as BaseSlotProps);
+    let part = instance.part(slotName, initialSlotProps as BaseSlotProps);
+    let releaseLease = instance.lease(part);
     const initial = readSlotView(activeSlotDef(), instance.store.get(), part);
 
     const presentSig = signal<boolean>(initial.present);
@@ -348,21 +350,23 @@ function createSlotRenderer<
 
     let lastProjected = initial.projected;
     let lastBinding = initial.binding;
+    let latestBinding: SlotBinding = initial.binding;
 
     const refresh = () => {
       const next = readSlotView(activeSlotDef(), instance.store.get(), part);
+      latestBinding = next.binding;
       presentSig.set(next.present);
       if (!sameSlotState(lastProjected, next.projected)) {
         lastProjected = next.projected;
         stateSig.set(next.projected);
       }
-      if (!sameSlotState(lastBinding, next.binding)) {
+      if (!sameSlotBinding(lastBinding, next.binding)) {
         lastBinding = next.binding;
         bindingSig.set(next.binding);
       }
     };
 
-    const unsub = subscribePart(
+    let unsub = subscribePart(
       instance.store,
       part,
       activeSlotDef().selects,
@@ -373,11 +377,37 @@ function createSlotRenderer<
         refresh();
       }
     });
+    const unsubRefChange = instance.onRefChange((changedSlot) => {
+      if (changedSlot !== slotName) {
+        refresh();
+      }
+    });
 
+    let unbindRef: (() => void) | undefined;
     let firstEffect = true;
     effect(() => {
       const nextProps = buildSlotProps();
-      part.props = nextProps;
+      const nextKey = partKeyOf(nextProps as BaseSlotProps & { value?: unknown });
+      if (nextKey !== part.key) {
+        unsub();
+        const activeRef = part.ref;
+        unbindRef?.();
+        unbindRef = undefined;
+        releaseLease();
+        part = instance.part(slotName, nextProps as BaseSlotProps);
+        releaseLease = instance.lease(part);
+        unsub = subscribePart(
+          instance.store,
+          part,
+          activeSlotDef().selects,
+          refresh
+        );
+        if (activeRef) {
+          unbindRef = instance.bindRef(part, activeRef);
+        }
+      } else {
+        part.props = nextProps;
+      }
       slotPropsSig.set(nextProps);
       if (firstEffect) {
         firstEffect = false;
@@ -386,15 +416,17 @@ function createSlotRenderer<
       refresh();
     });
 
-    let unbindRef: (() => void) | undefined;
     cleanup(() => {
       unsub();
       unsubSlots();
+      unsubRefChange();
       unbindRef?.();
       unbindRef = undefined;
+      releaseLease();
     });
 
     // Allocate every event wrapper ONCE per slot instance (no per-update closure allocations).
+    // Handlers dispatch through `latestBinding` so fresh closures do not trigger `bindingSig`.
     const isDisabled = (): boolean | undefined =>
       own.disabled ?? bindingSig().disabled;
 
@@ -405,101 +437,101 @@ function createSlotRenderer<
     };
 
     const handlePress = (e: PressEvent) =>
-      invokePress(part, activeSlotDef(), bindingSig(), own.onPress, isDisabled(), e);
+      invokePress(part, activeSlotDef(), latestBinding, own.onPress, isDisabled(), e);
 
     const handleLongPress = (e: PressEvent) => {
       if (isDisabled()) return;
-      bindingSig().onLongPress?.(e);
+      latestBinding.onLongPress?.(e);
       own.onLongPress?.(e);
     };
 
     const handlePressDown = (e: PressEvent) => {
       if (isDisabled()) return;
-      bindingSig().onPressDown?.(e);
+      latestBinding.onPressDown?.(e);
       own.onPressDown?.(e);
     };
 
     const handlePressUp = (e: PressEvent) => {
       if (isDisabled()) return;
-      bindingSig().onPressUp?.(e);
+      latestBinding.onPressUp?.(e);
       own.onPressUp?.(e);
     };
 
     const handleKeyDown = (e: KeyEvent) =>
-      invokeKeyDown(bindingSig(), own.onKeyDown, isDisabled(), e);
+      invokeKeyDown(latestBinding, own.onKeyDown, isDisabled(), e);
 
     const handleKeyUp = (e: KeyEvent) =>
-      invokeKeyUp(bindingSig(), own.onKeyUp, isDisabled(), e);
+      invokeKeyUp(latestBinding, own.onKeyUp, isDisabled(), e);
 
     const handleFocus = () => {
-      bindingSig().onFocus?.();
+      latestBinding.onFocus?.();
       own.onFocus?.();
     };
 
     const handleBlur = () => {
-      bindingSig().onBlur?.();
+      latestBinding.onBlur?.();
       own.onBlur?.();
     };
 
     const handleFocusIn = () => {
-      bindingSig().onFocusIn?.();
+      latestBinding.onFocusIn?.();
       own.onFocusIn?.();
     };
 
     const handleFocusOut = () => {
-      bindingSig().onFocusOut?.();
+      latestBinding.onFocusOut?.();
       own.onFocusOut?.();
     };
 
     const handleMouseEnter = (e: MouseEvent) =>
-      invokeMouseEnter(bindingSig(), own.onMouseEnter, e);
+      invokeMouseEnter(latestBinding, own.onMouseEnter, e);
 
     const handleMouseLeave = (e: MouseEvent) =>
-      invokeMouseLeave(bindingSig(), own.onMouseLeave, e);
+      invokeMouseLeave(latestBinding, own.onMouseLeave, e);
 
     const handleLayout = (e: { bounds: Bounds }) => {
-      bindingSig().onLayout?.(e);
+      latestBinding.onLayout?.(e);
       own.onLayout?.(e);
     };
 
     const handlePanStart = (e: PanEvent) =>
-      invokePanStart(bindingSig(), own.onPanStart, isDisabled(), e);
+      invokePanStart(latestBinding, own.onPanStart, isDisabled(), e);
 
     const handlePanEnd = (e: PanEvent) =>
-      invokePanEnd(bindingSig(), own.onPanEnd, isDisabled(), e);
+      invokePanEnd(latestBinding, own.onPanEnd, isDisabled(), e);
 
     const handleChange = (e: { value: string }) => {
-      bindingSig().onChange?.(e);
+      latestBinding.onChange?.(e);
       own.onChange?.(e);
     };
 
     const handleSubmit = (e: { text: string }) => {
-      bindingSig().onSubmit?.(e);
+      latestBinding.onSubmit?.(e);
       own.onSubmit?.(e);
     };
 
     const handlePressOutside = (e: { pagePosition: Point }) => {
-      bindingSig().onPressOutside?.(e);
+      latestBinding.onPressOutside?.(e);
       own.onPressOutside?.(e);
     };
 
     const handleCancel = () => {
-      bindingSig().onCancel?.();
+      latestBinding.onCancel?.();
       own.onCancel?.();
     };
 
     const handlePosition = (e: OverlayPosition) => {
-      bindingSig().onPosition?.(e);
+      latestBinding.onPosition?.(e);
       own.onPosition?.(e);
     };
 
     const handleScroll = (e: ScrollEvent) => {
-      bindingSig().onScroll?.(e);
+      latestBinding.onScroll?.(e);
       own.onScroll?.(e);
     };
 
     const handleScrollEnd = (e: { offset: Point }) => {
-      bindingSig().onScrollEnd?.(e);
+      latestBinding.onScrollEnd?.(e);
       own.onScrollEnd?.(e);
     };
 
@@ -510,7 +542,7 @@ function createSlotRenderer<
 
     const resolveChildren = (): JSX.Element => {
       const children = own.children;
-      if (typeof children === "function") {
+      if (typeof children === "function" && children.length > 0) {
         return (children as (s: Accessor<unknown>) => JSX.Element)(stateSig);
       }
       return children as JSX.Element;
@@ -1056,12 +1088,36 @@ export function createParts<
 
   const rootSplitKeys = [...new Set([...optionKeys, "features"])];
 
+  function bindOptionsWithAccessibilityLabel(
+    optProps: Record<string, unknown>,
+    allProps: Record<string, unknown>
+  ): Record<string, unknown> {
+    if (!("accessibilityLabel" in allProps) || "accessibilityLabel" in optProps) {
+      return optProps;
+    }
+    const combined: Record<string, unknown> = {};
+    for (const key of Object.keys(optProps)) {
+      Object.defineProperty(combined, key, {
+        enumerable: true,
+        configurable: true,
+        get: () => optProps[key],
+      });
+    }
+    Object.defineProperty(combined, "accessibilityLabel", {
+      enumerable: true,
+      configurable: true,
+      get: () => allProps.accessibilityLabel,
+    });
+    return combined;
+  }
+
   function Root(props: Record<string, unknown>): JSX.Element {
     const [optAndFeatureProps, hostProps] = split(props, rootSplitKeys);
     const [featureOnly, optProps] = split(optAndFeatureProps, ["features"]);
+    const primitiveOptions = bindOptionsWithAccessibilityLabel(optProps, props);
     const handle = usePrimitive(
       primitive,
-      optProps as OptionsOf<P>,
+      primitiveOptions as OptionsOf<P>,
       featureOnly.features as readonly Feature<any, any, any, any>[] | undefined
     );
     return (

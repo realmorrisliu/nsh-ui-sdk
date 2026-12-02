@@ -119,12 +119,12 @@ export const searchField = definePrimitive({
         role: "button",
         accessibilityLabel: "Clear search",
         focusable: true,
-        onFocus: () => part.api.internal.recovery.noteFocus(true),
-        onBlur: () => part.api.internal.recovery.noteFocus(false),
+        ...part.api.internal.recovery.bindings(part),
       }),
       press: ({ api }, event) => {
-        api.clear({ reason: "clear", event });
-        api.internal.recovery.recover();
+        if (api.clear({ reason: "clear", event })) {
+          api.internal.recovery.recover();
+        }
       },
       bind: (ref, part) => {
         return part.api.internal.recovery.bind(ref, part);

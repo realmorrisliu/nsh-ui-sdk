@@ -1,13 +1,15 @@
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, Permissions};
+use std::fs::{self, DirBuilder, Permissions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -22,6 +24,103 @@ pub use crate::wire::{
 /// Maximum NDJSON line size accepted by the IPC server and client (1 MiB).
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
+/// Maximum queued outbound `observe` events per IPC session before dropping a stalled subscriber.
+pub const OBSERVE_CHANNEL_CAPACITY: usize = 64;
+
+/// Maximum concurrent client connections accepted by [`IpcServer`].
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 32;
+
+const CONNECTION_READ_POLL_TIMEOUT: Duration = Duration::from_millis(250);
+const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+unsafe extern "C" {
+    fn geteuid() -> u32;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    fn getpeereid(fildes: std::ffi::c_int, euid: *mut u32, egid: *mut u32) -> std::ffi::c_int;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn getsockopt(
+        sockfd: std::ffi::c_int,
+        level: std::ffi::c_int,
+        optname: std::ffi::c_int,
+        optval: *mut std::ffi::c_void,
+        optlen: *mut u32,
+    ) -> std::ffi::c_int;
+}
+
+fn current_euid() -> u32 {
+    // SAFETY: `geteuid()` has no preconditions and is thread-safe.
+    unsafe { geteuid() }
+}
+
+fn verify_same_uid(stream: &UnixStream) -> bool {
+    let expected = current_euid();
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        let mut peer_uid = u32::MAX;
+        let mut peer_gid = u32::MAX;
+        // SAFETY: `as_raw_fd()` returns a valid open socket descriptor for `stream`.
+        let rc = unsafe { getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) };
+        rc == 0 && peer_uid == expected
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        #[repr(C)]
+        struct UCred {
+            pid: i32,
+            uid: u32,
+            gid: u32,
+        }
+        const SOL_SOCKET: std::ffi::c_int = 1;
+        const SO_PEERCRED: std::ffi::c_int = 17;
+        let mut cred = UCred {
+            pid: 0,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        };
+        let mut len = std::mem::size_of::<UCred>() as u32;
+        // SAFETY: `cred` is properly aligned and `len` matches its byte size.
+        let rc = unsafe {
+            getsockopt(
+                stream.as_raw_fd(),
+                SOL_SOCKET,
+                SO_PEERCRED,
+                (&mut cred as *mut UCred).cast(),
+                &mut len,
+            )
+        };
+        rc == 0 && cred.uid == expected
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        let _ = (stream, expected);
+        true
+    }
+}
+
 /// Thread-safe request dispatcher callback (e.g. for marshaling onto an NSH engine thread).
 pub type IpcDispatcher = Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync>;
 
@@ -29,14 +128,31 @@ pub type IpcDispatcher = Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync>;
 pub type AllowPolicy = Arc<dyn Fn(&AgentActionRequest) -> bool + Send + Sync>;
 
 /// Returns the default Unix socket path per `nsh-agent/0.2` §3.1:
-/// `$XDG_RUNTIME_DIR/nsh-agent-<pid>.sock`, falling back to `$TMPDIR` or `std::env::temp_dir()`.
+/// `$XDG_RUNTIME_DIR/nsh-agent-<pid>.sock`, or a per-user `0o700` subdirectory under
+/// `$TMPDIR` / `std::env::temp_dir()`.
 pub fn default_socket_path() -> PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+    let sock_name = format!("nsh-agent-{}.sock", std::process::id());
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(runtime_dir).join(sock_name);
+    }
+
+    let base = std::env::var_os("TMPDIR")
         .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("TMPDIR").filter(|v| !v.is_empty()))
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    dir.join(format!("nsh-agent-{}.sock", std::process::id()))
+    let euid = current_euid();
+    let user_dir = base.join(format!("nsh-agent-uid-{euid}"));
+    let mut builder = DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    if builder.create(&user_dir).is_ok()
+        && let Ok(meta) = fs::symlink_metadata(&user_dir)
+        && meta.file_type().is_dir()
+        && meta.uid() == euid
+    {
+        let _ = fs::set_permissions(&user_dir, Permissions::from_mode(0o700));
+        return user_dir.join(sock_name);
+    }
+    base.join(sock_name)
 }
 
 /// Dispatches a non-streaming `nsh-agent/0.2` [`IpcRequest`] (`ping`, `snapshot`, `query`, `act`)
@@ -125,11 +241,13 @@ enum ServerBackend {
 
 /// NDJSON Unix Domain Socket server implementing `nsh-agent/0.2` §3.
 ///
-/// The socket is created with `0o600` (owner read/write only) permissions and
-/// automatically shut down and unlinked when dropped.
+/// The socket is created with `0o600` (owner read/write only) permissions, verifies
+/// peer effective UID on every accepted connection, bounds concurrent connections,
+/// and automatically shuts down and unlinks when dropped.
 pub struct IpcServer {
     path: PathBuf,
     shutdown: Arc<AtomicBool>,
+    active_connections: Arc<AtomicUsize>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -198,7 +316,13 @@ impl IpcServer {
     fn bind_backend(path: PathBuf, backend: Arc<ServerBackend>) -> io::Result<Self> {
         if let Ok(meta) = fs::symlink_metadata(&path) {
             if meta.file_type().is_socket() {
-                let _ = fs::remove_file(&path);
+                if UnixStream::connect(&path).is_ok() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!("Unix socket is already active: {}", path.display()),
+                    ));
+                }
+                fs::remove_file(&path)?;
             } else {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -214,16 +338,19 @@ impl IpcServer {
         }
 
         let shutdown = Arc::new(AtomicBool::new(false));
+        let active_connections = Arc::new(AtomicUsize::new(0));
         let shutdown_flag = Arc::clone(&shutdown);
+        let active_flag = Arc::clone(&active_connections);
         let accept_thread = thread::Builder::new()
             .name("nsh-agent-ipc-accept".to_string())
             .spawn(move || {
-                accept_loop(listener, backend, shutdown_flag);
+                accept_loop(listener, backend, shutdown_flag, active_flag);
             })?;
 
         Ok(Self {
             path,
             shutdown,
+            active_connections,
             accept_thread: Some(accept_thread),
         })
     }
@@ -233,7 +360,8 @@ impl IpcServer {
         &self.path
     }
 
-    /// Stops accepting new connections, joins the accept thread, and removes the socket file.
+    /// Stops accepting new connections, signals active handlers to exit, joins the
+    /// accept thread, and removes the socket file.
     pub fn shutdown(mut self) {
         self.stop_inner();
     }
@@ -246,6 +374,10 @@ impl IpcServer {
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while self.active_connections.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -256,7 +388,33 @@ impl Drop for IpcServer {
     }
 }
 
-fn accept_loop(listener: UnixListener, backend: Arc<ServerBackend>, shutdown: Arc<AtomicBool>) {
+struct ConnectionCounterGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnectionCounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire_connection_slot(counter: &Arc<AtomicUsize>) -> Option<ConnectionCounterGuard> {
+    let mut cur = counter.load(Ordering::SeqCst);
+    loop {
+        if cur >= MAX_CONCURRENT_CONNECTIONS {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Some(ConnectionCounterGuard(Arc::clone(counter))),
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+fn accept_loop(
+    listener: UnixListener,
+    backend: Arc<ServerBackend>,
+    shutdown: Arc<AtomicBool>,
+    active_connections: Arc<AtomicUsize>,
+) {
     for incoming in listener.incoming() {
         if shutdown.load(Ordering::SeqCst) {
             break;
@@ -266,11 +424,19 @@ fn accept_loop(listener: UnixListener, backend: Arc<ServerBackend>, shutdown: Ar
                 if shutdown.load(Ordering::SeqCst) {
                     break;
                 }
+                if !verify_same_uid(&stream) {
+                    continue;
+                }
+                let Some(conn_guard) = try_acquire_connection_slot(&active_connections) else {
+                    continue;
+                };
                 let backend = Arc::clone(&backend);
+                let shutdown = Arc::clone(&shutdown);
                 let _ = thread::Builder::new()
                     .name("nsh-agent-ipc-conn".to_string())
                     .spawn(move || {
-                        handle_connection(stream, backend);
+                        let _guard = conn_guard;
+                        handle_connection(stream, backend, shutdown);
                     });
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -342,10 +508,17 @@ fn write_json_line<W: Write>(
     stream.flush()
 }
 
+struct SubscriptionEntry {
+    guard: ObserveGuard,
+    alive: Arc<AtomicBool>,
+}
+
 /// Reusable per-connection `nsh-agent/0.2` NDJSON session manager.
 ///
 /// Tracks streaming `observe`/`unobserve` subscriptions (automatically dropping all
-/// [`ObserveGuard`] handles when the session ends), dispatches `ping`/`snapshot`/`query`/`act`
+/// [`ObserveGuard`] handles when the session ends), decouples outbound `observe`
+/// frame serialization onto a bounded per-session writer thread so stalled clients
+/// never block the NSH UI engine thread, dispatches `ping`/`snapshot`/`query`/`act`
 /// directly or via an engine-thread dispatcher, and handles read-timeout survival while
 /// subscriptions are active.
 ///
@@ -354,7 +527,11 @@ fn write_json_line<W: Write>(
 pub struct IpcSession<W: Write + Send + 'static = UnixStream> {
     writer: Arc<Mutex<W>>,
     backend: Arc<ServerBackend>,
-    subscriptions: HashMap<String, ObserveGuard>,
+    subscriptions: HashMap<String, SubscriptionEntry>,
+    event_tx: Option<SyncSender<IpcEvent>>,
+    event_writer_thread: Option<JoinHandle<()>>,
+    dead_subs: Arc<Mutex<Vec<String>>>,
+    writer_broken: Arc<AtomicBool>,
     next_sub_num: u64,
 }
 
@@ -419,7 +596,54 @@ impl<W: Write + Send + 'static> IpcSession<W> {
             writer,
             backend,
             subscriptions: HashMap::new(),
+            event_tx: None,
+            event_writer_thread: None,
+            dead_subs: Arc::new(Mutex::new(Vec::new())),
+            writer_broken: Arc::new(AtomicBool::new(false)),
             next_sub_num: 1,
+        }
+    }
+
+    fn ensure_event_tx(&mut self) -> io::Result<SyncSender<IpcEvent>> {
+        if self.writer_broken.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "IPC event writer closed",
+            ));
+        }
+        if let Some(tx) = &self.event_tx {
+            return Ok(tx.clone());
+        }
+        let (tx, rx) = mpsc::sync_channel::<IpcEvent>(OBSERVE_CHANNEL_CAPACITY);
+        let writer = Arc::clone(&self.writer);
+        let broken = Arc::clone(&self.writer_broken);
+        let handle = thread::Builder::new()
+            .name("nsh-agent-ipc-writer".to_string())
+            .spawn(move || {
+                for ev in rx {
+                    if write_json_line(&writer, &ev).is_err() {
+                        broken.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            })?;
+        self.event_tx = Some(tx.clone());
+        self.event_writer_thread = Some(handle);
+        Ok(tx)
+    }
+
+    /// Removes any `observe` subscriptions that overflowed the bounded event buffer
+    /// or failed while writing to the peer socket, dropping their [`ObserveGuard`]s.
+    pub fn prune_dead_subscriptions(&mut self) {
+        let dead = {
+            let mut lock = self.dead_subs.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *lock)
+        };
+        for sub_id in dead {
+            self.subscriptions.remove(&sub_id);
+        }
+        if self.writer_broken.load(Ordering::SeqCst) {
+            self.subscriptions.clear();
         }
     }
 
@@ -430,12 +654,22 @@ impl<W: Write + Send + 'static> IpcSession<W> {
 
     /// Returns `true` while at least one streaming `observe` subscription is active.
     pub fn has_subscriptions(&self) -> bool {
-        !self.subscriptions.is_empty()
+        !self.writer_broken.load(Ordering::SeqCst)
+            && self
+                .subscriptions
+                .values()
+                .any(|entry| entry.alive.load(Ordering::SeqCst))
     }
 
     /// Returns the number of active streaming `observe` subscriptions.
     pub fn subscription_count(&self) -> usize {
-        self.subscriptions.len()
+        if self.writer_broken.load(Ordering::SeqCst) {
+            return 0;
+        }
+        self.subscriptions
+            .values()
+            .filter(|entry| entry.alive.load(Ordering::SeqCst))
+            .count()
     }
 
     /// Returns `true` if a connection read loop should keep waiting after `err`.
@@ -462,56 +696,98 @@ impl<W: Write + Send + 'static> IpcSession<W> {
     /// Does not write the returned [`IpcResponse`]; call [`Self::send_response`] or use
     /// [`Self::handle_value`] / [`Self::handle_line`].
     pub fn handle_request(&mut self, req: IpcRequest) -> IpcResponse {
-        let registry_for_observe = match self.backend.as_ref() {
-            ServerBackend::Direct { registry, .. } => Some(registry),
-            ServerBackend::Dispatched { registry, .. } => registry.as_ref(),
+        self.prune_dead_subscriptions();
+
+        enum ObserveBackend {
+            Direct(AgentRegistry),
+            DispatchedWithRegistry(AgentRegistry),
+            None,
+        }
+
+        let observe_backend = match self.backend.as_ref() {
+            ServerBackend::Direct { registry, .. } => ObserveBackend::Direct(registry.clone()),
+            ServerBackend::Dispatched {
+                registry: Some(registry),
+                ..
+            } => ObserveBackend::DispatchedWithRegistry(registry.clone()),
+            ServerBackend::Dispatched { registry: None, .. } => ObserveBackend::None,
         };
 
-        match (req.method.as_str(), registry_for_observe) {
-            ("observe", Some(registry)) => {
-                match serde_json::from_value::<ObserveOptions>(req.params.clone()) {
-                    Ok(opts) => {
+        match (req.method.as_str(), observe_backend) {
+            (
+                "observe",
+                ObserveBackend::Direct(registry) | ObserveBackend::DispatchedWithRegistry(registry),
+            ) => match serde_json::from_value::<ObserveOptions>(req.params.clone()) {
+                Ok(opts) => match self.ensure_event_tx() {
+                    Ok(tx) => {
                         let sub_id = format!("sub-{}", self.next_sub_num);
                         self.next_sub_num += 1;
-                        let writer_clone = Arc::clone(&self.writer);
                         let event_sub_id = sub_id.clone();
+                        let alive = Arc::new(AtomicBool::new(true));
+                        let alive_cb = Arc::clone(&alive);
+                        let broken_cb = Arc::clone(&self.writer_broken);
+                        let dead_subs_cb = Arc::clone(&self.dead_subs);
                         let guard = registry.observe(
                             move |change| {
+                                if !alive_cb.load(Ordering::SeqCst)
+                                    || broken_cb.load(Ordering::SeqCst)
+                                {
+                                    return;
+                                }
                                 let frame = IpcEvent::change(&event_sub_id, change.clone());
-                                let _ = write_json_line(&writer_clone, &frame);
+                                match tx.try_send(frame) {
+                                    Ok(()) => {}
+                                    Err(TrySendError::Full(_))
+                                    | Err(TrySendError::Disconnected(_)) => {
+                                        if alive_cb.swap(false, Ordering::SeqCst) {
+                                            let mut dead = dead_subs_cb
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            dead.push(event_sub_id.clone());
+                                        }
+                                    }
+                                }
                             },
                             opts,
                         );
-                        self.subscriptions.insert(sub_id.clone(), guard);
+                        self.subscriptions
+                            .insert(sub_id.clone(), SubscriptionEntry { guard, alive });
                         IpcResponse::ok(req.id.clone(), json!({ "subscriptionId": sub_id }))
                     }
                     Err(err) => IpcResponse::err(
                         req.id.clone(),
-                        "invalid-request",
-                        format!("Invalid observe params: {err}"),
+                        "internal-error",
+                        format!("Failed to start observe writer: {err}"),
                     ),
-                }
-            }
-            ("unobserve", Some(_)) => {
-                match serde_json::from_value::<UnobserveParams>(req.params.clone()) {
-                    Ok(params) => {
-                        if self.subscriptions.remove(&params.subscription_id).is_some() {
-                            IpcResponse::ok(req.id.clone(), json!({ "unsubscribed": true }))
-                        } else {
-                            IpcResponse::err(
-                                req.id.clone(),
-                                "unknown-subscription",
-                                format!("Unknown subscription: {}", params.subscription_id),
-                            )
-                        }
+                },
+                Err(err) => IpcResponse::err(
+                    req.id.clone(),
+                    "invalid-request",
+                    format!("Invalid observe params: {err}"),
+                ),
+            },
+            (
+                "unobserve",
+                ObserveBackend::Direct(_) | ObserveBackend::DispatchedWithRegistry(_),
+            ) => match serde_json::from_value::<UnobserveParams>(req.params.clone()) {
+                Ok(params) => {
+                    if let Some(removed) = self.subscriptions.remove(&params.subscription_id) {
+                        drop(removed.guard);
+                        IpcResponse::ok(req.id.clone(), json!({ "unsubscribed": true }))
+                    } else {
+                        IpcResponse::err(
+                            req.id.clone(),
+                            "unknown-subscription",
+                            format!("Unknown subscription: {}", params.subscription_id),
+                        )
                     }
-                    Err(err) => IpcResponse::err(
-                        req.id.clone(),
-                        "invalid-request",
-                        format!("Invalid unobserve params: {err}"),
-                    ),
                 }
-            }
+                Err(err) => IpcResponse::err(
+                    req.id.clone(),
+                    "invalid-request",
+                    format!("Invalid unobserve params: {err}"),
+                ),
+            },
             _ => match self.backend.as_ref() {
                 ServerBackend::Direct { registry, allow } => {
                     let allow_ref = allow
@@ -580,8 +856,24 @@ impl<W: Write + Send + 'static> IpcSession<W> {
     /// Active `observe` subscriptions automatically survive `WouldBlock` / `TimedOut`
     /// read timeouts without dropping buffered partial lines or closing the connection.
     pub fn run_connection<R: BufRead>(&mut self, reader: &mut R) -> io::Result<()> {
+        self.run_connection_inner(reader, None, None)
+    }
+
+    fn run_connection_inner<R: BufRead>(
+        &mut self,
+        reader: &mut R,
+        shutdown: Option<&AtomicBool>,
+        idle_timeout: Option<Duration>,
+    ) -> io::Result<()> {
         let mut line_buf = Vec::new();
+        let mut last_activity = Instant::now();
         loop {
+            self.prune_dead_subscriptions();
+            if shutdown.is_some_and(|flag| flag.load(Ordering::SeqCst))
+                || self.writer_broken.load(Ordering::SeqCst)
+            {
+                break;
+            }
             let line = match read_bounded_line_into(reader, &mut line_buf, MAX_LINE_BYTES) {
                 Ok(LineRead::Eof) => break,
                 Ok(LineRead::TooLong) => {
@@ -593,14 +885,32 @@ impl<W: Write + Send + 'static> IpcSession<W> {
                     let _ = self.send_response(&resp);
                     break;
                 }
-                Ok(LineRead::Line(line)) => line,
-                Err(err) if self.should_continue_on_read_error(&err) => continue,
+                Ok(LineRead::Line(line)) => {
+                    last_activity = Instant::now();
+                    line
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err)
                     if matches!(
                         err.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
+                    if shutdown.is_some_and(|flag| flag.load(Ordering::SeqCst))
+                        || self.writer_broken.load(Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                    self.prune_dead_subscriptions();
+                    if self.has_subscriptions() {
+                        last_activity = Instant::now();
+                        continue;
+                    }
+                    if let Some(limit) = idle_timeout
+                        && last_activity.elapsed() < limit
+                    {
+                        continue;
+                    }
                     break;
                 }
                 Err(err) => return Err(err),
@@ -612,14 +922,26 @@ impl<W: Write + Send + 'static> IpcSession<W> {
     }
 }
 
-fn handle_connection(stream: UnixStream, backend: Arc<ServerBackend>) {
+impl<W: Write + Send + 'static> Drop for IpcSession<W> {
+    fn drop(&mut self) {
+        self.subscriptions.clear();
+        drop(self.event_tx.take());
+        if let Some(handle) = self.event_writer_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn handle_connection(stream: UnixStream, backend: Arc<ServerBackend>, shutdown: Arc<AtomicBool>) {
+    let _ = stream.set_read_timeout(Some(CONNECTION_READ_POLL_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CONNECTION_WRITE_TIMEOUT));
     let Ok(writer_stream) = stream.try_clone() else {
         return;
     };
     let writer = Arc::new(Mutex::new(writer_stream));
     let mut reader = BufReader::new(stream);
     let mut session = IpcSession::from_backend(writer, backend);
-    let _ = session.run_connection(&mut reader);
+    let _ = session.run_connection_inner(&mut reader, Some(&shutdown), Some(DEFAULT_IDLE_TIMEOUT));
 }
 
 /// Sends a single synchronous NDJSON [`IpcRequest`] to `socket_path` and returns the [`IpcResponse`].

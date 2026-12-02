@@ -11,12 +11,22 @@ export interface FocusRecoveryOptions {
 export interface FocusRecovery {
   /** Attach to a slot's `bind` hook; tracks focus & recovers on unmount. */
   bind(ref: ViewRef, part: Part<any, any, any>): () => void;
+  /** Convenience `onFocus`/`onBlur` bindings scoped to `part.mapKey`. */
+  bindings(part: Part<any, any, any>): { onFocus: () => void; onBlur: () => void };
   /** Manually recover focus to the fallback ref. */
   recover(): void;
-  /** Whether any bound element currently holds focus. */
+  /** Whether any tracked element currently holds focus. */
   hasFocus(): boolean;
-  /** Call from `onFocus` / `onBlur` if slots override focus tracking explicitly. */
-  noteFocus(focused: boolean): void;
+  /** Track focus transitions explicitly (pass `part` to isolate multi-part groups). */
+  noteFocus(focused: boolean, part?: Part<any, any, any>): void;
+}
+
+function scheduleMicrotask(fn: () => void) {
+  if (typeof queueMicrotask === "function") {
+    queueMicrotask(fn);
+  } else {
+    Promise.resolve().then(fn);
+  }
 }
 
 /**
@@ -27,6 +37,7 @@ export function createFocusRecovery(
   options: FocusRecoveryOptions
 ): FocusRecovery {
   let focusedKey: string | null = null;
+  const boundKeys = new Set<string>();
 
   const recover = () => {
     if (options.when && !options.when()) return;
@@ -34,26 +45,45 @@ export function createFocusRecovery(
     target?.focus();
   };
 
+  const noteFocus = (focused: boolean, part?: Part<any, any, any>) => {
+    const key = part ? part.mapKey : "__manual__";
+    if (focused) {
+      focusedKey = key;
+      return;
+    }
+    if (!part || focusedKey === key || focusedKey === "__manual__") {
+      focusedKey = null;
+    }
+  };
+
   return {
     recover,
     hasFocus() {
       return focusedKey !== null;
     },
-    noteFocus(focused) {
-      if (!focused) {
-        focusedKey = null;
-      } else if (focusedKey === null) {
-        focusedKey = "__manual__";
-      }
+    noteFocus,
+    bindings(part) {
+      return {
+        onFocus: () => noteFocus(true, part),
+        onBlur: () => noteFocus(false, part),
+      };
     },
     bind(_ref, part) {
-      // Note: NSH does not expose document.activeElement; track focus via
-      // explicit slot `onFocus`/`onBlur` hooks or recover when bound part leaves.
+      const mapKey = part.mapKey;
+      boundKeys.add(mapKey);
       return () => {
-        if (focusedKey === part.mapKey || focusedKey === "__manual__") {
-          focusedKey = null;
-          recover();
-        }
+        boundKeys.delete(mapKey);
+        const shouldRecover =
+          focusedKey === mapKey ||
+          (focusedKey === "__manual__" && boundKeys.size === 0);
+        if (!shouldRecover) return;
+        focusedKey = null;
+        // Defer recovery so an intentional focus transfer on the same tick wins.
+        scheduleMicrotask(() => {
+          if (focusedKey === null) {
+            recover();
+          }
+        });
       };
     },
   };

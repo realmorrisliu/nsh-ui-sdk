@@ -45,12 +45,20 @@ const EVENT_BINDING_KEYS = new Set<string>([
   "onScrollEnd",
 ]);
 
-function keyOf(props: BaseSlotProps & { value?: unknown } = {}): string {
+export function keyOf(props: BaseSlotProps & { value?: unknown } = {}): string {
   if (props.id !== undefined) return String(props.id);
   if (props.value !== undefined && props.value !== null) {
     return String(props.value);
   }
   return "";
+}
+
+function scheduleMicrotask(fn: () => void) {
+  if (typeof queueMicrotask === "function") {
+    queueMicrotask(fn);
+  } else {
+    Promise.resolve().then(fn);
+  }
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -212,12 +220,35 @@ export function definePrimitive<
       const instanceSlots: Record<string, AnySlot> = { ...templateSlots };
       const slotExtensions = new Map<string, Partial<AnySlot>[]>();
       const slotChangeListeners = new Set<(slot: string) => void>();
+      const refChangeListeners = new Set<(slot: string, key: string) => void>();
       const partsMap = new Map<string, Part<State, Api, any>>();
+      const partLeases = new Map<string, number>();
+      let sweepScheduled = false;
       const optionsListeners = new Set<(opts: Options) => void>();
       const destroyCallbacks = new Set<() => void>();
       const attachedFeatures = new Map<string, () => void>();
       const featureNames = new Set<string>();
       let destroyed = false;
+
+      const scheduleSweep = () => {
+        if (sweepScheduled || destroyed) return;
+        sweepScheduled = true;
+        scheduleMicrotask(() => {
+          sweepScheduled = false;
+          if (destroyed) return;
+          for (const [mapKey, entry] of partsMap) {
+            if ((partLeases.get(mapKey) ?? 0) === 0 && entry.ref === undefined) {
+              partsMap.delete(mapKey);
+            }
+          }
+        });
+      };
+
+      const notifyRefChange = (slot: string, key: string) => {
+        for (const listener of [...refChangeListeners]) {
+          listener(slot, key);
+        }
+      };
 
       const recomputeSlot = (slotName: string) => {
         const list = slotExtensions.get(slotName);
@@ -390,13 +421,32 @@ export function definePrimitive<
           }
           return existing as Part<State, Api, SlotProps<Slots[S]>>;
         },
+        lease(part) {
+          const mapKey = part.mapKey;
+          partLeases.set(mapKey, (partLeases.get(mapKey) ?? 0) + 1);
+          let released = false;
+          return () => {
+            if (released || destroyed) return;
+            released = true;
+            const next = (partLeases.get(mapKey) ?? 1) - 1;
+            if (next <= 0) {
+              partLeases.delete(mapKey);
+              scheduleSweep();
+            } else {
+              partLeases.set(mapKey, next);
+            }
+          };
+        },
         bindRef(part, ref) {
           part.ref = ref;
           if (!ref) {
+            notifyRefChange(part.slot, part.key);
             return () => {};
           }
+          const releaseRefLease = instance.lease(part);
           const slotDef = instanceSlots[part.slot];
           const clean = slotDef?.bind?.(ref, part);
+          notifyRefChange(part.slot, part.key);
           return () => {
             if (typeof clean === "function") {
               clean();
@@ -404,7 +454,13 @@ export function definePrimitive<
             if (part.ref === ref) {
               part.ref = undefined;
             }
+            releaseRefLease();
+            notifyRefChange(part.slot, part.key);
           };
+        },
+        onRefChange(listener) {
+          refChangeListeners.add(listener);
+          return () => refChangeListeners.delete(listener);
         },
         use(feature) {
           if (destroyed) {
@@ -487,7 +543,9 @@ export function definePrimitive<
           featureNames.clear();
           optionsListeners.clear();
           slotChangeListeners.clear();
+          refChangeListeners.clear();
           slotExtensions.clear();
+          partLeases.clear();
           partsMap.clear();
         },
       };

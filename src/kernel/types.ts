@@ -360,7 +360,11 @@ export interface PrimitiveInstance<
     slot: S,
     props?: SlotProps<Slots[S]>
   ): Part<State, Api, SlotProps<Slots[S]>>;
+  /** Holds an active mount/render lease on `part` so unused parts are swept on microtask. */
+  lease(part: Part<State, Api, any>): () => void;
   bindRef(part: Part<State, Api, any>, ref: ViewRef | undefined): () => void;
+  /** Subscribes to `bindRef` mount/unmount notifications across slots on this instance. */
+  onRefChange(listener: (slot: string, key: string) => void): () => void;
   /** Attaches an optional Feature extension to this primitive instance. Returns a dispose function. */
   use<Ext extends Record<string, unknown> = Record<string, unknown>>(
     feature: Feature<Options, State, Api, Slots, Ext>

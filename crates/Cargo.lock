@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-ui-agent"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -707,14 +707,14 @@ dependencies = [
 
 [[package]]
 name = "nsh-ui-behaviors"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "nsh-ui-nsh"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "nsh-core",
  "nsh-ui-agent",

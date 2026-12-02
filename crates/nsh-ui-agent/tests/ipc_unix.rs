@@ -550,3 +550,103 @@ fn ipc_session_survives_read_timeout_while_observing_and_supports_multiplexing()
     let written = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
     assert_eq!(written.lines().count(), 3);
 }
+
+#[test]
+fn ipc_unix_slow_observer_never_blocks_emit_change_and_prunes_dead_sub() {
+    let DemoEnv {
+        registry, _guards, ..
+    } = build_demo_registry();
+    let sock_path = temp_socket_path("slow-obs");
+    let server = IpcServer::bind(&sock_path, registry.clone()).expect("bind slow-obs server");
+
+    // Connect and subscribe to `observe`, then NEVER read from `stream` so kernel send/recv
+    // buffers fill up once `OBSERVE_CHANNEL_CAPACITY` + socket buffer saturate.
+    let mut stalled_stream = UnixStream::connect(&sock_path).unwrap();
+    stalled_stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stalled_stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    writeln!(
+        stalled_stream,
+        "{}",
+        json!({ "id": "obs-slow", "method": "observe", "params": { "section": "Workspace" } })
+    )
+    .unwrap();
+    stalled_stream.flush().unwrap();
+
+    // Read only the observe ack so we know the subscription is live, then stop draining.
+    let mut ack_reader = BufReader::new(stalled_stream.try_clone().unwrap());
+    let mut ack_line = String::new();
+    ack_reader.read_line(&mut ack_line).unwrap();
+    let ack: IpcResponse = serde_json::from_str(&ack_line).unwrap();
+    assert!(ack.ok);
+
+    // Emit 250 changes rapidly (exceeding OBSERVE_CHANNEL_CAPACITY = 64).
+    // `emit_change` must NEVER block on the stalled observer.
+    let start = std::time::Instant::now();
+    for i in 0..250 {
+        registry.emit_change(
+            "tabs-1",
+            "value",
+            json!(format!("v-{i}")),
+            json!("general"),
+            "stress",
+            ChangeSource::Pointer,
+        );
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "emit_change blocked on slow observer: {elapsed:?}"
+    );
+
+    // A healthy second client can still talk to the server cleanly.
+    let ping = send_request(
+        &sock_path,
+        &IpcRequest::new("healthy-ping", "ping", json!({})),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(ping.ok);
+
+    drop(ack_reader);
+    drop(stalled_stream);
+    server.shutdown();
+}
+
+#[test]
+fn ipc_unix_bind_refuses_active_socket_and_shutdown_closes_open_clients() {
+    let DemoEnv {
+        registry, _guards, ..
+    } = build_demo_registry();
+    let sock_path = temp_socket_path("liveness");
+    let server = IpcServer::bind(&sock_path, registry.clone()).expect("bind primary server");
+
+    // Second bind on the same live socket must fail with AddrInUse without clobbering `server`.
+    let err = match IpcServer::bind(&sock_path, registry.clone()) {
+        Ok(_) => panic!("second bind on active socket must fail"),
+        Err(e) => e,
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+
+    // Keep an idle client open and verify `server.shutdown()` still completes promptly.
+    let open_client = IpcClient::connect(&sock_path, Duration::from_secs(2)).unwrap();
+    let ping = send_request(
+        &sock_path,
+        &IpcRequest::new("p1", "ping", json!({})),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(ping.ok);
+
+    let shut_start = std::time::Instant::now();
+    server.shutdown();
+    assert!(
+        shut_start.elapsed() < Duration::from_secs(2),
+        "shutdown hung with open client"
+    );
+    assert!(!sock_path.exists());
+    drop(open_client);
+}

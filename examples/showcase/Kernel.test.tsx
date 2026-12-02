@@ -5,6 +5,7 @@ import {
   createStore,
   defineFeature,
   definePrimitive,
+  sameSlotBinding,
   selects,
   subscribePart,
   withSource,
@@ -15,9 +16,11 @@ import {
   createAgent,
   resolveActionSynonym,
 } from "nsh-ui-sdk/agent";
+import { registerExternal } from "../../src/agent/registry";
 import {
   arrayMove,
   computeDragDelta,
+  createFocusRecovery,
   createLayerStack,
   createPopup,
   createReorder,
@@ -25,7 +28,7 @@ import {
   createTypeahead,
 } from "nsh-ui-sdk/behaviors";
 import { observe, type ObservedChange } from "nsh-ui-sdk/observe";
-import { combobox, sortableList, tabs } from "nsh-ui-sdk/primitives";
+import { combobox, searchField, sortableList, tabs } from "nsh-ui-sdk/primitives";
 import {
   assertPattern,
   checkPattern,
@@ -856,4 +859,275 @@ test("agent target resolution matches ref -> case-insensitive label -> exact id 
   unbindB();
   visibleTabs.destroy();
   hiddenTabs.destroy();
+});
+
+test("partsMap lease/sweep reclaims unmounted dynamic parts and sameSlotBinding ignores fresh closures", async () => {
+  const inst = tabs.create({ id: "leak-tabs", defaultValue: "t0" });
+
+  for (let cycle = 0; cycle < 50; cycle++) {
+    const part = inst.part("tab", { value: `t${cycle}`, label: `Tab ${cycle}` });
+    const release = inst.lease(part);
+    const unbind = inst.bindRef(part, createMockViewRef(`t${cycle}`));
+    unbind();
+    release();
+  }
+
+  // Wait for microtask sweep.
+  await Promise.resolve();
+  expect(inst.partsMap.size).toBe(0);
+
+  // sameSlotBinding treats fresh event closures as equal while detecting data or presence changes.
+  const b1 = { role: "button", disabled: false, onPress: () => {} };
+  const b2 = { role: "button", disabled: false, onPress: () => {} };
+  const b3 = { role: "button", disabled: true, onPress: () => {} };
+  const b4 = { role: "button", disabled: false };
+  expect(sameSlotBinding(b1, b2)).toBe(true);
+  expect(sameSlotBinding(b1, b3)).toBe(false);
+  expect(sameSlotBinding(b1, b4)).toBe(false);
+
+  inst.destroy();
+});
+
+test("createFocusRecovery isolates per-part focus, defers on microtask, and skips canceled SearchField clear", async () => {
+  let focusCalls = 0;
+  const fallbackRef = {
+    ...createMockViewRef("input"),
+    focus() {
+      focusCalls++;
+    },
+  };
+
+  const recovery = createFocusRecovery({ fallback: () => fallbackRef });
+  const fakeStore = createStore({ value: "" });
+  const clearPart = {
+    slot: "clear",
+    key: "a",
+    mapKey: "clear:a",
+    id: "sf-1",
+    api: {},
+    store: fakeStore,
+    props: { id: "a" },
+    ref: undefined,
+  };
+  const siblingPart = {
+    ...clearPart,
+    key: "b",
+    mapKey: "clear:b",
+    props: { id: "b" },
+  };
+
+  const unbindClear = recovery.bind(createMockViewRef("clear"), clearPart);
+  const unbindSibling = recovery.bind(createMockViewRef("sibling"), siblingPart);
+
+  // Focusing clear:a then unmounting clear:b must NOT steal focus.
+  recovery.bindings(clearPart).onFocus();
+  unbindSibling();
+  await Promise.resolve();
+  expect(focusCalls).toBe(0);
+
+  // If clear:a transfers focus to another part before unmounting, recovery is suppressed.
+  recovery.bindings(clearPart).onBlur();
+  unbindClear();
+  await Promise.resolve();
+  expect(focusCalls).toBe(0);
+
+  // Re-bind clear:a with active focus; unmounting triggers deferred recovery.
+  const unbindClear2 = recovery.bind(createMockViewRef("clear2"), clearPart);
+  recovery.bindings(clearPart).onFocus();
+  unbindClear2();
+  expect(focusCalls).toBe(0); // deferred onto microtask
+  await Promise.resolve();
+  expect(focusCalls).toBe(1);
+
+  // SearchField canceled clear must NOT steal focus onto input.
+  let sfInputFocus = 0;
+  const sf = searchField.create({
+    id: "sf-cancel",
+    defaultValue: "abc",
+    onValueChange: (_v, details) => details.cancel(),
+  });
+  const inputPart = sf.part("input", {});
+  const unbindSfInput = sf.bindRef(inputPart, {
+    ...createMockViewRef("sf-input"),
+    focus() {
+      sfInputFocus++;
+    },
+  });
+  const sfClearPart = sf.part("clear", {});
+  const unbindSfClear = sf.bindRef(sfClearPart, createMockViewRef("sf-clear"));
+  sf.slots.clear.press?.(sfClearPart, undefined);
+  await Promise.resolve();
+  expect(sf.api.getValue()).toBe("abc");
+  expect(sfInputFocus).toBe(0);
+
+  unbindSfClear();
+  unbindSfInput();
+  sf.destroy();
+});
+
+test("act() closes async allow TOCTOU, explicit-ID offPage non-fallthrough, and key-exact did-not-take", async () => {
+  const agent = createAgent();
+
+  // 1. Async allow TOCTOU: unmount & disable & toggle flip while awaiting confirmation.
+  const storeUnmount = createStore({ checked: false, disabled: false, noise: 0 });
+  let disposeUnmount: (() => void) | undefined;
+  disposeUnmount = registerExternal({
+    id: "toctou.unmount",
+    explicitId: true,
+    component: "switch",
+    label: () => "Async Unmount",
+    confirm: "Confirm",
+    state: () => storeUnmount.get(),
+    actions: {
+      setChecked: (v: boolean) => {
+        storeUnmount.set({ checked: v });
+        return true;
+      },
+    },
+  });
+
+  const [unmountRes] = await agent.act(
+    [{ ref: "toctou.unmount", action: "toggle" }],
+    {
+      allow: async () => {
+        disposeUnmount?.();
+        return true;
+      },
+    }
+  );
+  expect(unmountRes.ok).toBe(false);
+  expect(unmountRes.error).toBe("not-found");
+
+  // Disable during async allow.
+  const disposeDisable = registerExternal({
+    id: "toctou.disable",
+    explicitId: true,
+    component: "switch",
+    label: () => "Async Disable",
+    confirm: "Confirm",
+    disabled: () => storeUnmount.get().disabled,
+    state: () => ({ checked: storeUnmount.get().checked }),
+    actions: {
+      setChecked: (v: boolean) => {
+        storeUnmount.set({ checked: v });
+        return true;
+      },
+    },
+  });
+  const [disableRes] = await agent.act(
+    [{ ref: "toctou.disable", action: "toggle" }],
+    {
+      allow: async () => {
+        storeUnmount.set({ disabled: true });
+        return true;
+      },
+    }
+  );
+  expect(disableRes.ok).toBe(false);
+  expect(disableRes.error).toBe("disabled");
+  disposeDisable();
+
+  // State flips during async allow -> `toggle` re-resolves against latest live state!
+  let flipChecked = false;
+  const seenArgs: boolean[] = [];
+  const disposeFlip = registerExternal({
+    id: "toctou.flip",
+    explicitId: true,
+    component: "switch",
+    label: () => "Async Flip",
+    confirm: "Confirm",
+    state: () => ({ checked: flipChecked }),
+    actions: {
+      setChecked: (v: boolean) => {
+        seenArgs.push(v);
+        flipChecked = v;
+        return true;
+      },
+    },
+  });
+  const [flipRes] = await agent.act(
+    [{ ref: "toctou.flip", action: "toggle" }],
+    {
+      allow: async () => {
+        // Flip from false -> true while user considers confirmation modal.
+        flipChecked = true;
+        return true;
+      },
+    }
+  );
+  expect(flipRes.ok).toBe(true);
+  expect(seenArgs).toEqual([false]);
+  expect(flipChecked).toBe(false);
+  disposeFlip();
+
+  // 2. Explicit-ID offPage non-fallthrough across identical label + section.
+  let activeTab = "a";
+  const disposeTabs = registerExternal({
+    id: "explicit.tabs",
+    explicitId: true,
+    component: "tabs",
+    label: () => "Shared Reveal Tabs",
+    reveals: true,
+    state: () => ({ value: activeTab }),
+    actions: {
+      setValue: (v: string) => {
+        activeTab = v;
+        return true;
+      },
+    },
+  });
+
+  const disposeChildA = registerExternal({
+    id: "explicit.child.a",
+    explicitId: true,
+    component: "switch",
+    label: () => "Same Label",
+    revealBy: "explicit.tabs",
+    revealValue: "a",
+    state: () => ({ checked: false }),
+    actions: { setChecked: () => true },
+  });
+  const refA = agent.snapshot().find((c) => c.label === "Same Label")!.ref;
+  disposeChildA();
+
+  const disposeChildB = registerExternal({
+    id: "explicit.child.b",
+    explicitId: true,
+    component: "switch",
+    label: () => "Same Label",
+    revealBy: "explicit.tabs",
+    revealValue: "a",
+    state: () => ({ checked: false }),
+    actions: { setChecked: () => true },
+  });
+  const refB = agent
+    .snapshot({ includeOffPage: false })
+    .find((c) => c.label === "Same Label")!.ref;
+  expect(refB).not.toBe(refA);
+  disposeChildB();
+  disposeTabs();
+
+  // 3. Exact `mutation.key` did-not-take verification: mutating unrelated `noise` cannot mask rejected `value`.
+  let exactVal = "v1";
+  let exactNoise = 0;
+  const disposeExact = registerExternal({
+    id: "exact.mutation",
+    explicitId: true,
+    component: "input",
+    label: () => "Exact Mutation",
+    state: () => ({ value: exactVal, noise: exactNoise }),
+    actions: {
+      setValue: () => {
+        exactNoise++;
+        return true;
+      },
+    },
+  });
+  const [exactRes] = await agent.act([
+    { ref: "exact.mutation", action: "setValue", args: ["v2"] },
+  ]);
+  expect(exactRes.ok).toBe(false);
+  expect(exactRes.error).toBe("did-not-take");
+  expect(exactVal).toBe("v1");
+  disposeExact();
 });

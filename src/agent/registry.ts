@@ -514,8 +514,11 @@ function findMatchingOffPage(
   for (const off of offPageByRef.values()) {
     if (off.component !== component) continue;
     if (!sameRevealChain(off.revealChain, revealChain)) continue;
-    if (explicitId && off.explicitId && off.id === id) {
-      return off;
+    if (explicitId || off.explicitId) {
+      if (explicitId && off.explicitId && off.id === id) {
+        return off;
+      }
+      continue;
     }
     if ((off.label ?? "") === (label ?? "") && (off.section ?? "") === (section ?? "")) {
       return off;
@@ -546,21 +549,34 @@ function reconcileOffPageOnMount(entry: RegistryEntry) {
   }
 }
 
-function purgeOffPageDependingOn(revealerId: string, revealerRef: string) {
+function purgeOffPageDependingOn(
+  revealerId: string,
+  revealerRef: string,
+  revealerLabel?: string
+) {
+  const labelNeedle = revealerLabel?.trim().toLowerCase();
   const toPurge: OffPageEntry[] = [];
   for (const off of offPageByRef.values()) {
-    const depends = off.revealChain.some(
-      (link) =>
-        (link.revealerId && link.revealerId === revealerId) ||
-        (link.revealerRef && link.revealerRef === revealerRef)
-    );
+    const depends = off.revealChain.some((link) => {
+      if (link.revealerId && link.revealerId === revealerId) return true;
+      if (link.revealerRef && link.revealerRef === revealerRef) return true;
+      if (link.revealerTarget) {
+        if (link.revealerTarget === revealerId || link.revealerTarget === revealerRef) {
+          return true;
+        }
+        if (labelNeedle && link.revealerTarget.trim().toLowerCase() === labelNeedle) {
+          return true;
+        }
+      }
+      return false;
+    });
     if (depends) {
       toPurge.push(off);
     }
   }
   for (const off of toPurge) {
     offPageByRef.delete(off.ref);
-    purgeOffPageDependingOn(off.id, off.ref);
+    purgeOffPageDependingOn(off.id, off.ref, off.label);
   }
 }
 
@@ -576,6 +592,7 @@ function handleEntryUnmount(entry: RegistryEntry) {
   lastCommitById.delete(entry.id);
   lastExternalChangeById.delete(entry.id);
 
+  const label = readLabel(entry);
   const revealChain = snapshotRevealChain(entry.scope);
   const immediateRevealer =
     revealChain.length > 0 ? revealChain[revealChain.length - 1] : undefined;
@@ -589,7 +606,7 @@ function handleEntryUnmount(entry: RegistryEntry) {
       id: entry.id,
       explicitId: entry.explicitId,
       component: entry.component,
-      label: readLabel(entry),
+      label,
       section: entry.scope.section,
       secret: isSecret(entry),
       closed: Boolean(entry.external?.closed ?? entry.instance?.agent?.closed),
@@ -603,7 +620,7 @@ function handleEntryUnmount(entry: RegistryEntry) {
   }
 
   // Revealer itself tore down (not retained offPage) — cascade-purge dependent offPage stubs.
-  purgeOffPageDependingOn(entry.id, entry.ref);
+  purgeOffPageDependingOn(entry.id, entry.ref, label);
 }
 
 export function captureScopeFor(
@@ -772,6 +789,12 @@ export function registerExternal(target: ExternalAgentTarget): () => void {
     scope,
     external: target,
   };
+  if (explicitId) {
+    const prev = entriesById.get(target.id);
+    if (prev && entriesByRef.get(prev.ref) === prev) {
+      entriesByRef.delete(prev.ref);
+    }
+  }
   entriesById.set(target.id, entry);
   entriesByRef.set(ref, entry);
 
@@ -1298,6 +1321,65 @@ export function createAgentRegistryApi(): Agent {
           continue;
         }
 
+        // Re-validate live target across async authorization to close TOCTOU races.
+        if (liveEntry) {
+          if (entriesById.get(liveEntry.id) !== liveEntry || isHidden(liveEntry)) {
+            results.push({
+              ok: false,
+              ref: targetRef,
+              action: step.action,
+              error: "not-found",
+            });
+            continue;
+          }
+          if (isDisabled(liveEntry)) {
+            results.push({
+              ok: false,
+              ref: liveEntry.ref,
+              action: step.action,
+              error: "disabled",
+            });
+            continue;
+          }
+          const freshActions = listActions(liveEntry);
+          const freshState = readRawState(liveEntry);
+          const freshResolved = resolveActionSynonym(
+            step.action,
+            rawArgs,
+            freshActions,
+            freshState
+          );
+          if (!freshResolved) {
+            results.push({
+              ok: false,
+              ref: liveEntry.ref,
+              action: step.action,
+              error: "unsupported-action",
+            });
+            continue;
+          }
+          const freshItems = readItems(liveEntry);
+          const freshClosed = Boolean(
+            liveEntry.external?.closed ?? liveEntry.instance?.agent?.closed
+          );
+          const freshClosedErr = validateClosedItem(
+            freshClosed,
+            freshItems,
+            freshResolved.action,
+            freshResolved.args
+          );
+          if (freshClosedErr) {
+            results.push({
+              ok: false,
+              ref: liveEntry.ref,
+              action: step.action,
+              error: freshClosedErr,
+            });
+            continue;
+          }
+          resolved = freshResolved;
+        }
+
         // If target was offPage, expand its revealer chain outermost -> innermost.
         if (!liveEntry && offPageEntry) {
           const expanded = await expandRevealChain(offPageEntry.revealChain);
@@ -1430,16 +1512,21 @@ export function createAgentRegistryApi(): Agent {
         if (ok) {
           await settleTick();
 
-          // Post-action settle & verification
+          // Post-action settle & key-specific verification (with bounded async patience).
           if (mutation.verifiable && !mutation.isIdempotent) {
-            const stillMounted = entriesById.get(entry.id) === entry;
-            if (stillMounted) {
+            const checkTook = (): boolean => {
+              const stillMounted = entriesById.get(entry.id) === entry;
+              if (!stillMounted) return true;
+              const afterState = readRawState(entry);
+              const mutationKeyChanged = mutation.key
+                ? !sameSlotState(beforeState[mutation.key], afterState[mutation.key])
+                : !sameSlotState(beforeState, afterState);
+
               if (entry.instance) {
-                const afterState = readRawState(entry);
                 const afterVersion = entry.instance.store.version();
-                const storeChanged =
-                  afterVersion !== beforeVersion ||
-                  !sameSlotState(beforeState, afterState);
+                const stateChanged = mutation.key
+                  ? mutationKeyChanged
+                  : afterVersion !== beforeVersion || mutationKeyChanged;
                 const isControlledKey = Boolean(
                   mutation.key &&
                     entry.instance.controlledKeys.includes(mutation.key) &&
@@ -1449,23 +1536,28 @@ export function createAgentRegistryApi(): Agent {
                 );
                 const committed =
                   (lastCommitById.get(entry.id) ?? 0) !== beforeCommit;
-                const took = isControlledKey
-                  ? storeChanged
-                  : storeChanged || committed;
-                if (!took) {
-                  ok = false;
-                  error = "did-not-take";
-                }
-              } else if (entry.external) {
-                const afterState = readRawState(entry);
-                const stateChanged = !sameSlotState(beforeState, afterState);
-                const extChanged =
-                  (lastExternalChangeById.get(entry.id) ?? 0) !== beforeExtChange;
-                if (!stateChanged && !extChanged) {
-                  ok = false;
-                  error = "did-not-take";
-                }
+                return isControlledKey ? stateChanged : stateChanged || committed;
               }
+
+              const extChanged =
+                (lastExternalChangeById.get(entry.id) ?? 0) !== beforeExtChange;
+              return mutationKeyChanged || extChanged;
+            };
+
+            let took = checkTook();
+            const MAX_ASYNC_SETTLE_POLLS = 4;
+            for (let attempt = 0; !took && attempt < MAX_ASYNC_SETTLE_POLLS; attempt++) {
+              if (typeof setTimeout === "function") {
+                await new Promise<void>((resolve) => setTimeout(resolve, 4));
+              } else {
+                await Promise.resolve();
+              }
+              took = checkTook();
+            }
+
+            if (!took) {
+              ok = false;
+              error = "did-not-take";
             }
           }
         }

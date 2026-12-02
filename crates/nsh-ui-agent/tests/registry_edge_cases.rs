@@ -521,3 +521,190 @@ fn target_lookup_resolves_ref_then_label_then_id_fallback() {
     );
     assert!(!*id_hit.lock().unwrap());
 }
+
+#[test]
+fn offpage_explicit_ids_do_not_hijack_sibling_refs_on_same_label() {
+    let registry = AgentRegistry::new();
+    let active_tab = Arc::new(Mutex::new("a".to_string()));
+    let tab_r = Arc::clone(&active_tab);
+    let tab_w = Arc::clone(&active_tab);
+
+    let _tabs = registry.register(
+        ComponentDescriptor::new("tabs")
+            .id("nav-tabs")
+            .label("Nav Tabs")
+            .reveals(true)
+            .state_fn(move || map_of(&[("value", json!(tab_r.lock().unwrap().clone()))]))
+            .action("setValue", move |args| {
+                if let Some(s) = args.first().and_then(Value::as_str) {
+                    *tab_w.lock().unwrap() = s.to_string();
+                }
+                ActionOutcome::Ok
+            }),
+    );
+
+    let child_a = registry.register(
+        ComponentDescriptor::new("switch")
+            .id("panel.a.flag")
+            .label("Enable Feature")
+            .scope(AgentScopeMeta {
+                section: Some("Workspace".to_string()),
+                reveal: Some(AgentRevealBinding::new("nav-tabs", json!("a"))),
+                ..Default::default()
+            })
+            .state(map_of(&[("checked", json!(false))])),
+    );
+    let ref_a = child_a.ref_id().to_string();
+    drop(child_a);
+
+    // Mounting a DIFFERENT explicit ID with identical component/label/section must NOT reclaim `ref_a`.
+    let child_b = registry.register(
+        ComponentDescriptor::new("switch")
+            .id("panel.b.flag")
+            .label("Enable Feature")
+            .scope(AgentScopeMeta {
+                section: Some("Workspace".to_string()),
+                reveal: Some(AgentRevealBinding::new("nav-tabs", json!("a"))),
+                ..Default::default()
+            })
+            .state(map_of(&[("checked", json!(false))])),
+    );
+    assert_ne!(child_b.ref_id(), ref_a);
+
+    // Remounting `panel.a.flag` still reclaims its original `ref_a`.
+    let child_a_remounted = registry.register(
+        ComponentDescriptor::new("switch")
+            .id("panel.a.flag")
+            .label("Enable Feature")
+            .scope(AgentScopeMeta {
+                section: Some("Workspace".to_string()),
+                reveal: Some(AgentRevealBinding::new("nav-tabs", json!("a"))),
+                ..Default::default()
+            })
+            .state(map_of(&[("checked", json!(false))])),
+    );
+    assert_eq!(child_a_remounted.ref_id(), ref_a);
+}
+
+#[test]
+fn duplicate_explicit_id_and_label_bound_revealer_cascade_cleanup() {
+    let registry = AgentRegistry::new();
+
+    // 1. Registering duplicate live explicit ID replaces previous entry cleanly in snapshot().
+    let _first = registry.register(
+        ComponentDescriptor::new("button")
+            .id("dup.btn")
+            .label("Dup Button A")
+            .action("press", |_| ActionOutcome::Ok),
+    );
+    let second = registry.register(
+        ComponentDescriptor::new("button")
+            .id("dup.btn")
+            .label("Dup Button B")
+            .action("press", |_| ActionOutcome::Ok),
+    );
+    let snap = registry.snapshot(&AgentSnapshotOptions::default());
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].r#ref, second.ref_id());
+    assert_eq!(snap[0].label.as_deref(), Some("Dup Button B"));
+
+    // 2. Label-bound `revealer_target` cascades purge when the revealer unmounts.
+    let tabs = registry.register(
+        ComponentDescriptor::new("tabs")
+            .id("tabs.by-id")
+            .label("Label Bound Tabs")
+            .reveals(true)
+            .state(map_of(&[("value", json!("one"))]))
+            .action("setValue", |_| ActionOutcome::Ok),
+    );
+    let child = registry.register(
+        ComponentDescriptor::new("switch")
+            .id("child.by-label-revealer")
+            .label("Inner Switch")
+            .scope(AgentScopeMeta {
+                reveal: Some(AgentRevealBinding::new("Label Bound Tabs", json!("two"))),
+                ..Default::default()
+            })
+            .state(map_of(&[("checked", json!(false))])),
+    );
+    let child_ref = child.ref_id().to_string();
+    drop(child);
+
+    // Retained offPage while revealer is mounted.
+    assert!(
+        registry
+            .snapshot(&AgentSnapshotOptions::default())
+            .iter()
+            .any(|c| c.r#ref == child_ref && c.is_off_page())
+    );
+
+    // Dropping revealer purges the label-bound offPage stub cleanly.
+    drop(tabs);
+    assert!(
+        !registry
+            .snapshot(&AgentSnapshotOptions::default())
+            .iter()
+            .any(|c| c.r#ref == child_ref),
+        "label-bound offPage child must be purged when revealer unmounts"
+    );
+}
+
+#[test]
+fn did_not_take_checks_exact_mutation_key_and_supports_action_pending() {
+    let registry = AgentRegistry::new();
+    let val = Arc::new(Mutex::new("initial".to_string()));
+    let noise = Arc::new(Mutex::new(0u32));
+
+    let val_r = Arc::clone(&val);
+    let noise_r = Arc::clone(&noise);
+    let noise_w = Arc::clone(&noise);
+
+    // Rejects updating `value`, while mutating unrelated `noise` field.
+    let _guarded = registry.register(
+        ComponentDescriptor::new("input")
+            .id("exact-key-input")
+            .label("Exact Key Input")
+            .state_fn(move || {
+                map_of(&[
+                    ("value", json!(val_r.lock().unwrap().clone())),
+                    ("noise", json!(*noise_r.lock().unwrap())),
+                ])
+            })
+            .action("setValue", move |_| {
+                *noise_w.lock().unwrap() += 1;
+                ActionOutcome::Ok
+            }),
+    );
+
+    let [res] = registry
+        .act(
+            &[AgentStep::new("exact-key-input", "setValue").with_arg("rejected")],
+            None,
+        )
+        .try_into()
+        .unwrap();
+    assert!(!res.ok);
+    assert_eq!(res.error, Some(AgentErrorCode::DidNotTake));
+
+    // Asynchronous `ActionOutcome::Pending` succeeds immediately without tripping `did-not-take`.
+    let async_val = Arc::new(Mutex::new("before".to_string()));
+    let av_r = Arc::clone(&async_val);
+    let _async_ctrl = registry.register(
+        ComponentDescriptor::new("input")
+            .id("async-input")
+            .label("Async Input")
+            .state_fn(move || map_of(&[("value", json!(av_r.lock().unwrap().clone()))]))
+            .action("setValue", |_| ActionOutcome::Pending),
+    );
+    let [async_res] = registry
+        .act(
+            &[AgentStep::new("async-input", "setValue").with_arg("after-async")],
+            None,
+        )
+        .try_into()
+        .unwrap();
+    assert!(
+        async_res.ok,
+        "ActionOutcome::Pending must succeed: {async_res:?}"
+    );
+}

@@ -1,7 +1,12 @@
 export { defineFeature, definePrimitive } from "./kernel/primitive";
 export { createChange, createCommit } from "./kernel/change";
 export { createController, isControllerAttached } from "./kernel/controller";
-export { createStore, sameSlotState, sameValue } from "./kernel/store";
+export {
+  createStore,
+  sameSlotBinding,
+  sameSlotState,
+  sameValue,
+} from "./kernel/store";
 export { selects, subscribePart } from "./kernel/selects";
 export {
   isDismissal,

@@ -25,15 +25,29 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * Cycle-safe structural equality for slot projected state objects/arrays.
  */
 export function sameSlotState(a: unknown, b: unknown): boolean {
-  return sameWithin(a, b, undefined);
+  return sameWithin(a, b, undefined, false);
+}
+
+/**
+ * Structural equality for `SlotBinding` snapshots: treats any two function
+ * handlers (`on*`) as equal when both are present so fresh inline closures in
+ * `bindings()` do not bust memoization, while `undefined <-> fn` transitions
+ * still update host JSX event subscriptions.
+ */
+export function sameSlotBinding(a: unknown, b: unknown): boolean {
+  return sameWithin(a, b, undefined, true);
 }
 
 function sameWithin(
   a: unknown,
   b: unknown,
-  open: unknown[] | undefined
+  open: unknown[] | undefined,
+  ignoreFnIdentity: boolean
 ): boolean {
   if (Object.is(a, b)) return true;
+  if (ignoreFnIdentity && typeof a === "function" && typeof b === "function") {
+    return true;
+  }
   const arrays = Array.isArray(a) && Array.isArray(b);
   if (!arrays && !(isPlainObject(a) && isPlainObject(b))) {
     return false;
@@ -51,7 +65,9 @@ function sameWithin(
       const right = b as unknown[];
       if (left.length !== right.length) return false;
       for (let i = 0; i < left.length; i++) {
-        if (!sameWithin(left[i], right[i], within)) return false;
+        if (!sameWithin(left[i], right[i], within, ignoreFnIdentity)) {
+          return false;
+        }
       }
       return true;
     }
@@ -60,7 +76,10 @@ function sameWithin(
     const keys = Object.keys(left);
     if (keys.length !== Object.keys(right).length) return false;
     for (const key of keys) {
-      if (!(key in right) || !sameWithin(left[key], right[key], within)) {
+      if (
+        !(key in right) ||
+        !sameWithin(left[key], right[key], within, ignoreFnIdentity)
+      ) {
         return false;
       }
     }

@@ -41,8 +41,10 @@ pub fn current_change_source() -> Option<ChangeSource> {
 /// Result returned by a component's action handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionOutcome {
-    /// Action ran without cancellation or error.
+    /// Action ran synchronously without cancellation or error.
     Ok,
+    /// Action was accepted and dispatched asynchronously; skip synchronous `did-not-take` failure.
+    Pending,
     /// Action was canceled by a change handler (maps to `"canceled"`).
     Canceled,
     /// Action failed with an error message string.
@@ -526,22 +528,37 @@ impl RegistryInner {
         self.off_page_by_ref.insert(ref_id, entry);
     }
 
-    fn purge_off_page_depending_on(&mut self, revealer_id: &str, revealer_ref: &str) {
-        let to_purge: Vec<(String, String)> = self
+    fn purge_off_page_depending_on(
+        &mut self,
+        revealer_id: &str,
+        revealer_ref: &str,
+        revealer_label: Option<&str>,
+    ) {
+        let label_needle = revealer_label
+            .map(|l| l.trim().to_lowercase())
+            .filter(|l| !l.is_empty());
+        let to_purge: Vec<(String, String, Option<String>)> = self
             .off_page_by_ref
             .values()
             .filter(|off| {
                 off.reveal_chain.iter().any(|link| {
                     link.revealer_id.as_deref() == Some(revealer_id)
                         || link.revealer_ref.as_deref() == Some(revealer_ref)
+                        || link.revealer_target.as_deref().is_some_and(|t| {
+                            t == revealer_id
+                                || t == revealer_ref
+                                || label_needle
+                                    .as_deref()
+                                    .is_some_and(|l| l == t.trim().to_lowercase())
+                        })
                 })
             })
-            .map(|off| (off.id.clone(), off.r#ref.clone()))
+            .map(|off| (off.id.clone(), off.r#ref.clone(), off.label.clone()))
             .collect();
 
-        for (child_id, child_ref) in to_purge {
+        for (child_id, child_ref, child_label) in to_purge {
             self.remove_off_page(&child_ref);
-            self.purge_off_page_depending_on(&child_id, &child_ref);
+            self.purge_off_page_depending_on(&child_id, &child_ref, child_label.as_deref());
         }
     }
 }
@@ -783,6 +800,14 @@ impl AgentRegistry {
             controlled_keys: descriptor.controlled_keys,
         });
 
+        if explicit_id
+            && let Some(prev) = inner.entries_by_id.get(&id).cloned()
+            && prev.r#ref != r#ref
+        {
+            inner.entries_by_ref.remove(&prev.r#ref);
+            inner.live_order.retain(|r| r != &prev.r#ref);
+        }
+
         if !inner.entries_by_ref.contains_key(&r#ref) {
             inner.live_order.push(r#ref.clone());
         }
@@ -830,6 +855,7 @@ impl AgentRegistry {
 
         // Evaluate callbacks strictly outside the lock.
         let hidden = is_hidden(&entry);
+        let entry_label = read_label(&entry);
         let reveal_chain = snapshot_reveal_chain(&entry.scope, &live_snapshot, &off_page_snapshot);
         let immediate_revealer = reveal_chain.last();
         let should_retain = !hidden
@@ -845,7 +871,7 @@ impl AgentRegistry {
                 id: entry.id.clone(),
                 explicit_id: entry.explicit_id,
                 component: entry.component.clone(),
-                label: read_label(&entry),
+                label: entry_label.clone(),
                 section: non_empty_opt(entry.scope.section.as_deref()),
                 closed: entry.closed,
                 confirm: effective_confirm(&entry),
@@ -856,12 +882,28 @@ impl AgentRegistry {
             };
 
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if !inner.entries_by_ref.contains_key(&off_entry.r#ref) {
+            let revealer_still_alive = off_entry.reveal_chain.last().is_some_and(|link| {
+                let id_or_ref_present = link.revealer_id.as_deref().is_some_and(|rid| {
+                    inner.entries_by_id.contains_key(rid)
+                        || inner.off_page_by_ref.values().any(|o| o.id == rid)
+                }) || link.revealer_ref.as_deref().is_some_and(|rref| {
+                    inner.entries_by_ref.contains_key(rref)
+                        || inner.off_page_by_ref.contains_key(rref)
+                });
+                if link.revealer_id.is_some() || link.revealer_ref.is_some() {
+                    id_or_ref_present
+                } else {
+                    !inner.entries_by_ref.is_empty() || !inner.off_page_by_ref.is_empty()
+                }
+            });
+            if revealer_still_alive && !inner.entries_by_ref.contains_key(&off_entry.r#ref) {
                 inner.insert_off_page(off_entry);
+            } else {
+                inner.purge_off_page_depending_on(&entry.id, &entry.r#ref, entry_label.as_deref());
             }
         } else {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.purge_off_page_depending_on(&entry.id, &entry.r#ref);
+            inner.purge_off_page_depending_on(&entry.id, &entry.r#ref, entry_label.as_deref());
         }
     }
 
@@ -1417,9 +1459,13 @@ impl AgentRegistry {
         let outcome = with_source(ChangeSource::Agent, || handler.invoke(&ctx, &final_args));
 
         let mut ok = true;
+        let mut is_pending = false;
         let mut error = None;
         match outcome {
             ActionOutcome::Ok => {}
+            ActionOutcome::Pending => {
+                is_pending = true;
+            }
             ActionOutcome::Canceled => {
                 ok = false;
                 error = Some(AgentErrorCode::Canceled);
@@ -1434,7 +1480,7 @@ impl AgentRegistry {
         if ok {
             self.run_settle(options);
 
-            if mutation.verifiable && !mutation.is_idempotent {
+            if !is_pending && mutation.verifiable && !mutation.is_idempotent {
                 let (still_mounted, after_commit, after_change) = {
                     let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     let mounted = inner
@@ -1449,8 +1495,10 @@ impl AgentRegistry {
                 if still_mounted {
                     let after_state = read_raw_state(&entry);
                     let after_version = entry.version.as_ref().map(|f| f());
-                    let state_changed =
-                        after_state != before_state || after_version != before_version;
+                    let state_changed = match mutation.key.as_deref() {
+                        Some(key) => after_state.get(key) != before_state.get(key),
+                        None => after_state != before_state || after_version != before_version,
+                    };
                     let is_controlled = mutation
                         .key
                         .as_deref()
@@ -1972,8 +2020,11 @@ fn find_matching_off_page(
         if !same_reveal_chain(&off.reveal_chain, reveal_chain) {
             continue;
         }
-        if explicit_id && off.explicit_id && off.id == id {
-            return Some(off.r#ref.clone());
+        if explicit_id || off.explicit_id {
+            if explicit_id && off.explicit_id && off.id == id {
+                return Some(off.r#ref.clone());
+            }
+            continue;
         }
         if off.label.as_deref().unwrap_or("") == label.unwrap_or("")
             && off.section.as_deref().unwrap_or("") == section.unwrap_or("")
