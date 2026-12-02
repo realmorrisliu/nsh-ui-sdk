@@ -316,6 +316,26 @@ pub fn resolve_action_synonym(
                 None
             }
         }
+        "click" => {
+            if has("press") {
+                Some(ResolvedAction {
+                    action: "press".to_string(),
+                    args: raw_args.to_vec(),
+                })
+            } else {
+                None
+            }
+        }
+        "press" => {
+            if has("click") {
+                Some(ResolvedAction {
+                    action: "click".to_string(),
+                    args: raw_args.to_vec(),
+                })
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }

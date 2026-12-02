@@ -9,7 +9,7 @@ use nsh_core::element::create_root;
 use nsh_core::prelude::{Signal, cleanup, effect, provide_context, untracked, use_context};
 use nsh_ui_agent::{
     ActionContext, ActionOutcome, AgentChoice, AgentItem, AgentRegistry, AgentRevealBinding,
-    AgentScopeMeta, ChangeSource, ComponentDescriptor, ObserveOptions, REDACTED,
+    AgentScopeMeta, ChangeSource, ComponentDescriptor, ObserveOptions, OffPageDescriptor, REDACTED,
     current_change_source,
 };
 use serde::Serialize;
@@ -1169,5 +1169,62 @@ where
         ComponentDescriptor::new("button")
             .label(label)
             .action("press", move |_| on_press().into()),
+    )
+}
+
+/// Registers a secret text input (`component: "input"`, `secret: true`) on the
+/// ambient [`AgentRegistry`] and active NSH `Owner`.
+pub fn use_agent_input_secret(
+    label: impl Into<String>,
+    signal: Signal<String>,
+) -> Option<AgentControlHandle> {
+    register_signal_control(
+        SignalControl::new("input", "value", signal)
+            .label(label)
+            .secret(true),
+    )
+}
+
+/// Declares a cold-start `offPage: true` stub in the ambient [`AgentRegistry`]
+/// inheriting [`current_agent_scope`] and binding its guard to `Owner::cleanup`.
+///
+/// Use this inside parent views/containers before a conditional modal, sheet,
+/// or inactive tab child has mounted for the first time.
+pub fn declare_agent_off_page(descriptor: OffPageDescriptor) -> Option<AgentControlHandle> {
+    let registry = use_agent_registry()?;
+    Some(declare_agent_off_page_in(&registry, descriptor))
+}
+
+/// Declares a cold-start `offPage: true` stub in an explicit `registry`,
+/// inheriting [`current_agent_scope`] and binding its guard to `Owner::cleanup`.
+pub fn declare_agent_off_page_in(
+    registry: &AgentRegistry,
+    mut descriptor: OffPageDescriptor,
+) -> AgentControlHandle {
+    let ambient = current_agent_scope();
+    descriptor.scope = ambient.merge(&descriptor.scope);
+    let guard = registry.declare_off_page(descriptor);
+    let handle = AgentControlHandle {
+        registry: registry.clone(),
+        ref_id: guard.ref_id().to_string(),
+        id: guard.id().to_string(),
+    };
+    cleanup(move || drop(guard));
+    handle
+}
+
+/// One-line cold-start declaration for any closed-option [`AgentChoice`] enum
+/// inside the active [`AgentScope`].
+pub fn declare_agent_choice_off_page<T: AgentChoice>(
+    component: impl Into<String>,
+    id: impl Into<String>,
+    label: impl Into<String>,
+) -> Option<AgentControlHandle> {
+    declare_agent_off_page(
+        OffPageDescriptor::new(component)
+            .id(id)
+            .label(label)
+            .closed(true)
+            .items(T::agent_items()),
     )
 }

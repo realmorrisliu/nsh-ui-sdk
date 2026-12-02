@@ -895,3 +895,129 @@ fn scale_500_components_snapshot_page_and_appeared_refs() {
     assert_eq!(batch.appeared, vec!["c502".to_string()]);
     drop(guards);
 }
+
+#[test]
+fn cold_start_declare_off_page_reveals_and_reclaims_ref_before_first_mount() {
+    use nsh_ui_agent::{AgentSnapshotOptions, OffPageDescriptor};
+    use std::sync::atomic::AtomicBool;
+
+    let registry = AgentRegistry::new();
+    let open = Arc::new(AtomicBool::new(false));
+    let child_guard: Arc<Mutex<Option<nsh_ui_agent::RegistrationGuard>>> =
+        Arc::new(Mutex::new(None));
+    let tab_value = Arc::new(Mutex::new("general".to_string()));
+
+    let open_set = Arc::clone(&open);
+    let reg_child = registry.clone();
+    let cg = Arc::clone(&child_guard);
+    let tv_state = Arc::clone(&tab_value);
+    let tv_set = Arc::clone(&tab_value);
+
+    let _modal = registry.register(
+        ComponentDescriptor::new("disclosure")
+            .id("prefs.modal")
+            .label("Preferences Modal")
+            .reveals(true)
+            .state_fn({
+                let open_read = Arc::clone(&open);
+                move || map_of(&[("open", json!(open_read.load(Ordering::SeqCst)))])
+            })
+            .action("setOpen", move |args| {
+                let next = args.first().and_then(Value::as_bool).unwrap_or(false);
+                open_set.store(next, Ordering::SeqCst);
+                if next {
+                    let g = reg_child.register(
+                        ComponentDescriptor::new("tabs")
+                            .id("prefs.tab")
+                            .label("Settings Tab")
+                            .closed(true)
+                            .items(vec![
+                                AgentItem::new("general", "General"),
+                                AgentItem::new("ai", "AI"),
+                            ])
+                            .scope(AgentScopeMeta {
+                                section: Some("Preferences".to_string()),
+                                reveal: Some(AgentRevealBinding::new("prefs.modal", true)),
+                                ..Default::default()
+                            })
+                            .state_fn({
+                                let tv = Arc::clone(&tv_state);
+                                move || map_of(&[("value", json!(tv.lock().unwrap().clone()))])
+                            })
+                            .action("setValue", {
+                                let tv = Arc::clone(&tv_set);
+                                move |args| {
+                                    *tv.lock().unwrap() =
+                                        args.first().and_then(Value::as_str).unwrap().to_string();
+                                    ActionOutcome::Ok
+                                }
+                            }),
+                    );
+                    *cg.lock().unwrap() = Some(g);
+                } else {
+                    *cg.lock().unwrap() = None;
+                }
+                ActionOutcome::Ok
+            }),
+    );
+
+    // Cold-start declaration BEFORE `prefs.tab` has ever mounted.
+    let declared = registry.declare_off_page(
+        OffPageDescriptor::new("tabs")
+            .id("prefs.tab")
+            .label("Settings Tab")
+            .section("Preferences")
+            .closed(true)
+            .items(vec![
+                AgentItem::new("general", "General"),
+                AgentItem::new("ai", "AI"),
+            ])
+            .reveal_by("prefs.modal", true),
+    );
+    let declared_ref = declared.ref_id().to_string();
+
+    // Visible in off-page snapshot immediately at cold start!
+    let snap = registry.snapshot(&AgentSnapshotOptions::default());
+    let off = snap
+        .iter()
+        .find(|c| c.label.as_deref() == Some("Settings Tab"))
+        .expect("cold-start offPage stub should be visible in snapshot");
+    assert_eq!(off.off_page, Some(true));
+    assert_eq!(off.r#ref, declared_ref);
+
+    // Direct `act()` on cold-start offPage stub opens modal, mounts child reclaiming ref, and applies value.
+    let res = registry.act(
+        &[AgentStep::new("Settings Tab", "select").with_arg("ai")],
+        None,
+    );
+    assert!(res[0].ok, "cold-start offPage reveal failed: {res:?}");
+    assert_eq!(res[0].r#ref, declared_ref);
+    assert!(open.load(Ordering::SeqCst));
+    assert_eq!(*tab_value.lock().unwrap(), "ai");
+
+    let live_snap = registry.snapshot(&AgentSnapshotOptions {
+        include_off_page: Some(false),
+        ..Default::default()
+    });
+    let live = live_snap
+        .iter()
+        .find(|c| c.label.as_deref() == Some("Settings Tab"))
+        .expect("mounted live control should be present");
+    assert_eq!(live.off_page, None);
+    assert_eq!(live.r#ref, declared_ref);
+
+    // Dropping the declaration guard after child was promoted does NOT remove live child,
+    // and when child unmounts later, parent still keeps it offPage if still declared/active.
+    drop(declared);
+    assert_eq!(
+        registry
+            .snapshot(&AgentSnapshotOptions {
+                include_off_page: Some(false),
+                ..Default::default()
+            })
+            .iter()
+            .filter(|c| c.label.as_deref() == Some("Settings Tab"))
+            .count(),
+        1
+    );
+}

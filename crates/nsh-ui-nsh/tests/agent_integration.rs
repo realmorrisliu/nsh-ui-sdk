@@ -886,3 +886,269 @@ fn agent_ipc_queue_skips_timed_out_requests_before_mutating() {
     receiver.close();
     server.shutdown();
 }
+
+#[test]
+fn v04_cold_start_offpage_and_reactive_behaviors_work_end_to_end() {
+    use nsh_core::element::reactive::{create_root, signal};
+    use nsh_ui_nsh::{
+        AgentScope, AgentSnapshotOptions, AgentStep, OffPageDescriptor, agent_choice,
+        declare_agent_choice_off_page, declare_agent_off_page,
+        nsh_ui_behaviors::{ExtendOptions, LayerDismissReason, SelectionMode, TypeaheadItem},
+        provide_agent_registry, provide_layer_stack, use_agent_input_secret, use_selection,
+        use_typeahead, with_agent_scope,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ModalTab {
+        General,
+        Ai,
+    }
+
+    agent_choice! {
+        ModalTab {
+            General => ("general", "General"),
+            Ai => ("ai", "AI"),
+        }
+    }
+
+    let child_owner: std::sync::Arc<std::sync::Mutex<Option<nsh_core::element::Owner>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let co_setup = std::sync::Arc::clone(&child_owner);
+    let co_cleanup = std::sync::Arc::clone(&child_owner);
+
+    with_runtime_setup(
+        move || {
+            let registry = AgentRegistry::new();
+            provide_agent_registry(registry.clone());
+            let layers = provide_layer_stack();
+
+            let modal_a = signal(false);
+            let modal_b = signal(false);
+            layers.register_layer("a", modal_a, move |_| modal_a.set(false));
+            layers.register_layer("b", modal_b, move |_| modal_b.set(false));
+
+            let sel = use_selection::<String>(SelectionMode::Multiple);
+            let ta = use_typeahead(std::time::Duration::from_secs(1));
+
+            let dialog_open = signal(false);
+            let tab = signal(ModalTab::General);
+            let secret_key = signal("sk-live-secret".to_string());
+
+            let reg_eff = registry.clone();
+            nsh_core::prelude::effect(move || {
+                let is_open = dialog_open.get();
+                *co_setup.lock().unwrap() = None;
+                if is_open {
+                    let (o, ()) = create_root(|| {
+                        provide_agent_registry(reg_eff.clone());
+                        with_agent_scope(
+                            AgentScope::section("Prefs").reveal_by("dialog.prefs", true),
+                            || {
+                                nsh_ui_nsh::register_mapped_signal_control(
+                                    nsh_ui_nsh::MappedSignalControl::from_choice(
+                                        "tabs", "value", tab,
+                                    )
+                                    .id("dialog.prefs.tab")
+                                    .label("Prefs Tab"),
+                                );
+                                use_agent_input_secret("API Secret", secret_key);
+                            },
+                        );
+                    });
+                    *co_setup.lock().unwrap() = Some(o);
+                }
+            });
+
+            with_agent_scope(AgentScope::section("Prefs"), || {
+                nsh_ui_nsh::register_signal_control(
+                    SignalControl::new("disclosure", "open", dialog_open)
+                        .id("dialog.prefs")
+                        .label("Prefs Dialog")
+                        .reveals(true),
+                );
+                with_agent_scope(AgentScope::new().reveal_by("dialog.prefs", true), || {
+                    let h = declare_agent_choice_off_page::<ModalTab>(
+                        "tabs",
+                        "dialog.prefs.tab",
+                        "Prefs Tab",
+                    )
+                    .unwrap();
+                    assert!(!h.ref_id().is_empty());
+                    declare_agent_off_page(
+                        OffPageDescriptor::new("input")
+                            .label("API Secret")
+                            .secret(true),
+                    );
+                });
+            });
+
+            (
+                registry,
+                layers,
+                modal_a,
+                modal_b,
+                sel,
+                ta,
+                dialog_open,
+                tab,
+                secret_key,
+            )
+        },
+        move |(registry, layers, modal_a, modal_b, sel, ta, dialog_open, tab, _secret_key)| {
+            // 1. Reactive LayerStack: LIFO Escape dismissal ordering
+            modal_a.set(true);
+            modal_b.set(true);
+            assert!(layers.is_top("b"));
+            assert_eq!(layers.depth(), 2);
+            let first = layers.dismiss_top(LayerDismissReason::EscapeKey).unwrap();
+            assert_eq!(first.id, "b");
+            assert!(!modal_b.get_untracked());
+            assert!(modal_a.get_untracked());
+            let second = layers.dismiss_top(LayerDismissReason::EscapeKey).unwrap();
+            assert_eq!(second.id, "a");
+            assert!(!modal_a.get_untracked());
+
+            // 2. Reactive SelectionHandle (Multiple + Shift-extend + clear)
+            let keys = vec!["k1".to_string(), "k2".to_string(), "k3".to_string()];
+            assert!(sel.select("k1".to_string()));
+            assert!(sel.extend(&keys, "k3".to_string(), ExtendOptions::default()));
+            assert_eq!(sel.selected(), vec!["k1", "k2", "k3"]);
+            assert!(sel.toggle("k2".to_string()));
+            assert_eq!(sel.selected(), vec!["k1", "k3"]);
+            assert!(sel.clear());
+            assert!(sel.selected().is_empty());
+
+            // 3. Reactive TypeaheadHandle
+            let items = vec![
+                TypeaheadItem::new("alpha", "Alpha"),
+                TypeaheadItem::new("beta", "Beta"),
+            ];
+            assert_eq!(ta.push_char('b', &items, None), Some(&"beta"));
+            assert_eq!(ta.query(), "b");
+            ta.clear();
+            assert!(ta.query().is_empty());
+
+            // 4. Cold-start declare_agent_off_page + auto-reveal on never-opened child subtree
+            let snap = registry.snapshot(&AgentSnapshotOptions::default());
+            let off_secret = snap
+                .iter()
+                .find(|c| c.label.as_deref() == Some("API Secret"))
+                .expect("cold-start secret input stub visible");
+            assert_eq!(off_secret.off_page, Some(true));
+            assert_eq!(
+                off_secret.state.get("value"),
+                Some(&serde_json::Value::String("[redacted]".to_string()))
+            );
+
+            let res = registry.act(
+                &[AgentStep::new("Prefs Tab", "select").with_arg("ai")],
+                None,
+            );
+            assert!(res[0].ok, "cold-start auto-reveal failed: {res:?}");
+            assert!(dialog_open.get_untracked());
+            assert_eq!(tab.get_untracked(), ModalTab::Ai);
+            *co_cleanup.lock().unwrap() = None;
+        },
+    );
+}
+
+#[cfg(feature = "base")]
+#[test]
+fn v04_base_zero_bridge_primitives_register_and_drive_signals() {
+    use nsh_core::element::reactive::{create_root, signal};
+    use nsh_ui_nsh::{
+        AgentItem, AgentSnapshotOptions, AgentStep, OffPageDescriptor, agent_button, agent_choice,
+        agent_combobox, agent_dialog, agent_input, agent_secret_input, agent_select, agent_switch,
+        provide_agent_registry, provide_layer_stack,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ThemeChoice {
+        Light,
+        Dark,
+    }
+
+    agent_choice! {
+        ThemeChoice {
+            Light => ("light", "Light"),
+            Dark => ("dark", "Dark"),
+        }
+    }
+
+    let rt = nsh_core::element::Runtime::default();
+    let _entered = rt.enter();
+    let registry = AgentRegistry::new();
+    let clicked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let clicked_cb = std::sync::Arc::clone(&clicked);
+
+    let (owner, _) = create_root(|| {
+        provide_agent_registry(registry.clone());
+        let layers = provide_layer_stack();
+
+        let sw = signal(false);
+        let sel = signal(ThemeChoice::Light);
+        let txt = signal(String::new());
+        let sec = signal("top-secret".to_string());
+        let combo_sel = signal(Vec::<String>::new());
+        let combo_q = signal(String::new());
+        let dlg_open = signal(false);
+
+        let _ = agent_switch("Enable Sync", sw);
+        let _ = agent_button("Run Task", move || {
+            clicked_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let _ = agent_select("Color Theme", sel);
+        let _ = agent_input("Display Name", txt);
+        let _ = agent_secret_input("Token Key", sec);
+        let _ = agent_combobox(
+            "Tags",
+            vec![AgentItem::new("rust", "Rust"), AgentItem::new("ai", "AI")],
+            combo_sel,
+            combo_q,
+        );
+        let _ = agent_dialog(
+            "base.sheet",
+            "Quick Sheet",
+            dlg_open,
+            vec![OffPageDescriptor::new("button").label("Inner Save")],
+            nsh_core::element::view,
+        );
+
+        let snap = registry.snapshot(&AgentSnapshotOptions::default());
+        let token_comp = snap
+            .iter()
+            .find(|c| c.label.as_deref() == Some("Token Key"))
+            .unwrap();
+        assert_eq!(
+            token_comp.state.get("value"),
+            Some(&serde_json::Value::String("[redacted]".to_string()))
+        );
+        assert!(
+            snap.iter()
+                .any(|c| c.label.as_deref() == Some("Inner Save") && c.off_page == Some(true))
+        );
+
+        let res = registry.act(
+            &[
+                AgentStep::new("Enable Sync", "toggle"),
+                AgentStep::new("Color Theme", "select").with_arg("dark"),
+                AgentStep::new("Display Name", "setValue").with_arg("Morris"),
+                AgentStep::new("Tags", "setQuery").with_arg("ru"),
+                AgentStep::new("Tags", "select").with_arg("rust"),
+                AgentStep::new("Quick Sheet", "open"),
+                AgentStep::new("Run Task", "click"),
+            ],
+            None,
+        );
+        assert!(res.iter().all(|r| r.ok), "base act failed: {res:?}");
+        assert!(sw.get_untracked());
+        assert_eq!(sel.get_untracked(), ThemeChoice::Dark);
+        assert_eq!(txt.get_untracked(), "Morris");
+        assert_eq!(combo_q.get_untracked(), "ru");
+        assert_eq!(combo_sel.get_untracked(), vec!["rust"]);
+        assert!(dlg_open.get_untracked());
+        assert!(clicked.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(layers.is_top("base.sheet"));
+    });
+    owner.dispose();
+}

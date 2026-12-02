@@ -394,6 +394,148 @@ impl ComponentDescriptor {
     }
 }
 
+/// Descriptor for declaring a cold-start `offPage: true` semantic control stub
+/// before its conditional child subtree has mounted for the first time.
+///
+/// When the live child component mounts later inside a matching reveal chain, it
+/// automatically reclaims the declared `ref` and replaces the stub.
+#[derive(Clone, Debug)]
+pub struct OffPageDescriptor {
+    pub id: Option<String>,
+    pub component: String,
+    pub label: Option<String>,
+    pub secret: bool,
+    pub closed: bool,
+    pub reveals: bool,
+    pub confirm: Option<String>,
+    pub items: Vec<AgentItem>,
+    pub actions: Vec<String>,
+    pub scope: AgentScopeMeta,
+}
+
+impl OffPageDescriptor {
+    pub fn new(component: impl Into<String>) -> Self {
+        Self {
+            id: None,
+            component: component.into(),
+            label: None,
+            secret: false,
+            closed: false,
+            reveals: false,
+            confirm: None,
+            items: Vec::new(),
+            actions: Vec::new(),
+            scope: AgentScopeMeta::default(),
+        }
+    }
+
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    pub fn section(mut self, section: impl Into<String>) -> Self {
+        self.scope.section = Some(section.into());
+        self
+    }
+
+    pub fn row(mut self, row: impl Into<String>) -> Self {
+        let r = row.into();
+        self.scope.row = if r.is_empty() { None } else { Some(r) };
+        self
+    }
+
+    pub fn secret(mut self, secret: bool) -> Self {
+        self.secret = secret;
+        self
+    }
+
+    pub fn closed(mut self, closed: bool) -> Self {
+        self.closed = closed;
+        self
+    }
+
+    pub fn reveals(mut self, reveals: bool) -> Self {
+        self.reveals = reveals;
+        self
+    }
+
+    pub fn confirm(mut self, prompt: impl Into<String>) -> Self {
+        self.confirm = Some(prompt.into());
+        self
+    }
+
+    pub fn items(mut self, items: Vec<AgentItem>) -> Self {
+        self.items = items;
+        self
+    }
+
+    pub fn actions<I, S>(mut self, actions: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.actions = actions.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn scope(mut self, scope: AgentScopeMeta) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    pub fn reveal_by(mut self, revealer: impl Into<String>, value: impl Into<Value>) -> Self {
+        let binding = AgentRevealBinding::new(revealer, value);
+        self.scope = self.scope.merge(&AgentScopeMeta {
+            reveal: Some(binding),
+            ..Default::default()
+        });
+        self
+    }
+
+    pub fn reveal_by_with_action(
+        mut self,
+        revealer: impl Into<String>,
+        value: impl Into<Value>,
+        action: impl Into<String>,
+    ) -> Self {
+        let binding = AgentRevealBinding::new(revealer, value).with_action(action);
+        self.scope = self.scope.merge(&AgentScopeMeta {
+            reveal: Some(binding),
+            ..Default::default()
+        });
+        self
+    }
+}
+
+fn default_actions_for_component(component: &str) -> Vec<String> {
+    match component.trim().to_ascii_lowercase().as_str() {
+        "button" | "action" | "link" => vec!["click".to_string()],
+        "switch" | "checkbox" | "toggle" => {
+            vec!["setChecked".to_string(), "toggle".to_string()]
+        }
+        "tabs" | "select" | "radio" | "segmented" => vec!["setValue".to_string()],
+        "input" | "textarea" | "search" => vec!["setValue".to_string(), "clear".to_string()],
+        "combobox" => vec![
+            "setQuery".to_string(),
+            "select".to_string(),
+            "clear".to_string(),
+        ],
+        "disclosure" | "dialog" | "sheet" | "popover" => vec![
+            "setOpen".to_string(),
+            "open".to_string(),
+            "close".to_string(),
+            "toggle".to_string(),
+        ],
+        _ => vec!["setValue".to_string(), "click".to_string()],
+    }
+}
+
 /// Options for [`AgentRegistry::act_with_options`] and [`AgentRegistry::act_batch`].
 #[derive(Default)]
 pub struct ActOptions<'a> {
@@ -451,6 +593,7 @@ struct ResolvedRevealLink {
 
 #[derive(Debug, Clone)]
 struct OffPageEntry {
+    declared_token: Option<u64>,
     r#ref: String,
     id: String,
     explicit_id: bool,
@@ -616,6 +759,7 @@ pub struct RegistrationGuard {
     token: u64,
     r#ref: String,
     id: String,
+    is_declaration: bool,
     active: bool,
 }
 
@@ -667,8 +811,13 @@ impl RegistrationGuard {
     pub fn unregister(mut self) {
         if self.active {
             self.active = false;
-            self.registry
-                .unregister_entry(self.token, &self.id, &self.r#ref);
+            if self.is_declaration {
+                self.registry
+                    .remove_declared_off_page(self.token, &self.r#ref);
+            } else {
+                self.registry
+                    .unregister_entry(self.token, &self.id, &self.r#ref);
+            }
         }
     }
 }
@@ -677,8 +826,13 @@ impl Drop for RegistrationGuard {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            self.registry
-                .unregister_entry(self.token, &self.id, &self.r#ref);
+            if self.is_declaration {
+                self.registry
+                    .remove_declared_off_page(self.token, &self.r#ref);
+            } else {
+                self.registry
+                    .unregister_entry(self.token, &self.id, &self.r#ref);
+            }
         }
     }
 }
@@ -841,7 +995,197 @@ impl AgentRegistry {
             token,
             r#ref,
             id,
+            is_declaration: false,
             active: true,
+        }
+    }
+
+    /// Declares a cold-start `offPage: true` stub for a conditional subtree that has
+    /// not mounted yet.
+    ///
+    /// If a matching live control or matching `offPage` entry is already present,
+    /// returns a passive guard preserving the existing `ref`. When the real control
+    /// later mounts under a matching reveal chain, it reclaims the declared `ref`.
+    pub fn declare_off_page(&self, descriptor: OffPageDescriptor) -> RegistrationGuard {
+        let initial_label = descriptor.label.clone().filter(|s| !s.is_empty());
+
+        let (live_snapshot, off_page_snapshot) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                inner.snapshot_live_entries(),
+                inner.snapshot_off_page_entries(),
+            )
+        };
+
+        let reveal_chain =
+            snapshot_reveal_chain(&descriptor.scope, &live_snapshot, &off_page_snapshot);
+
+        // If a live entry already matches, do not shadow or overwrite it.
+        if let Some(explicit) = descriptor.id.as_deref()
+            && let Some(live) = live_snapshot
+                .iter()
+                .find(|e| e.explicit_id && e.id == explicit)
+        {
+            return RegistrationGuard {
+                registry: self.clone(),
+                token: 0,
+                r#ref: live.r#ref.clone(),
+                id: live.id.clone(),
+                is_declaration: true,
+                active: false,
+            };
+        }
+        if !reveal_chain.is_empty()
+            && descriptor.id.is_none()
+            && let Some(live) = live_snapshot.iter().find(|e| {
+                !e.explicit_id
+                    && e.component == descriptor.component
+                    && read_label(e) == initial_label
+                    && non_empty_opt(e.scope.section.as_deref())
+                        == non_empty_opt(descriptor.scope.section.as_deref())
+                    && same_reveal_chain(
+                        &snapshot_reveal_chain(&e.scope, &live_snapshot, &off_page_snapshot),
+                        &reveal_chain,
+                    )
+            })
+        {
+            return RegistrationGuard {
+                registry: self.clone(),
+                token: 0,
+                r#ref: live.r#ref.clone(),
+                id: live.id.clone(),
+                is_declaration: true,
+                active: false,
+            };
+        }
+
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let explicit_id = descriptor.id.is_some();
+        let probe_id = descriptor.id.clone().unwrap_or_default();
+        if let Some(existing_ref) = find_matching_off_page(
+            &inner.off_page_order,
+            &inner.off_page_by_ref,
+            &descriptor.component,
+            &probe_id,
+            explicit_id,
+            initial_label.as_deref(),
+            descriptor.scope.section.as_deref(),
+            &reveal_chain,
+        ) {
+            let existing_id = inner
+                .off_page_by_ref
+                .get(&existing_ref)
+                .map(|o| o.id.clone())
+                .unwrap_or(probe_id);
+            return RegistrationGuard {
+                registry: self.clone(),
+                token: 0,
+                r#ref: existing_ref,
+                id: existing_id,
+                is_declaration: true,
+                active: false,
+            };
+        }
+
+        let token = inner.next_token;
+        inner.next_token += 1;
+
+        let id = descriptor.id.unwrap_or_else(|| {
+            let n = inner.next_auto_id;
+            inner.next_auto_id += 1;
+            format!("{}-{n}", descriptor.component)
+        });
+        let n = inner.next_ref_num;
+        inner.next_ref_num += 1;
+        let r#ref = format!("c{n}");
+
+        let section = non_empty_opt(descriptor.scope.section.as_deref());
+        let row = non_empty_opt(descriptor.scope.row.as_deref());
+        let secret = descriptor.secret || descriptor.scope.secret == Some(true);
+        let confirm = descriptor
+            .confirm
+            .filter(|s| !s.is_empty())
+            .or_else(|| descriptor.scope.confirm.clone());
+        let raw_items = if descriptor.items.is_empty() {
+            None
+        } else {
+            Some(descriptor.items)
+        };
+        let (items_snap, more) = match &raw_items {
+            Some(list) if !list.is_empty() => {
+                if list.len() > MAX_SNAPSHOT_ITEMS {
+                    (
+                        Some(list[..MAX_SNAPSHOT_ITEMS].to_vec()),
+                        Some(list.len() - MAX_SNAPSHOT_ITEMS),
+                    )
+                } else {
+                    (Some(list.clone()), None)
+                }
+            }
+            _ => (None, None),
+        };
+        let actions = if descriptor.actions.is_empty() {
+            default_actions_for_component(&descriptor.component)
+        } else {
+            descriptor.actions
+        };
+        let mut state = BTreeMap::new();
+        if secret {
+            state.insert("value".to_string(), Value::String(REDACTED.to_string()));
+        }
+
+        let snapshot = AgentComponent {
+            r#ref: r#ref.clone(),
+            component: descriptor.component.clone(),
+            label: initial_label.clone(),
+            section: section.clone(),
+            row: row.clone(),
+            confirm: confirm.clone(),
+            off_page: Some(true),
+            reveals: descriptor.reveals.then_some(true),
+            items: items_snap,
+            more,
+            text: None,
+            actions,
+            state,
+        };
+
+        let off_entry = OffPageEntry {
+            declared_token: Some(token),
+            r#ref: r#ref.clone(),
+            id: id.clone(),
+            explicit_id,
+            component: descriptor.component,
+            label: initial_label,
+            section,
+            row,
+            closed: descriptor.closed,
+            confirm,
+            disabled: false,
+            items: raw_items,
+            reveal_chain,
+            snapshot,
+        };
+        inner.insert_off_page(off_entry);
+
+        RegistrationGuard {
+            registry: self.clone(),
+            token,
+            r#ref,
+            id,
+            is_declaration: true,
+            active: true,
+        }
+    }
+
+    fn remove_declared_off_page(&self, token: u64, ref_id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = inner
+            .off_page_by_ref
+            .get(ref_id)
+            .is_some_and(|off| off.declared_token == Some(token));
+        if matches {
+            inner.remove_off_page(ref_id);
         }
     }
 
@@ -887,6 +1231,7 @@ impl AgentRegistry {
             snap.off_page = Some(true);
             let raw_state = read_raw_state(&entry);
             let off_entry = OffPageEntry {
+                declared_token: None,
                 r#ref: entry.r#ref.clone(),
                 id: entry.id.clone(),
                 explicit_id: entry.explicit_id,

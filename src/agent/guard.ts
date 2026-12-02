@@ -165,7 +165,7 @@ export function redactValue(value: unknown, secret: boolean): unknown {
 /**
  * Resolves a requested action name against a component's native `actions` list,
  * falling back to canonical protocol synonyms (`open`/`show`, `close`/`hide`,
- * `toggle`, `select`) when the native action is not present.
+ * `toggle`, `select`, `click`/`press`) when the native action is not present.
  */
 export function resolveActionSynonym(
   requestedAction: string,
@@ -178,6 +178,18 @@ export function resolveActionSynonym(
   }
 
   switch (requestedAction) {
+    case "click":
+      if (availableActions.includes("press")) {
+        return { action: "press", args: [...rawArgs] };
+      }
+      return null;
+
+    case "press":
+      if (availableActions.includes("click")) {
+        return { action: "click", args: [...rawArgs] };
+      }
+      return null;
+
     case "open":
     case "show":
       if (availableActions.includes("setOpen")) {

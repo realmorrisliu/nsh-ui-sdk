@@ -99,6 +99,7 @@ export {
   PROTOCOL_VERSION,
   SPEC_VERSION,
   captureScopeFor,
+  declareOffPage,
   setScopeReader,
   type Agent,
   type AgentActBatchResult,
@@ -115,6 +116,7 @@ export {
   type ExternalAgentTarget,
   type ObserveOptions,
   type ObservedChange,
+  type OffPageDescriptor,
   type SnapshotPageResult,
 } from "./registry";
 export {

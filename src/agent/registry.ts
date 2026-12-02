@@ -146,7 +146,26 @@ interface ResolvedRevealLink {
   action?: string;
 }
 
+export interface OffPageDescriptor {
+  id?: string;
+  component: string;
+  label?: string;
+  section?: string;
+  row?: string;
+  secret?: boolean;
+  closed?: boolean;
+  reveals?: boolean;
+  confirm?: string;
+  items?: AgentItem[];
+  actions?: string[];
+  scope?: AgentScopeMeta;
+  revealBy?: string | PrimitiveInstance;
+  revealValue?: unknown;
+  revealAction?: string;
+}
+
 interface OffPageEntry {
+  declaredToken?: number;
   ref: string;
   id: string;
   explicitId: boolean;
@@ -245,6 +264,7 @@ function mergeScopeMeta(
 }
 
 let nextRefNum = 1;
+let nextDeclToken = 1;
 const entriesById = new Map<string, RegistryEntry>();
 const entriesByRef = new Map<string, RegistryEntry>();
 const offPageByRef = new Map<string, OffPageEntry>();
@@ -863,6 +883,151 @@ export function registerExternal(target: ExternalAgentTarget): () => void {
   };
 }
 
+function defaultActionsForComponent(component: string): string[] {
+  switch (component.trim().toLowerCase()) {
+    case "button":
+    case "action":
+    case "link":
+      return ["click"];
+    case "switch":
+    case "checkbox":
+    case "toggle":
+      return ["setChecked", "toggle"];
+    case "tabs":
+    case "select":
+    case "radio":
+    case "segmented":
+      return ["setValue"];
+    case "input":
+    case "textarea":
+    case "search":
+      return ["setValue", "clear"];
+    case "combobox":
+      return ["setQuery", "select", "clear"];
+    case "disclosure":
+    case "dialog":
+    case "sheet":
+    case "popover":
+      return ["setOpen", "open", "close", "toggle"];
+    default:
+      return ["setValue", "click"];
+  }
+}
+
+export function declareOffPage(descriptor: OffPageDescriptor): () => void {
+  ensureRegistryInstalled();
+  const inherited = activeScopeReader ? activeScopeReader() : {};
+  const extraReveal: AgentRevealBinding | undefined =
+    descriptor.revealBy !== undefined
+      ? {
+          revealer: descriptor.revealBy,
+          value: descriptor.revealValue,
+          ...(descriptor.revealAction ? { action: descriptor.revealAction } : {}),
+        }
+      : undefined;
+  let scope = mergeScopeMeta(inherited, descriptor.scope);
+  scope = mergeScopeMeta(scope, {
+    ...(descriptor.section !== undefined ? { section: descriptor.section } : {}),
+    ...(descriptor.row !== undefined ? { row: descriptor.row } : {}),
+    ...(descriptor.secret !== undefined ? { secret: descriptor.secret } : {}),
+    ...(descriptor.confirm !== undefined ? { confirm: descriptor.confirm } : {}),
+    ...(extraReveal ? { reveal: extraReveal } : {}),
+  });
+
+  const revealChain = snapshotRevealChain(scope);
+  const explicitId = Boolean(descriptor.id);
+  const probeId = descriptor.id ?? "";
+
+  if (explicitId) {
+    const existingLive = entriesById.get(probeId);
+    if (existingLive) {
+      return () => {};
+    }
+  } else if (revealChain.length > 0) {
+    for (const live of entriesByRef.values()) {
+      if (
+        !live.explicitId &&
+        live.component === descriptor.component &&
+        readLabel(live) === descriptor.label &&
+        (live.scope.section ?? undefined) === (scope.section ?? undefined) &&
+        sameRevealChain(snapshotRevealChain(live.scope), revealChain)
+      ) {
+        return () => {};
+      }
+    }
+  }
+
+  const matchedOff = findMatchingOffPage(
+    descriptor.component,
+    probeId,
+    explicitId,
+    descriptor.label,
+    scope.section,
+    revealChain
+  );
+  if (matchedOff) {
+    return () => {};
+  }
+
+  const token = nextDeclToken++;
+  const id = descriptor.id ?? `${descriptor.component}-offpage-${token}`;
+  const ref = `c${nextRefNum++}`;
+  const secret = Boolean(descriptor.secret ?? scope.secret);
+  const items = descriptor.items && descriptor.items.length > 0
+    ? descriptor.items.map((item) => ({ ...item }))
+    : undefined;
+  const actions =
+    descriptor.actions && descriptor.actions.length > 0
+      ? [...descriptor.actions]
+      : defaultActionsForComponent(descriptor.component);
+
+  const snapshot: AgentComponent = {
+    ref,
+    component: descriptor.component,
+    ...(descriptor.label ? { label: descriptor.label } : {}),
+    ...(scope.section ? { section: scope.section } : {}),
+    ...(scope.row ? { row: scope.row } : {}),
+    ...(scope.confirm ? { confirm: scope.confirm } : {}),
+    offPage: true,
+    ...(descriptor.reveals ? { reveals: true } : {}),
+    ...(items
+      ? {
+          items: items.slice(0, MAX_SNAPSHOT_ITEMS),
+          ...(items.length > MAX_SNAPSHOT_ITEMS
+            ? { more: items.length - MAX_SNAPSHOT_ITEMS }
+            : {}),
+        }
+      : {}),
+    actions,
+    ...(secret ? { value: REDACTED } : {}),
+  };
+
+  offPageByRef.set(ref, {
+    declaredToken: token,
+    ref,
+    id,
+    explicitId,
+    component: descriptor.component,
+    label: descriptor.label,
+    section: scope.section,
+    row: scope.row,
+    secret,
+    closed: Boolean(descriptor.closed),
+    confirm: scope.confirm,
+    disabled: false,
+    items,
+    revealChain,
+    snapshot,
+  });
+
+  return () => {
+    const current = offPageByRef.get(ref);
+    if (current && current.declaredToken === token) {
+      offPageByRef.delete(ref);
+    }
+  };
+}
+
 export function emitExternalChange(
   id: string,
   key: string,
@@ -1387,6 +1552,7 @@ export interface Agent {
   snapshot(options?: AgentSnapshotOptions): AgentComponent[];
   snapshotPage(options?: AgentSnapshotOptions): SnapshotPageResult;
   query(options?: AgentQueryOptions): AgentQueryResult;
+  declareOffPage(descriptor: OffPageDescriptor): () => void;
   act(
     steps: AgentStep[],
     options?: AgentActOptions
@@ -2024,6 +2190,10 @@ export function createAgentRegistryApi(): Agent {
 
     subscribe(listener, options) {
       return addObserveListener(listener, options);
+    },
+
+    declareOffPage(descriptor) {
+      return declareOffPage(descriptor);
     },
 
     setTwoPhaseConfirm(enabled, ttlMs) {

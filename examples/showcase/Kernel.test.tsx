@@ -15,6 +15,7 @@ import {
   REDACTED,
   captureScopeFor,
   createAgent,
+  declareOffPage,
   resolveActionSynonym,
 } from "nsh-ui-sdk/agent";
 import { registerExternal } from "../../src/agent/registry";
@@ -1424,4 +1425,90 @@ test("P1 behaviors & primitives: IME isComposing, RTL roving focus, Popup exitin
   expect(lazyInst.slots.root.present?.({ count: 0 }, {} as any)).toBe(false);
   expect(lazyInst.slots.root.present?.({ count: 2 }, {} as any)).toBe(true);
   lazyInst.destroy();
+});
+
+test("v0.4.0 TSX declareOffPage cold-start reveal and click/press synonyms", async () => {
+  expect(resolveActionSynonym("click", [], ["press"], {})).toEqual({
+    action: "press",
+    args: [],
+  });
+  expect(resolveActionSynonym("press", [], ["click"], {})).toEqual({
+    action: "click",
+    args: [],
+  });
+
+  const agent = createAgent();
+  let panelOpen = false;
+  let coldValue = "";
+  let stopChild = () => {};
+
+  const childPrim = definePrimitive({
+    name: "input",
+    state: () => ({ value: coldValue }),
+    api: (ctx) => ({
+      setValue: (v: string) => {
+        coldValue = v;
+        ctx.store.set({ value: v });
+        return true;
+      },
+    }),
+    slots: () => ({}),
+    agent: { actions: ["setValue"], label: () => "Cold Input" },
+  });
+
+  const panelPrim = definePrimitive({
+    name: "dialog",
+    state: () => ({ open: panelOpen }),
+    api: (ctx) => ({
+      setOpen: (v: boolean) => {
+        panelOpen = v;
+        ctx.store.set({ open: v });
+        if (v) {
+          const inst = childPrim.create({ id: "cold-child" });
+          captureScopeFor(inst, {
+            section: "ColdPanel",
+            reveal: { revealer: "Cold Panel", value: true },
+          });
+          stopChild = () => inst.destroy();
+        }
+        return true;
+      },
+    }),
+    slots: () => ({}),
+    agent: { actions: ["setOpen"], label: () => "Cold Panel" },
+  });
+
+  const panel = panelPrim.create({ id: "cold-panel" });
+  const undeclare = declareOffPage({
+    id: "cold-child",
+    component: "input",
+    label: "Cold Input",
+    section: "ColdPanel",
+    revealBy: "Cold Panel",
+    revealValue: true,
+    actions: ["setValue"],
+  });
+
+  const beforeSnap = agent.snapshot({ includeOffPage: true });
+  expect(
+    beforeSnap.some(
+      (c) => c.label === "Cold Input" && c.offPage === true && c.section === "ColdPanel"
+    )
+  ).toBe(true);
+
+  const actRes = await agent.act([
+    { ref: "ColdPanel > Cold Input", action: "setValue", args: ["hello"] },
+  ]);
+  expect(actRes[0].ok).toBe(true);
+  expect(panelOpen).toBe(true);
+  expect(coldValue).toBe("hello");
+
+  const afterSnap = agent.snapshot();
+  const coldMatches = afterSnap.filter((c) => c.label === "Cold Input");
+  expect(coldMatches.length).toBe(1);
+  expect(coldMatches[0].offPage).toBe(undefined);
+
+  undeclare();
+  stopChild();
+  panel.destroy();
 });
