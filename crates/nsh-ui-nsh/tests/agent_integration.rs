@@ -1152,3 +1152,336 @@ fn v04_base_zero_bridge_primitives_register_and_drive_signals() {
     });
     owner.dispose();
 }
+
+#[test]
+fn inline_disclosure_layer_handles_off_page_reveal_and_layer_dismiss() {
+    use nsh_core::prelude::*;
+    use nsh_ui_nsh::{
+        AgentDisclosureLayerOptions, LayerDismissReason, OffPageDescriptor, provide_layer_stack,
+        use_agent_disclosure_layer,
+    };
+
+    let child_holder: Arc<Mutex<Option<nsh_core::element::Owner>>> = Arc::new(Mutex::new(None));
+    let ch_setup = Arc::clone(&child_holder);
+    let ch_cleanup = Arc::clone(&child_holder);
+
+    with_runtime_setup(
+        move || {
+            let registry = AgentRegistry::new();
+            provide_agent_registry(registry.clone());
+            let layers = provide_layer_stack();
+
+            let open = signal(false);
+            let endpoint = signal("https://initial".to_string());
+            let callback_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let callback_count_setter = Arc::clone(&callback_count);
+
+            let _handle = use_agent_disclosure_layer(
+                "inline.prefs",
+                "Preferences Modal",
+                open,
+                move |next| {
+                    callback_count_setter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    open.set(next);
+                },
+                vec![
+                    OffPageDescriptor::new("input")
+                        .id("inline.prefs.endpoint")
+                        .label("API Endpoint"),
+                ],
+                AgentDisclosureLayerOptions::new()
+                    .component("dialog")
+                    .section("Preferences"),
+            );
+
+            let reg_eff = registry.clone();
+            effect(move || {
+                let is_open = open.get();
+                *ch_setup.lock().unwrap() = None;
+                if is_open {
+                    let (o, ()) = create_root(|| {
+                        provide_agent_registry(reg_eff.clone());
+                        with_agent_scope(
+                            AgentScope::new()
+                                .with_section("Preferences")
+                                .reveal_by("inline.prefs", true),
+                            || {
+                                register_control(
+                                    ComponentDescriptor::new("input")
+                                        .id("inline.prefs.endpoint")
+                                        .label("API Endpoint")
+                                        .controlled_keys(["value"])
+                                        .state_fn(move || {
+                                            let mut m = BTreeMap::new();
+                                            if let Some(v) = untracked(|| endpoint.try_get()) {
+                                                m.insert("value".to_string(), json!(v));
+                                            }
+                                            m
+                                        })
+                                        .action("setValue", move |args| {
+                                            let Some(next) = args.first().and_then(|v| v.as_str())
+                                            else {
+                                                return ActionOutcome::Error(
+                                                    "expected string".to_string(),
+                                                );
+                                            };
+                                            endpoint.set(next.to_string());
+                                            ActionOutcome::Ok
+                                        }),
+                                );
+                            },
+                        );
+                    });
+                    *ch_setup.lock().unwrap() = Some(o);
+                }
+            });
+
+            (registry, layers, open, endpoint, callback_count)
+        },
+        move |(registry, layers, open, endpoint, callback_count)| {
+            let snap_cold = registry.snapshot(&AgentSnapshotOptions::default());
+            let stub = snap_cold
+                .iter()
+                .find(|c| c.label.as_deref() == Some("API Endpoint"))
+                .expect("cold-start offPage stub missing");
+            assert_eq!(stub.off_page, Some(true));
+            assert_eq!(stub.section.as_deref(), Some("Preferences"));
+
+            let res = registry.act(
+                &[AgentStep::new("inline.prefs.endpoint", "setValue")
+                    .with_arg("https://api.m3.dev")],
+                None,
+            );
+            assert!(res[0].ok, "cold-start offPage act failed: {res:?}");
+            assert!(open.get_untracked());
+            assert_eq!(endpoint.get_untracked(), "https://api.m3.dev");
+            assert!(layers.is_top("inline.prefs"));
+
+            assert_eq!(
+                layers
+                    .dismiss_top(LayerDismissReason::EscapeKey)
+                    .map(|d| d.id),
+                Some("inline.prefs".to_string())
+            );
+            assert!(!open.get_untracked());
+            assert!(callback_count.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+            *ch_cleanup.lock().unwrap() = None;
+        },
+    );
+}
+
+#[cfg(feature = "base")]
+#[test]
+fn base_extended_primitives_cover_form_and_disclosure_controls() {
+    use nsh_core::element::Root;
+    use nsh_core::prelude::*;
+    use nsh_core::{ApproxTextEngine, Core};
+    use nsh_ui_nsh::{
+        AgentMenuItem, AllowDecision, OffPageDescriptor, agent_accordion, agent_checkbox,
+        agent_menu, agent_number_input, agent_popover, agent_radio_group, agent_slider,
+        provide_layer_stack,
+    };
+
+    // Part A: Checkbox, RadioGroup, Slider, NumberInput, Accordion
+    with_runtime(|| {
+        let registry = AgentRegistry::new();
+        provide_agent_registry(registry.clone());
+
+        let cb = signal(false);
+        let plan = signal("free".to_string());
+        let vol = signal(50.0_f64);
+        let limit = signal(Some(10.0_f64));
+        let acc = signal(Vec::<String>::new());
+
+        let mut legacy = AgentItem::new("legacy", "Legacy");
+        legacy.disabled = Some(true);
+
+        let _ = agent_checkbox("Enable Alerts", cb);
+        let _ = agent_radio_group(
+            "Billing Plan",
+            vec![
+                AgentItem::new("free", "Free"),
+                AgentItem::new("pro", "Pro"),
+                legacy,
+            ],
+            plan,
+        );
+        let _ = agent_slider("Alert Volume", vol, 0.0, 100.0, 5.0);
+        let _ = agent_number_input("Max Items", limit, Some(1.0), Some(50.0), 5.0);
+        let _ = agent_accordion(
+            "faq.acc",
+            "FAQ Accordion",
+            acc,
+            false,
+            vec![
+                AgentItem::new("billing", "Billing"),
+                AgentItem::new("security", "Security"),
+            ],
+            vec![(
+                "security".to_string(),
+                OffPageDescriptor::new("button")
+                    .id("faq.acc.rotate")
+                    .label("Rotate Keys"),
+            )],
+            nsh_core::element::view,
+        );
+
+        let res = registry.act(
+            &[
+                AgentStep::new("Enable Alerts", "toggle"),
+                AgentStep::new("Billing Plan", "setValue").with_arg("pro"),
+                AgentStep::new("Alert Volume", "setValue").with_arg(97.0),
+                AgentStep::new("Alert Volume", "increment"),
+                AgentStep::new("Max Items", "increment"),
+                AgentStep::new("Max Items", "setValue").with_arg(Value::Null),
+                AgentStep::new("FAQ Accordion", "expand").with_arg("security"),
+            ],
+            None,
+        );
+        assert!(res.iter().all(|r| r.ok), "form act failed: {res:?}");
+        assert!(cb.get_untracked());
+        assert_eq!(plan.get_untracked(), "pro");
+        assert_eq!(vol.get_untracked(), 100.0);
+        assert_eq!(limit.get_untracked(), None);
+        assert_eq!(acc.get_untracked(), vec!["security"]);
+
+        let denied_radio = registry.act(
+            &[AgentStep::new("Billing Plan", "setValue").with_arg("legacy")],
+            None,
+        );
+        assert!(!denied_radio[0].ok);
+    });
+
+    // Part B: Core-backed Popover & Menu (element_ref + confirmToken guardrail)
+    let passed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let passed_clone = Arc::clone(&passed);
+
+    thread_local! {
+        static PASS_FLAG: RefCell<Option<Arc<std::sync::atomic::AtomicBool>>> =
+            const { RefCell::new(None) };
+    }
+    PASS_FLAG.with(|slot| *slot.borrow_mut() = Some(passed_clone));
+
+    #[component]
+    #[allow(non_snake_case)]
+    fn BaseOverlayDemo() -> impl IntoElement {
+        let registry = AgentRegistry::new();
+        provide_agent_registry(registry.clone());
+        let _layers = provide_layer_stack();
+        let pop_open = signal(false);
+        let menu_open = signal(false);
+        let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let copied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let del_flag = Arc::clone(&deleted);
+        let copy_flag = Arc::clone(&copied);
+
+        let pop_el = agent_popover(
+            "test.popover",
+            "Info Popover",
+            pop_open,
+            view().child(text("Info")),
+            vec![
+                OffPageDescriptor::new("button")
+                    .id("test.popover.ok")
+                    .label("Got It"),
+            ],
+            view,
+        );
+        let menu_el = agent_menu(
+            "test.menu",
+            "Row Actions",
+            menu_open,
+            view().child(text("Actions")),
+            vec![
+                AgentMenuItem::new("copy", "Copy Link", move || {
+                    copy_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }),
+                AgentMenuItem::new("delete", "Delete Forever", move || {
+                    del_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                })
+                .confirm("Permanently delete this item?"),
+            ],
+        );
+
+        let reg_phase1 = registry.clone();
+        let copy_cmd = Arc::clone(&copied);
+        on_host_event("run_phase1", move |_| {
+            let snap = reg_phase1.snapshot(&AgentSnapshotOptions::default());
+            assert!(
+                snap.iter()
+                    .any(|c| c.label.as_deref() == Some("Got It") && c.off_page == Some(true))
+            );
+            let del_stub = snap
+                .iter()
+                .find(|c| c.label.as_deref() == Some("Delete Forever"))
+                .expect("cold-start menu item stub missing");
+            assert_eq!(del_stub.off_page, Some(true));
+            assert_eq!(
+                del_stub.confirm.as_deref(),
+                Some("Permanently delete this item?")
+            );
+
+            assert!(reg_phase1.act(&[AgentStep::new("test.popover", "open")], None)[0].ok);
+            assert!(pop_open.get_untracked());
+
+            let safe = reg_phase1.act(
+                &[AgentStep::new("test.menu", "select").with_arg("copy")],
+                None,
+            );
+            assert!(safe[0].ok);
+            assert!(copy_cmd.load(std::sync::atomic::Ordering::SeqCst));
+
+            // Open menu so `Menu`'s reactive child subtree mounts on next commit().
+            assert!(reg_phase1.act(&[AgentStep::new("test.menu", "open")], None)[0].ok);
+            assert!(menu_open.get_untracked());
+        });
+
+        let reg_phase2 = registry;
+        let del_cmd = Arc::clone(&deleted);
+        on_host_event("run_phase2", move |_| {
+            let challenge = reg_phase2.act_batch(
+                &[AgentStep::new("test.menu.item.delete", "click")],
+                ActOptions {
+                    allow_decision: Some(&|_| AllowDecision::RequireConfirmation),
+                    ..Default::default()
+                },
+            );
+            assert!(!challenge.ok);
+            let token = challenge.results[0]
+                .confirm_token
+                .clone()
+                .expect("expected confirmToken for destructive menu item");
+            assert!(!del_cmd.load(std::sync::atomic::Ordering::SeqCst));
+
+            let confirmed = reg_phase2.act_batch(
+                &[AgentStep::new("test.menu.item.delete", "click").with_confirm_token(token)],
+                ActOptions {
+                    allow_decision: Some(&|_| AllowDecision::RequireConfirmation),
+                    ..Default::default()
+                },
+            );
+            assert!(confirmed.ok, "confirmed menu click failed: {confirmed:?}");
+            assert!(del_cmd.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(!menu_open.get_untracked());
+
+            PASS_FLAG.with(|slot| {
+                if let Some(flag) = slot.borrow().as_ref() {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        });
+
+        view().child(pop_el).child(menu_el)
+    }
+
+    let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+    core.mount_root(&Root::new::<BaseOverlayDemo>(|| ()));
+    core.commit().expect("initial overlay commit");
+    core.host_event("run_phase1", &json!(true));
+    core.commit().expect("commit after opening menu");
+    core.host_event("run_phase2", &json!(true));
+    let _ = core.commit();
+
+    assert!(passed.load(std::sync::atomic::Ordering::SeqCst));
+}

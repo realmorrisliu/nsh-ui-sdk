@@ -1,6 +1,6 @@
 {
   "name": "nsh-ui-sdk",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "nsh": ">=0.7",
   "exports": {
     "nsh-ui-sdk": "src/index.tsx",

@@ -34,3 +34,18 @@ export {
   type SortableListOptions,
   type SortableListState,
 } from "./sortable-list";
+export {
+  menu,
+  createMenuController,
+  type MenuController,
+  type MenuItemSlotProps,
+  type MenuOptions,
+  type MenuState,
+} from "./menu";
+export {
+  dialog,
+  createDialogController,
+  type DialogController,
+  type DialogOptions,
+  type DialogState,
+} from "./dialog";

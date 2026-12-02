@@ -902,6 +902,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-agent-mcp"
+version = "0.5.0"
+dependencies = [
+ "nsh-ui-agent",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nsh-base"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -974,7 +983,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-ui-agent"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -982,14 +991,14 @@ dependencies = [
 
 [[package]]
 name = "nsh-ui-behaviors"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "nsh-ui-nsh"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "nsh-base",
  "nsh-core",

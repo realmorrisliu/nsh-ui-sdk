@@ -19,6 +19,8 @@ pub mod agent;
 #[cfg(feature = "base")]
 pub mod base;
 pub mod behaviors;
+pub mod focus;
+pub mod inline;
 #[cfg(all(feature = "ipc-unix", unix))]
 pub mod ipc;
 pub mod roving;
@@ -34,13 +36,19 @@ pub use agent::{
 };
 #[cfg(feature = "base")]
 pub use base::{
-    agent_button, agent_combobox, agent_dialog, agent_input, agent_secret_input, agent_select,
-    agent_switch, agent_tabs_panel,
+    AgentMenuItem, agent_accordion, agent_button, agent_checkbox, agent_combobox, agent_dialog,
+    agent_input, agent_menu, agent_number_input, agent_popover, agent_radio_group,
+    agent_secret_input, agent_select, agent_slider, agent_switch, agent_tabs_panel,
 };
 pub use behaviors::{
     AgentLayerStack, SelectionHandle, TypeaheadHandle, provide_layer_stack, use_layer_stack,
     use_selection, use_typeahead,
 };
+pub use focus::{
+    FocusScopeHandle, FocusScopeOptions, provide_focus_scope, use_focus_scope,
+    use_focus_scope_context,
+};
+pub use inline::{AgentDisclosureLayerOptions, use_agent_disclosure_layer};
 #[cfg(all(feature = "ipc-unix", unix))]
 pub use ipc::{
     AgentIpcOptions, AgentIpcQueue, AgentIpcReceiver, AllowDecisionPolicy,

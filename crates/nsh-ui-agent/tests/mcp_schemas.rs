@@ -8,10 +8,13 @@ fn mcp_tool_definitions_expose_snapshot_query_act() {
     let tools = defs
         .as_array()
         .expect("tool definitions should be an array");
-    assert_eq!(tools.len(), 3);
+    assert_eq!(tools.len(), 4);
 
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, vec!["nsh_snapshot", "nsh_query", "nsh_act"]);
+    assert_eq!(
+        names,
+        vec!["nsh_snapshot", "nsh_query", "nsh_act", "nsh_ping"]
+    );
 
     for tool in tools {
         let desc = tool["description"].as_str().unwrap();

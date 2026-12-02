@@ -33,7 +33,7 @@ import {
   isComposingKeyEvent,
 } from "nsh-ui-sdk/behaviors";
 import { observe, type ObservedChange } from "nsh-ui-sdk/observe";
-import { combobox, searchField, sortableList, tabs } from "nsh-ui-sdk/primitives";
+import { combobox, dialog, menu, searchField, sortableList, tabs } from "nsh-ui-sdk/primitives";
 import {
   assertPattern,
   checkPattern,
@@ -1511,4 +1511,159 @@ test("v0.4.0 TSX declareOffPage cold-start reveal and click/press synonyms", asy
   undeclare();
   stopChild();
   panel.destroy();
+});
+
+test("menu primitive coordinates popup, roving focus, typeahead, selectItem, and agent", async () => {
+  const agent = createAgent();
+  const stack = createLayerStack();
+  const selected: string[] = [];
+
+  const inst = menu.create({
+    id: "ctx-menu",
+    accessibilityLabel: "Row Menu",
+    stack,
+    onSelect: (val) => selected.push(val),
+  });
+  captureScopeFor(inst, { section: "Actions" });
+
+  const itemCopy = inst.part("item", { value: "copy", label: "Copy Link" });
+  const itemDisabled = inst.part("item", {
+    value: "locked",
+    label: "Locked",
+    disabled: true,
+  });
+  const itemDelete = inst.part("item", { value: "delete", label: "Delete Row" });
+
+  const triggerRef = createMockViewRef("menu-trigger");
+  const copyRef = createMockViewRef("copy");
+  const lockedRef = createMockViewRef("locked");
+  const deleteRef = createMockViewRef("delete");
+
+  const triggerPart = inst.part("trigger", {});
+  const unbindTrigger = inst.bindRef(triggerPart, triggerRef);
+  const unbindCopy = inst.bindRef(itemCopy, copyRef);
+  const unbindLocked = inst.bindRef(itemDisabled, lockedRef);
+  const unbindDelete = inst.bindRef(itemDelete, deleteRef);
+
+  expect(inst.api.isOpen()).toBe(false);
+  inst.api.open();
+  expect(inst.api.isOpen()).toBe(true);
+  expect(inst.api.isTop()).toBe(true);
+
+  // ArrowDown on Copy moves past disabled Locked -> Delete
+  copyRef.focus();
+  inst.slots.item
+    .bindings!(inst.store.get(), itemCopy)
+    .onKeyDown?.(createKeyEvent("ArrowDown"));
+  expect(inst.store.get().focused).toBe("delete");
+
+  // Typeahead "c" moves back to Copy Link
+  inst.slots.item
+    .bindings!(inst.store.get(), itemDelete)
+    .onKeyDown?.(createKeyEvent("c"));
+  expect(inst.store.get().focused).toBe("copy");
+
+  // Agent selectItem executes selection and closes popup
+  const [disabledRes] = await agent.act([
+    { ref: "Actions > Row Menu", action: "selectItem", args: ["locked"] },
+  ]);
+  expect(disabledRes.ok).toBe(false);
+
+  const [selectRes] = await agent.act([
+    { ref: "Actions > Row Menu", action: "selectItem", args: ["delete"] },
+  ]);
+  expect(selectRes.ok).toBe(true);
+  expect(selected).toEqual(["delete"]);
+  expect(inst.api.isOpen()).toBe(false);
+  expect(triggerRef.focusCount).toBeGreaterThanOrEqual(1);
+
+  unbindDelete();
+  unbindLocked();
+  unbindCopy();
+  unbindTrigger();
+  inst.destroy();
+});
+
+test("dialog primitive handles layer stack Esc, focus recovery, and cold-start offPage reveal", async () => {
+  const agent = createAgent();
+  const stack = createLayerStack();
+  let dialogOpen = false;
+  let stopInner = () => {};
+
+  const innerInputPrim = definePrimitive({
+    name: "input",
+    state: () => ({ value: "initial" }),
+    api: (ctx) => ({
+      setValue: (v: string) => {
+        ctx.store.set({ value: v });
+        return true;
+      },
+    }),
+    slots: () => ({}),
+    agent: { actions: ["setValue"], label: () => "Dialog Endpoint" },
+  });
+
+  const dlg = dialog.create({
+    id: "prefs-dialog",
+    accessibilityLabel: "Preferences",
+    stack,
+    offPage: [
+      {
+        id: "prefs-endpoint",
+        component: "input",
+        label: "Dialog Endpoint",
+        section: "Preferences",
+        actions: ["setValue"],
+      },
+    ],
+    onOpenChange: (next) => {
+      dialogOpen = next;
+      if (next) {
+        const inner = innerInputPrim.create({ id: "prefs-endpoint" });
+        captureScopeFor(inner, {
+          section: "Preferences",
+          reveal: { revealer: "prefs-dialog", value: true },
+        });
+        stopInner = () => inner.destroy();
+      } else {
+        stopInner();
+        stopInner = () => {};
+      }
+    },
+  });
+  captureScopeFor(dlg, { section: "Preferences" });
+
+  const triggerRef = createMockViewRef("dlg-trigger");
+  const contentRef = createMockViewRef("dlg-content");
+
+  const unbindTrigger = dlg.bindRef(dlg.part("trigger", {}), triggerRef);
+  const unbindContent = dlg.bindRef(dlg.part("content", {}), contentRef);
+
+  // Cold-start offPage stub visible before opening
+  const coldSnap = agent.snapshot({ includeOffPage: true });
+  expect(
+    coldSnap.some(
+      (c) => c.label === "Dialog Endpoint" && c.offPage === true
+    )
+  ).toBe(true);
+
+  // Acting on offPage stub opens dialog & executes inner input
+  const [actRes] = await agent.act([
+    { ref: "Preferences > Dialog Endpoint", action: "setValue", args: ["https://api.v05"] },
+  ]);
+  expect(actRes.ok).toBe(true);
+  expect(dialogOpen).toBe(true);
+  expect(dlg.api.isOpen()).toBe(true);
+  expect(stack.isTop("prefs-dialog")).toBe(true);
+
+  // Escape via LayerStack closes dialog and restores focus to trigger
+  const triggerBefore = triggerRef.focusCount;
+  stack.dismissTop("escape-key");
+  expect(dlg.api.isOpen()).toBe(false);
+  expect(triggerRef.focusCount).toBeGreaterThan(triggerBefore);
+
+  unbindContent();
+  unbindTrigger();
+  stopInner();
+  dlg.destroy();
 });
