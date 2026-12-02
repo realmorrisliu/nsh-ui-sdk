@@ -7,7 +7,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,7 @@ const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 unsafe extern "C" {
+    fn atexit(cb: extern "C" fn()) -> std::ffi::c_int;
     fn geteuid() -> u32;
     #[cfg(any(
         target_os = "macos",
@@ -246,16 +247,139 @@ enum ServerBackend {
     },
 }
 
-/// NDJSON Unix Domain Socket server implementing `nsh-agent/0.2` §3.
+struct RegisteredSocket {
+    token: u64,
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+static EXIT_SOCKETS: OnceLock<Mutex<(u64, Vec<RegisteredSocket>)>> = OnceLock::new();
+static ATEXIT_INSTALLED: OnceLock<()> = OnceLock::new();
+
+fn unlink_if_same_inode(path: &Path, expected_dev: u64, expected_ino: u64) {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_socket()
+        && meta.dev() == expected_dev
+        && meta.ino() == expected_ino
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
+extern "C" fn unlink_registered_sockets_at_exit() {
+    let Some(lock) = EXIT_SOCKETS.get() else {
+        return;
+    };
+    let entries = {
+        let Ok(mut guard) = lock.try_lock() else {
+            return;
+        };
+        std::mem::take(&mut guard.1)
+    };
+    for entry in entries {
+        unlink_if_same_inode(&entry.path, entry.dev, entry.ino);
+    }
+}
+
+/// RAII cleanup handle for a bound Unix domain socket that also unlinks on
+/// normal process exit (`atexit`), guarded by `(dev, ino)` equality so an
+/// older instance can never delete a replacement socket bound by a newer one.
+pub struct SocketCleanupGuard {
+    token: u64,
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    active: bool,
+}
+
+impl SocketCleanupGuard {
+    /// Deregisters exit cleanup and unlinks the socket now if its `(dev, ino)`
+    /// still matches what was registered.
+    pub fn unlink_now(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Some(lock) = EXIT_SOCKETS.get() {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.1.retain(|entry| entry.token != self.token);
+        }
+        unlink_if_same_inode(&self.path, self.dev, self.ino);
+    }
+}
+
+impl Drop for SocketCleanupGuard {
+    fn drop(&mut self) {
+        self.unlink_now();
+    }
+}
+
+/// Registers an already-bound Unix domain socket at `path` for automatic
+/// `(dev, ino)`-verified cleanup both when the returned [`SocketCleanupGuard`]
+/// drops and when the process terminates normally (`atexit`).
+pub fn register_socket_cleanup(path: impl Into<PathBuf>) -> io::Result<SocketCleanupGuard> {
+    let path = path.into();
+    let meta = fs::symlink_metadata(&path)?;
+    if !meta.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Path is not a Unix socket: {}", path.display()),
+        ));
+    }
+    let dev = meta.dev();
+    let ino = meta.ino();
+
+    let lock = EXIT_SOCKETS.get_or_init(|| Mutex::new((1, Vec::new())));
+    ATEXIT_INSTALLED.get_or_init(|| {
+        // SAFETY: `unlink_registered_sockets_at_exit` has `"C"` ABI, takes no args, and only
+        // performs `try_lock` + non-panicking `symlink_metadata`/`remove_file` calls.
+        unsafe {
+            let _ = atexit(unlink_registered_sockets_at_exit);
+        }
+    });
+
+    let token = {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let token = guard.0;
+        guard.0 = guard.0.saturating_add(1);
+        guard.1.push(RegisteredSocket {
+            token,
+            path: path.clone(),
+            dev,
+            ino,
+        });
+        token
+    };
+
+    Ok(SocketCleanupGuard {
+        token,
+        path,
+        dev,
+        ino,
+        active: true,
+    })
+}
+
+/// Registers an already-bound Unix domain socket at `path` to be unlinked when
+/// the current process exits normally (`atexit`), verified by `(dev, ino)`.
+pub fn register_process_exit_socket_cleanup(path: impl Into<PathBuf>) -> io::Result<()> {
+    let guard = register_socket_cleanup(path)?;
+    std::mem::forget(guard);
+    Ok(())
+}
+
+/// NDJSON Unix Domain Socket server implementing `nsh-agent/0.3`.
 ///
 /// The socket is created with `0o600` (owner read/write only) permissions, verifies
 /// peer effective UID on every accepted connection, bounds concurrent connections,
-/// and automatically shuts down and unlinks when dropped.
+/// and automatically shuts down and unlinks when dropped or at normal process exit.
 pub struct IpcServer {
     path: PathBuf,
     shutdown: Arc<AtomicBool>,
     active_connections: Arc<AtomicUsize>,
     accept_thread: Option<JoinHandle<()>>,
+    cleanup_guard: Option<SocketCleanupGuard>,
 }
 
 impl IpcServer {
@@ -343,6 +467,7 @@ impl IpcServer {
             let _ = fs::remove_file(&path);
             return Err(err);
         }
+        let cleanup_guard = register_socket_cleanup(&path)?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let active_connections = Arc::new(AtomicUsize::new(0));
@@ -359,6 +484,7 @@ impl IpcServer {
             shutdown,
             active_connections,
             accept_thread: Some(accept_thread),
+            cleanup_guard: Some(cleanup_guard),
         })
     }
 
@@ -385,7 +511,9 @@ impl IpcServer {
         while self.active_connections.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
-        let _ = fs::remove_file(&self.path);
+        if let Some(mut guard) = self.cleanup_guard.take() {
+            guard.unlink_now();
+        }
     }
 }
 

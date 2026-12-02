@@ -729,3 +729,59 @@ fn ipc_unix_rejects_null_id_invalid_utf8_and_snapshot_limit() {
     server.shutdown();
     drop(guards);
 }
+
+#[test]
+fn ipc_unix_socket_cleanup_guard_respects_inode_and_never_deletes_replacement() {
+    use nsh_ui_agent::ipc::register_socket_cleanup;
+    use std::os::unix::net::UnixListener;
+
+    let sock_path = temp_socket_path("inode-guard");
+    let listener_a = UnixListener::bind(&sock_path).unwrap();
+    let guard_a = register_socket_cleanup(&sock_path).unwrap();
+
+    // Simulate a newer process replacing an inactive socket at the same path (new inode).
+    drop(listener_a);
+    let _ = std::fs::remove_file(&sock_path);
+    let _listener_b = UnixListener::bind(&sock_path).unwrap();
+
+    // Dropping `guard_a` must NOT delete `listener_b`'s socket because the inode changed.
+    drop(guard_a);
+    assert!(sock_path.exists());
+    assert!(UnixStream::connect(&sock_path).is_ok());
+
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+fn ipc_unix_atexit_unlinks_forgotten_server_socket_child() {
+    let Ok(sock_path) = std::env::var("NSH_AGENT_ATEXIT_CHILD_SOCK") else {
+        return;
+    };
+    let registry = AgentRegistry::new();
+    let server = IpcServer::bind(&sock_path, registry).unwrap();
+    assert!(std::path::Path::new(&sock_path).exists());
+    // Intentionally leak `IpcServer` and exit(0), matching AppKit `applicationWillTerminate:` / `exit(0)`.
+    std::mem::forget(server);
+    std::process::exit(0);
+}
+
+#[test]
+fn ipc_unix_atexit_unlinks_forgotten_server_socket() {
+    let sock_path = temp_socket_path("atexit-child");
+    let exe = std::env::current_exe().unwrap();
+    let status = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "ipc_unix_atexit_unlinks_forgotten_server_socket_child",
+            "--nocapture",
+        ])
+        .env("NSH_AGENT_ATEXIT_CHILD_SOCK", &sock_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(
+        !sock_path.exists(),
+        "atexit must unlink leaked IpcServer socket `{}`",
+        sock_path.display()
+    );
+}
