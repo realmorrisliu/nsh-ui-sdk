@@ -1,18 +1,22 @@
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::guard::{
-    AgentActionRequest, authorize_action, is_redacted_field, redact_value, resolve_action_synonym,
-    resolve_closed_item_value, validate_closed_item,
+    AgentActionRequest, AllowDecision, ConfirmTokenError, DEFAULT_CONFIRM_TOKEN_TTL,
+    authorize_action, is_redacted_field, mint_confirm_token, redact_value, resolve_action_synonym,
+    resolve_closed_item_value, validate_closed_item, verify_confirm_token,
 };
 use crate::types::{
     AgentComponent, AgentErrorCode, AgentItem, AgentQueryOptions, AgentQueryResult,
     AgentRevealBinding, AgentScopeMeta, AgentSnapshotOptions, AgentStep, AgentStepResult,
-    ChangeSource, MAX_SNAPSHOT_ITEMS, ObserveOptions, ObservedChange, REDACTED,
+    ChangeSource, MAX_SNAPSHOT_COMPONENTS, MAX_SNAPSHOT_ITEMS, ObserveOptions, ObservedChange,
+    REDACTED,
 };
+use crate::wire::{ActResult, SnapshotResult};
 
 thread_local! {
     static ACTIVE_SOURCE: Cell<Option<ChangeSource>> = const { Cell::new(None) };
@@ -83,6 +87,7 @@ pub type BoolFn = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type VersionFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub type ObserveListener = Arc<dyn Fn(&ObservedChange) + Send + Sync>;
 pub type SettleHook = Arc<dyn Fn() + Send + Sync>;
+pub type ConfirmRequestHook = Arc<dyn Fn(&AgentActionRequest, &str) + Send + Sync>;
 
 /// Execution context passed to [`ComponentDescriptor::action_with_context`] handlers.
 ///
@@ -342,6 +347,12 @@ impl ComponentDescriptor {
         self
     }
 
+    pub fn row(mut self, row: impl Into<String>) -> Self {
+        let r = row.into();
+        self.scope.row = if r.is_empty() { None } else { Some(r) };
+        self
+    }
+
     pub fn reveal_by(mut self, revealer: impl Into<String>, value: impl Into<Value>) -> Self {
         let binding = AgentRevealBinding::new(revealer, value);
         self.scope = self.scope.merge(&AgentScopeMeta {
@@ -383,11 +394,13 @@ impl ComponentDescriptor {
     }
 }
 
-/// Options for [`AgentRegistry::act_with_options`].
+/// Options for [`AgentRegistry::act_with_options`] and [`AgentRegistry::act_batch`].
 #[derive(Default)]
 pub struct ActOptions<'a> {
     pub allow: Option<&'a dyn Fn(&AgentActionRequest) -> bool>,
+    pub allow_decision: Option<&'a dyn Fn(&AgentActionRequest) -> AllowDecision>,
     pub settle: Option<&'a dyn Fn()>,
+    pub continue_on_error: bool,
 }
 
 #[derive(Clone)]
@@ -444,6 +457,7 @@ struct OffPageEntry {
     component: String,
     label: Option<String>,
     section: Option<String>,
+    row: Option<String>,
     closed: bool,
     confirm: Option<String>,
     disabled: bool,
@@ -475,6 +489,9 @@ struct RegistryInner {
     last_commit_by_id: HashMap<String, u64>,
     last_change_by_id: HashMap<String, u64>,
     settle_hook: Option<SettleHook>,
+    two_phase_confirm: bool,
+    confirm_token_ttl: Duration,
+    confirm_request_hook: Option<ConfirmRequestHook>,
 }
 
 impl RegistryInner {
@@ -495,6 +512,9 @@ impl RegistryInner {
             last_commit_by_id: HashMap::new(),
             last_change_by_id: HashMap::new(),
             settle_hook: None,
+            two_phase_confirm: false,
+            confirm_token_ttl: DEFAULT_CONFIRM_TOKEN_TTL,
+            confirm_request_hook: None,
         }
     }
 
@@ -873,6 +893,7 @@ impl AgentRegistry {
                 component: entry.component.clone(),
                 label: entry_label.clone(),
                 section: non_empty_opt(entry.scope.section.as_deref()),
+                row: non_empty_opt(entry.scope.row.as_deref()),
                 closed: entry.closed,
                 confirm: effective_confirm(&entry),
                 disabled: is_disabled(&entry, &raw_state),
@@ -994,8 +1015,38 @@ impl AgentRegistry {
         inner.subscriptions.retain(|sub| sub.id != sub_id);
     }
 
-    /// Returns a semantic snapshot of all visible live (and optionally `offPage`) controls.
-    pub fn snapshot(&self, options: &AgentSnapshotOptions) -> Vec<AgentComponent> {
+    /// Enables or disables stateless two-phase `confirmToken` issuance when no
+    /// host `allow` callback approves `confirm`-gated actions.
+    pub fn set_two_phase_confirm(&self, enabled: bool, ttl: Duration) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.two_phase_confirm = enabled;
+        inner.confirm_token_ttl = if ttl.is_zero() {
+            DEFAULT_CONFIRM_TOKEN_TTL
+        } else {
+            ttl
+        };
+    }
+
+    /// Configures an optional non-blocking notification hook invoked whenever a step
+    /// requires two-phase confirmation (`AgentErrorCode::ConfirmationRequired`).
+    pub fn set_confirm_request_hook<F>(&self, hook: F)
+    where
+        F: Fn(&AgentActionRequest, &str) + Send + Sync + 'static,
+    {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.confirm_request_hook = Some(Arc::new(hook));
+    }
+
+    /// Clears any previously installed confirmation request hook.
+    pub fn clear_confirm_request_hook(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.confirm_request_hook = None;
+    }
+
+    /// Returns a semantic snapshot of visible live (and optionally `offPage`) controls,
+    /// capped at `options.limit` (default `MAX_SNAPSHOT_COMPONENTS = 100`; `0` = unlimited)
+    /// along with an optional `more` remainder count.
+    pub fn snapshot_page(&self, options: &AgentSnapshotOptions) -> SnapshotResult {
         let include_off_page = options.include_off_page_or_default();
         let (live_entries, off_page_entries) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1046,7 +1097,25 @@ impl AgentRegistry {
             list.push(off.snapshot);
         }
 
-        list
+        let limit = options.limit.unwrap_or(MAX_SNAPSHOT_COMPONENTS);
+        let more = if limit > 0 && list.len() > limit {
+            let omitted = list.len() - limit;
+            list.truncate(limit);
+            Some(omitted)
+        } else {
+            None
+        };
+
+        SnapshotResult {
+            components: list,
+            more,
+        }
+    }
+
+    /// Returns a semantic snapshot of all visible live (and optionally `offPage`) controls,
+    /// capped by `options.limit` (default `MAX_SNAPSHOT_COMPONENTS = 100`).
+    pub fn snapshot(&self, options: &AgentSnapshotOptions) -> Vec<AgentComponent> {
+        self.snapshot_page(options).components
     }
 
     /// Queries registered components or performs uncapped item search when `options.within` is set.
@@ -1071,7 +1140,7 @@ impl AgentRegistry {
                 .map(|s| s.trim().to_lowercase())
                 .filter(|s| !s.is_empty());
 
-            if let Some(live) = find_live_entry(&live_entries, within) {
+            if let TargetMatch::Found(live) = resolve_live_target(&live_entries, within, None) {
                 let items = read_items(&live).unwrap_or_default();
                 let filtered = filter_items(items, needle.as_deref());
                 return AgentQueryResult {
@@ -1080,7 +1149,10 @@ impl AgentRegistry {
                 };
             }
 
-            if include_off_page && let Some(off) = find_off_page_entry(&off_page_entries, within) {
+            if include_off_page
+                && let TargetMatch::Found(off) =
+                    resolve_off_page_target(&off_page_entries, within, None)
+            {
                 let items = off.items.clone().unwrap_or_default();
                 let filtered = filter_items(items, needle.as_deref());
                 return AgentQueryResult {
@@ -1115,6 +1187,7 @@ impl AgentRegistry {
             .snapshot(&AgentSnapshotOptions {
                 section: None,
                 include_off_page: options.include_off_page,
+                limit: Some(0),
             })
             .into_iter()
             .filter(|c| {
@@ -1138,6 +1211,7 @@ impl AgentRegistry {
                         &c.component,
                         c.label.as_deref().unwrap_or(""),
                         c.section.as_deref().unwrap_or(""),
+                        c.row.as_deref().unwrap_or(""),
                     ];
                     if let Some(lines) = &c.text {
                         for line in lines {
@@ -1160,7 +1234,7 @@ impl AgentRegistry {
     }
 
     /// Executes semantic action steps sequentially with guardrails, synonyms,
-    /// automatic `offPage`/`reveals` expansion, and post-action settle verification.
+    /// `expect` assertions, automatic `offPage`/`reveals` expansion, and fail-fast semantics.
     pub fn act(
         &self,
         steps: &[AgentStep],
@@ -1170,26 +1244,61 @@ impl AgentRegistry {
             steps,
             ActOptions {
                 allow,
+                allow_decision: None,
                 settle: None,
+                continue_on_error: false,
             },
         )
     }
 
     /// Executes semantic action steps sequentially with custom [`ActOptions`] (including
-    /// an optional per-call `settle` hook).
+    /// optional `allow_decision`, `settle` hook, and `continue_on_error`).
     pub fn act_with_options(
         &self,
         steps: &[AgentStep],
         options: ActOptions<'_>,
     ) -> Vec<AgentStepResult> {
-        let mut results = Vec::with_capacity(steps.len());
+        self.act_batch(steps, options).results
+    }
 
-        for step in steps {
+    /// Executes semantic action steps sequentially and returns the full [`ActResult`]
+    /// summary (`ok`, `stopped_at`, `appeared`, and `results`).
+    pub fn act_batch(&self, steps: &[AgentStep], options: ActOptions<'_>) -> ActResult {
+        let initial_refs: HashSet<String> = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.live_order.iter().cloned().collect()
+        };
+
+        let mut results = Vec::with_capacity(steps.len());
+        let mut stopped_at = None;
+
+        for (idx, step) in steps.iter().enumerate() {
             let result = self.execute_step(step, &options);
+            let failed = !result.ok;
             results.push(result);
+            if failed && !options.continue_on_error {
+                stopped_at = Some(idx);
+                break;
+            }
         }
 
-        results
+        let appeared: Vec<String> = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner
+                .live_order
+                .iter()
+                .filter(|r| !initial_refs.contains(*r))
+                .cloned()
+                .collect()
+        };
+
+        let ok = results.iter().all(|r| r.ok);
+        ActResult {
+            ok,
+            stopped_at,
+            appeared,
+            results,
+        }
     }
 
     fn run_settle(&self, options: &ActOptions<'_>) {
@@ -1206,20 +1315,57 @@ impl AgentRegistry {
     }
 
     fn execute_step(&self, step: &AgentStep, options: &ActOptions<'_>) -> AgentStepResult {
-        let (live_entries, off_page_entries) = {
+        let row_filter = non_empty_opt(step.row.as_deref());
+        let (live_entries, off_page_entries, two_phase_enabled, confirm_ttl, confirm_hook) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             (
                 inner.snapshot_live_entries(),
                 inner.snapshot_off_page_entries(),
+                inner.two_phase_confirm,
+                inner.confirm_token_ttl,
+                inner.confirm_request_hook.clone(),
             )
         };
 
-        let mut live_entry = find_live_entry(&live_entries, &step.r#ref);
+        let mut live_entry =
+            match resolve_live_target(&live_entries, &step.r#ref, row_filter.as_deref()) {
+                TargetMatch::Found(e) => Some(e),
+                TargetMatch::Ambiguous(detail) => {
+                    return AgentStepResult::failure(
+                        &step.r#ref,
+                        &step.action,
+                        AgentErrorCode::Ambiguous,
+                    )
+                    .with_detail(detail);
+                }
+                TargetMatch::NotFound => None,
+            };
+
         let off_page_entry = if live_entry.is_none() {
-            find_off_page_entry(&off_page_entries, &step.r#ref).cloned()
+            match resolve_off_page_target(&off_page_entries, &step.r#ref, row_filter.as_deref()) {
+                TargetMatch::Found(e) => Some(e.clone()),
+                TargetMatch::Ambiguous(detail) => {
+                    return AgentStepResult::failure(
+                        &step.r#ref,
+                        &step.action,
+                        AgentErrorCode::Ambiguous,
+                    )
+                    .with_detail(detail);
+                }
+                TargetMatch::NotFound => None,
+            }
         } else {
             None
         };
+
+        if step.action == "expect" {
+            let target_comp = if let Some(entry) = &live_entry {
+                Some(serialize_entry(entry))
+            } else {
+                off_page_entry.as_ref().map(|off| off.snapshot.clone())
+            };
+            return evaluate_expect_step(step, target_comp.as_ref());
+        }
 
         if live_entry.is_none() && off_page_entry.is_none() {
             return AgentStepResult::failure(&step.r#ref, &step.action, AgentErrorCode::NotFound);
@@ -1314,7 +1460,7 @@ impl AgentRegistry {
             auth_args[0] = Value::String(canonical);
         }
 
-        // Stage 5: Authorization (BEFORE expanding revealers!).
+        // Stage 5: Authorization & two-phase confirmToken (BEFORE expanding revealers!).
         let auth_req = AgentActionRequest {
             r#ref: target_ref.clone(),
             component: target_component,
@@ -1324,7 +1470,109 @@ impl AgentRegistry {
             args: auth_args,
             confirm: target_confirm,
         };
-        if let Err(err) = authorize_action(&auth_req, options.allow) {
+
+        if let Some(decider) = options.allow_decision {
+            match decider(&auth_req) {
+                AllowDecision::Allow => {}
+                AllowDecision::Deny => {
+                    let err = if auth_req.confirm.is_some() {
+                        AgentErrorCode::ConfirmationDenied
+                    } else {
+                        AgentErrorCode::Denied
+                    };
+                    return AgentStepResult::failure(&target_ref, &step.action, err);
+                }
+                AllowDecision::RequireConfirmation => {
+                    if let Some(token) = step.confirm_token.as_deref() {
+                        match verify_confirm_token(token, &auth_req) {
+                            Ok(()) => {}
+                            Err(token_err) => {
+                                let detail = match token_err {
+                                    ConfirmTokenError::Expired => "Confirmation token expired",
+                                    ConfirmTokenError::Malformed => "Malformed confirmation token",
+                                    ConfirmTokenError::Mismatch => {
+                                        "Confirmation token does not match requested action or arguments"
+                                    }
+                                };
+                                return AgentStepResult::failure(
+                                    &target_ref,
+                                    &step.action,
+                                    AgentErrorCode::ConfirmationDenied,
+                                )
+                                .with_detail(detail);
+                            }
+                        }
+                    } else {
+                        let token = mint_confirm_token(&auth_req, confirm_ttl);
+                        if let Some(hook) = &confirm_hook {
+                            hook(&auth_req, &token);
+                        }
+                        let prompt = auth_req
+                            .confirm
+                            .clone()
+                            .unwrap_or_else(|| "Confirmation required".to_string());
+                        return AgentStepResult::failure(
+                            &target_ref,
+                            &step.action,
+                            AgentErrorCode::ConfirmationRequired,
+                        )
+                        .with_confirm_token(token)
+                        .with_detail(prompt);
+                    }
+                }
+            }
+        } else if auth_req.confirm.is_some() {
+            if let Some(token) = step.confirm_token.as_deref() {
+                match verify_confirm_token(token, &auth_req) {
+                    Ok(()) => {}
+                    Err(token_err) => {
+                        let detail = match token_err {
+                            ConfirmTokenError::Expired => "Confirmation token expired",
+                            ConfirmTokenError::Malformed => "Malformed confirmation token",
+                            ConfirmTokenError::Mismatch => {
+                                "Confirmation token does not match requested action or arguments"
+                            }
+                        };
+                        return AgentStepResult::failure(
+                            &target_ref,
+                            &step.action,
+                            AgentErrorCode::ConfirmationDenied,
+                        )
+                        .with_detail(detail);
+                    }
+                }
+            } else if let Some(allow) = options.allow {
+                if !allow(&auth_req) {
+                    return AgentStepResult::failure(
+                        &target_ref,
+                        &step.action,
+                        AgentErrorCode::ConfirmationDenied,
+                    );
+                }
+            } else if two_phase_enabled {
+                let token = mint_confirm_token(&auth_req, confirm_ttl);
+                if let Some(hook) = &confirm_hook {
+                    hook(&auth_req, &token);
+                }
+                let prompt = auth_req
+                    .confirm
+                    .clone()
+                    .unwrap_or_else(|| "Confirmation required".to_string());
+                return AgentStepResult::failure(
+                    &target_ref,
+                    &step.action,
+                    AgentErrorCode::ConfirmationRequired,
+                )
+                .with_confirm_token(token)
+                .with_detail(prompt);
+            } else {
+                return AgentStepResult::failure(
+                    &target_ref,
+                    &step.action,
+                    AgentErrorCode::ConfirmationDenied,
+                );
+            }
+        } else if let Err(err) = authorize_action(&auth_req, options.allow) {
             return AgentStepResult::failure(&target_ref, &step.action, err);
         }
 
@@ -1518,11 +1766,36 @@ impl AgentRegistry {
             }
         }
 
+        let step_state = if ok {
+            let mounted = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner
+                    .entries_by_id
+                    .get(&entry.id)
+                    .is_some_and(|e| e.token == entry.token)
+            };
+            if mounted {
+                let comp = serialize_entry(&entry);
+                if comp.state.is_empty() {
+                    None
+                } else {
+                    Some(comp.state)
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         AgentStepResult {
             ok,
             r#ref: entry.r#ref.clone(),
             action: step.action.clone(),
             error,
+            detail: None,
+            confirm_token: None,
+            state: step_state,
         }
     }
 
@@ -1690,6 +1963,7 @@ fn is_reserved_component_field(key: &str) -> bool {
             | "component"
             | "label"
             | "section"
+            | "row"
             | "confirm"
             | "offPage"
             | "reveals"
@@ -1779,6 +2053,7 @@ fn serialize_entry(entry: &LiveEntry) -> AgentComponent {
         component: entry.component.clone(),
         label,
         section: non_empty_opt(entry.scope.section.as_deref()),
+        row: non_empty_opt(entry.scope.row.as_deref()),
         confirm: effective_confirm(entry),
         off_page: None,
         reveals: if entry.reveals { Some(true) } else { None },
@@ -1790,60 +2065,290 @@ fn serialize_entry(entry: &LiveEntry) -> AgentComponent {
     }
 }
 
-fn find_live_entry(live_entries: &[Arc<LiveEntry>], target: &str) -> Option<Arc<LiveEntry>> {
+fn evaluate_expect_step(step: &AgentStep, target_comp: Option<&AgentComponent>) -> AgentStepResult {
+    let pairs: Vec<(String, Value)> = if step.args.len() == 1
+        && let Some(obj) = step.args[0].as_object()
+        && !obj.is_empty()
+    {
+        obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    } else if step.args.len() == 2
+        && let Some(key) = step.args[0].as_str()
+    {
+        vec![(key.to_string(), step.args[1].clone())]
+    } else {
+        return AgentStepResult::failure(
+            &step.r#ref,
+            &step.action,
+            AgentErrorCode::Other("invalid-expect-args".to_string()),
+        )
+        .with_detail("expect requires { key: expected } or [key, expected]");
+    };
+
+    let Some(comp) = target_comp else {
+        if pairs.len() == 1 && pairs[0].0 == "visible" && pairs[0].1 == Value::Bool(false) {
+            return AgentStepResult::success(&step.r#ref, &step.action);
+        }
+        return AgentStepResult::failure(&step.r#ref, &step.action, AgentErrorCode::NotFound);
+    };
+
+    let comp_val = serde_json::to_value(comp).unwrap_or(Value::Null);
+    let obj = comp_val.as_object();
+    for (key, expected) in &pairs {
+        let actual = match key.as_str() {
+            "visible" => Value::Bool(comp.off_page != Some(true)),
+            "disabled" => obj
+                .and_then(|m| m.get("disabled"))
+                .cloned()
+                .unwrap_or(Value::Bool(false)),
+            "offPage" => Value::Bool(comp.off_page == Some(true)),
+            other => obj
+                .and_then(|m| m.get(other))
+                .cloned()
+                .unwrap_or(Value::Null),
+        };
+        if actual != *expected {
+            return AgentStepResult::failure(
+                &comp.r#ref,
+                &step.action,
+                AgentErrorCode::ExpectationFailed,
+            )
+            .with_detail(format!("Expected {key}={expected}, got {actual}"));
+        }
+    }
+
+    AgentStepResult::success(&comp.r#ref, &step.action)
+}
+
+enum TargetMatch<T> {
+    Found(T),
+    Ambiguous(String),
+    NotFound,
+}
+
+fn row_matches(entry_row: Option<&str>, row_filter: Option<&str>) -> bool {
+    let Some(filter) = row_filter.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    entry_row.is_some_and(|r| r.trim().eq_ignore_ascii_case(filter))
+}
+
+fn section_matches_exact(entry_section: Option<&str>, sec_needle: &str) -> bool {
+    entry_section.is_some_and(|s| s.trim().eq_ignore_ascii_case(sec_needle))
+}
+
+fn section_matches_fuzzy(entry_section: Option<&str>, sec_needle: &str) -> bool {
+    let needle = sec_needle.trim().to_lowercase();
+    entry_section.is_some_and(|s| {
+        let lower = s.trim().to_lowercase();
+        lower == needle || lower.ends_with(&format!("> {needle}")) || lower.contains(&needle)
+    })
+}
+
+fn format_ambiguous_candidates(
+    target: &str,
+    candidates: impl Iterator<Item = (String, Option<String>, Option<String>)>,
+) -> String {
+    let desc: Vec<String> = candidates
+        .map(|(r, sec, row)| {
+            let mut tags = Vec::new();
+            if let Some(s) = sec.filter(|s| !s.is_empty()) {
+                tags.push(s);
+            }
+            if let Some(rw) = row.filter(|s| !s.is_empty()) {
+                tags.push(format!("row={rw}"));
+            }
+            if tags.is_empty() {
+                r
+            } else {
+                format!("{r} ({})", tags.join(", "))
+            }
+        })
+        .collect();
+    format!("Multiple matches for \"{target}\": {}", desc.join(", "))
+}
+
+fn resolve_live_target(
+    live_entries: &[Arc<LiveEntry>],
+    target: &str,
+    row_filter: Option<&str>,
+) -> TargetMatch<Arc<LiveEntry>> {
     // 1. Exact runtime `ref` match.
     if let Some(by_ref) = live_entries
         .iter()
         .find(|e| e.r#ref == target && !is_hidden(e))
     {
-        return Some(Arc::clone(by_ref));
+        return TargetMatch::Found(Arc::clone(by_ref));
     }
 
-    // 2. Case-insensitive trimmed `label` match.
+    // 2. "Section > Label" path targeting.
+    if let Some((sec_part, lbl_part)) = target.rsplit_once(" > ") {
+        let sec_needle = sec_part.trim().to_lowercase();
+        let lbl_needle = lbl_part.trim().to_lowercase();
+        if !sec_needle.is_empty() && !lbl_needle.is_empty() {
+            let mut matches: Vec<Arc<LiveEntry>> = live_entries
+                .iter()
+                .filter(|e| {
+                    !is_hidden(e)
+                        && row_matches(e.scope.row.as_deref(), row_filter)
+                        && read_label(e).is_some_and(|l| l.trim().to_lowercase() == lbl_needle)
+                        && section_matches_exact(e.scope.section.as_deref(), &sec_needle)
+                })
+                .cloned()
+                .collect();
+            if matches.is_empty() {
+                matches = live_entries
+                    .iter()
+                    .filter(|e| {
+                        !is_hidden(e)
+                            && row_matches(e.scope.row.as_deref(), row_filter)
+                            && read_label(e).is_some_and(|l| l.trim().to_lowercase() == lbl_needle)
+                            && section_matches_fuzzy(e.scope.section.as_deref(), &sec_needle)
+                    })
+                    .cloned()
+                    .collect();
+            }
+            if matches.len() == 1 {
+                return TargetMatch::Found(matches.into_iter().next().unwrap());
+            }
+            if matches.len() > 1 {
+                let detail = format_ambiguous_candidates(
+                    target,
+                    matches.iter().map(|e| {
+                        (
+                            e.r#ref.clone(),
+                            e.scope.section.clone(),
+                            e.scope.row.clone(),
+                        )
+                    }),
+                );
+                return TargetMatch::Ambiguous(detail);
+            }
+        }
+    }
+
+    // 3. Case-insensitive trimmed `label` match (with ambiguity check & optional row filter).
     let needle = target.trim().to_lowercase();
-    for entry in live_entries {
-        if is_hidden(entry) {
-            continue;
-        }
-        if let Some(label) = read_label(entry)
-            && label.trim().to_lowercase() == needle
-        {
-            return Some(Arc::clone(entry));
-        }
-    }
-
-    // 3. Exact instance `id` fallback.
-    if let Some(by_id) = live_entries
+    let label_matches: Vec<Arc<LiveEntry>> = live_entries
         .iter()
-        .find(|e| e.id == target && !is_hidden(e))
-    {
-        return Some(Arc::clone(by_id));
+        .filter(|e| {
+            !is_hidden(e)
+                && row_matches(e.scope.row.as_deref(), row_filter)
+                && read_label(e).is_some_and(|l| l.trim().to_lowercase() == needle)
+        })
+        .cloned()
+        .collect();
+    if label_matches.len() == 1 {
+        return TargetMatch::Found(label_matches.into_iter().next().unwrap());
+    }
+    if label_matches.len() > 1 {
+        let detail = format_ambiguous_candidates(
+            target,
+            label_matches.iter().map(|e| {
+                (
+                    e.r#ref.clone(),
+                    e.scope.section.clone(),
+                    e.scope.row.clone(),
+                )
+            }),
+        );
+        return TargetMatch::Ambiguous(detail);
     }
 
-    None
+    // 4. Exact instance `id` fallback.
+    if let Some(by_id) = live_entries.iter().find(|e| {
+        e.id == target && !is_hidden(e) && row_matches(e.scope.row.as_deref(), row_filter)
+    }) {
+        return TargetMatch::Found(Arc::clone(by_id));
+    }
+
+    TargetMatch::NotFound
 }
 
-fn find_off_page_entry<'a>(
+fn resolve_off_page_target<'a>(
     off_page_entries: &'a [OffPageEntry],
     target: &str,
-) -> Option<&'a OffPageEntry> {
+    row_filter: Option<&str>,
+) -> TargetMatch<&'a OffPageEntry> {
     // 1. Exact runtime `ref` match.
     if let Some(by_ref) = off_page_entries.iter().find(|e| e.r#ref == target) {
-        return Some(by_ref);
+        return TargetMatch::Found(by_ref);
     }
 
-    // 2. Case-insensitive trimmed `label` match.
+    // 2. "Section > Label" path targeting.
+    if let Some((sec_part, lbl_part)) = target.rsplit_once(" > ") {
+        let sec_needle = sec_part.trim().to_lowercase();
+        let lbl_needle = lbl_part.trim().to_lowercase();
+        if !sec_needle.is_empty() && !lbl_needle.is_empty() {
+            let mut matches: Vec<&'a OffPageEntry> = off_page_entries
+                .iter()
+                .filter(|e| {
+                    row_matches(e.row.as_deref(), row_filter)
+                        && e.label
+                            .as_deref()
+                            .is_some_and(|l| l.trim().to_lowercase() == lbl_needle)
+                        && section_matches_exact(e.section.as_deref(), &sec_needle)
+                })
+                .collect();
+            if matches.is_empty() {
+                matches = off_page_entries
+                    .iter()
+                    .filter(|e| {
+                        row_matches(e.row.as_deref(), row_filter)
+                            && e.label
+                                .as_deref()
+                                .is_some_and(|l| l.trim().to_lowercase() == lbl_needle)
+                            && section_matches_fuzzy(e.section.as_deref(), &sec_needle)
+                    })
+                    .collect();
+            }
+            if matches.len() == 1 {
+                return TargetMatch::Found(matches[0]);
+            }
+            if matches.len() > 1 {
+                let detail = format_ambiguous_candidates(
+                    target,
+                    matches
+                        .iter()
+                        .map(|e| (e.r#ref.clone(), e.section.clone(), e.row.clone())),
+                );
+                return TargetMatch::Ambiguous(detail);
+            }
+        }
+    }
+
+    // 3. Case-insensitive trimmed `label` match.
     let needle = target.trim().to_lowercase();
-    if let Some(by_label) = off_page_entries.iter().find(|e| {
-        e.label
-            .as_deref()
-            .is_some_and(|l| l.trim().to_lowercase() == needle)
-    }) {
-        return Some(by_label);
+    let label_matches: Vec<&'a OffPageEntry> = off_page_entries
+        .iter()
+        .filter(|e| {
+            row_matches(e.row.as_deref(), row_filter)
+                && e.label
+                    .as_deref()
+                    .is_some_and(|l| l.trim().to_lowercase() == needle)
+        })
+        .collect();
+    if label_matches.len() == 1 {
+        return TargetMatch::Found(label_matches[0]);
+    }
+    if label_matches.len() > 1 {
+        let detail = format_ambiguous_candidates(
+            target,
+            label_matches
+                .iter()
+                .map(|e| (e.r#ref.clone(), e.section.clone(), e.row.clone())),
+        );
+        return TargetMatch::Ambiguous(detail);
     }
 
-    // 3. Exact instance `id` fallback.
-    off_page_entries.iter().find(|e| e.id == target)
+    // 4. Exact instance `id` fallback.
+    if let Some(by_id) = off_page_entries
+        .iter()
+        .find(|e| e.id == target && row_matches(e.row.as_deref(), row_filter))
+    {
+        return TargetMatch::Found(by_id);
+    }
+
+    TargetMatch::NotFound
 }
 
 fn resolve_revealer_live(

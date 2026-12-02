@@ -1,5 +1,5 @@
 {
-  "schemaVersion": "0.2.0",
+  "schemaVersion": "0.3.0",
   "name": "act-synonyms",
   "description": "Canonical action synonym resolution rules shared by TSX and Rust Agent Bridges.",
   "cases": [
@@ -9,7 +9,7 @@
       "state": { "open": false },
       "step": { "ref": "c1", "action": "open" },
       "resolved": { "action": "setOpen", "args": [true] },
-      "expectedResult": { "ok": true, "ref": "c1", "action": "open" }
+      "expectedResult": { "ok": true, "ref": "c1", "action": "open", "state": { "open": true } }
     },
     {
       "id": "show-maps-to-setOpen-true",
@@ -17,7 +17,7 @@
       "state": { "open": false },
       "step": { "ref": "c1", "action": "show" },
       "resolved": { "action": "setOpen", "args": [true] },
-      "expectedResult": { "ok": true, "ref": "c1", "action": "show" }
+      "expectedResult": { "ok": true, "ref": "c1", "action": "show", "state": { "open": true } }
     },
     {
       "id": "close-maps-to-setOpen-false",
@@ -25,7 +25,7 @@
       "state": { "open": true },
       "step": { "ref": "c1", "action": "close" },
       "resolved": { "action": "setOpen", "args": [false] },
-      "expectedResult": { "ok": true, "ref": "c1", "action": "close" }
+      "expectedResult": { "ok": true, "ref": "c1", "action": "close", "state": { "open": false } }
     },
     {
       "id": "hide-maps-to-setOpen-false",
@@ -33,7 +33,7 @@
       "state": { "open": true },
       "step": { "ref": "c1", "action": "hide" },
       "resolved": { "action": "setOpen", "args": [false] },
-      "expectedResult": { "ok": true, "ref": "c1", "action": "hide" }
+      "expectedResult": { "ok": true, "ref": "c1", "action": "hide", "state": { "open": false } }
     },
     {
       "id": "toggle-maps-to-setOpen",
@@ -41,7 +41,7 @@
       "state": { "open": false },
       "step": { "ref": "c1", "action": "toggle" },
       "resolved": { "action": "setOpen", "args": [true] },
-      "expectedResult": { "ok": true, "ref": "c1", "action": "toggle" }
+      "expectedResult": { "ok": true, "ref": "c1", "action": "toggle", "state": { "open": true } }
     },
     {
       "id": "toggle-maps-to-setChecked",
@@ -49,7 +49,7 @@
       "state": { "checked": true },
       "step": { "ref": "c2", "action": "toggle" },
       "resolved": { "action": "setChecked", "args": [false] },
-      "expectedResult": { "ok": true, "ref": "c2", "action": "toggle" }
+      "expectedResult": { "ok": true, "ref": "c2", "action": "toggle", "state": { "checked": false } }
     },
     {
       "id": "toggle-maps-to-setPressed",
@@ -57,7 +57,7 @@
       "state": { "pressed": false },
       "step": { "ref": "c3", "action": "toggle" },
       "resolved": { "action": "setPressed", "args": [true] },
-      "expectedResult": { "ok": true, "ref": "c3", "action": "toggle" }
+      "expectedResult": { "ok": true, "ref": "c3", "action": "toggle", "state": { "pressed": true } }
     },
     {
       "id": "select-maps-to-setValue",
@@ -65,7 +65,7 @@
       "state": { "value": "general" },
       "step": { "ref": "c4", "action": "select", "args": ["security"] },
       "resolved": { "action": "setValue", "args": ["security"] },
-      "expectedResult": { "ok": true, "ref": "c4", "action": "select" }
+      "expectedResult": { "ok": true, "ref": "c4", "action": "select", "state": { "value": "security" } }
     },
     {
       "id": "native-action-takes-precedence",
@@ -73,7 +73,7 @@
       "state": { "checked": false },
       "step": { "ref": "c5", "action": "toggle", "args": [] },
       "resolved": { "action": "toggle", "args": [] },
-      "expectedResult": { "ok": true, "ref": "c5", "action": "toggle" }
+      "expectedResult": { "ok": true, "ref": "c5", "action": "toggle", "state": { "checked": true } }
     },
     {
       "id": "unsupported-synonym-fails",

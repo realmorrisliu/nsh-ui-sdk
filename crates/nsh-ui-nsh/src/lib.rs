@@ -16,13 +16,26 @@
 //!   across nested groups and dynamic keyed reorders.
 
 pub mod agent;
+#[cfg(feature = "base")]
+pub mod base;
+#[cfg(all(feature = "ipc-unix", unix))]
+pub mod ipc;
 pub mod roving;
 
 pub use agent::{
     AgentControlHandle, AgentScope, MappedSignalControl, SignalControl, current_agent_scope,
     provide_agent_registry, provide_agent_scope, register_control, register_control_in,
     register_mapped_signal_control, register_mapped_signal_control_in, register_signal_control,
-    register_signal_control_in, setter_name_for_key, use_agent_registry, with_agent_scope,
+    register_signal_control_in, setter_name_for_key, use_agent_action, use_agent_choice,
+    use_agent_input, use_agent_registry, use_agent_switch, with_agent_scope,
+};
+#[cfg(feature = "base")]
+pub use base::{agent_button, agent_switch, agent_tabs_panel};
+#[cfg(all(feature = "ipc-unix", unix))]
+pub use ipc::{
+    AgentIpcOptions, AgentIpcQueue, AgentIpcReceiver, AllowDecisionPolicy,
+    ConfirmRequestHook as IpcConfirmRequestHook, DEFAULT_DISPATCH_TIMEOUT, PendingIpcRequest,
+    spawn_agent_ipc, start_agent_ipc,
 };
 pub use roving::{
     RovingActivation, RovingFocus, RovingFocusOptions, RovingItemOptions, RovingMember,
@@ -38,16 +51,20 @@ pub use nsh_ui_agent::ipc::{IpcClient, IpcServer, IpcSession, default_socket_pat
 #[cfg(feature = "mcp")]
 pub use nsh_ui_agent::mcp_tool_definitions;
 pub use nsh_ui_agent::{
-    ActOptions, ActionContext, ActionOutcome, AgentActionRequest, AgentComponent, AgentErrorCode,
-    AgentItem, AgentQueryOptions, AgentQueryResult, AgentRegistry, AgentRevealBinding,
-    AgentScopeMeta, AgentSnapshotOptions, AgentStep, AgentStepResult,
-    ChangeSource as AgentChangeSource, ComponentDescriptor, ContextActionHandler, ObserveGuard,
-    ObserveOptions, ObservedChange, PROTOCOL_VERSION, REDACTED, RegistrationGuard, SPEC_VERSION,
-    current_change_source, resolve_action_synonym, with_source as with_agent_source,
+    ActOptions, ActResult, ActionContext, ActionOutcome, AgentActionRequest, AgentChoice,
+    AgentComponent, AgentErrorCode, AgentItem, AgentQueryOptions, AgentQueryResult, AgentRegistry,
+    AgentRevealBinding, AgentScopeMeta, AgentSnapshotOptions, AgentStep, AgentStepResult,
+    AllowDecision, ChangeSource as AgentChangeSource, ComponentDescriptor, ConfirmRequestHook,
+    ConfirmTokenError, ContextActionHandler, DEFAULT_CONFIRM_TOKEN_TTL, MAX_SNAPSHOT_COMPONENTS,
+    ObserveGuard, ObserveOptions, ObservedChange, PROTOCOL_VERSION, REDACTED, RegistrationGuard,
+    SPEC_VERSION, SnapshotResult, agent_choice, current_change_source, mint_confirm_token,
+    mint_confirm_token_at, resolve_action_synonym, verify_confirm_token, verify_confirm_token_at,
+    with_source as with_agent_source,
 };
 pub use nsh_ui_behaviors::{
     ChangeDetails, ChangeOptions, ChangeSource, DismissedLayer, DragDeltaOptions, ExtendOptions,
-    LayerDismissReason, LayerStack, OpenChangeReason, PopupState, PopupTransition, Reorder,
-    ReorderAxis, ReorderCommit, ReorderDraft, ReorderReason, SelectionMode, SelectionModel,
-    Typeahead, TypeaheadItem, UndoStack, array_move, compute_drag_delta, is_dismissal,
+    LayerDismissReason, LayerStack, OpenChangeReason, PopupPresence, PopupState, PopupTransition,
+    Reorder, ReorderAxis, ReorderCommit, ReorderDraft, ReorderReason, SelectionMode,
+    SelectionModel, Typeahead, TypeaheadItem, UndoStack, array_move, compute_drag_delta,
+    drop_index, is_dismissal,
 };

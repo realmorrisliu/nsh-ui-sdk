@@ -2,13 +2,15 @@
 //! registration helpers for `nsh-core 0.7.2` applications.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nsh_core::element::create_root;
 use nsh_core::prelude::{Signal, cleanup, effect, provide_context, untracked, use_context};
 use nsh_ui_agent::{
-    ActionContext, ActionOutcome, AgentItem, AgentRegistry, AgentRevealBinding, AgentScopeMeta,
-    ChangeSource, ComponentDescriptor, current_change_source,
+    ActionContext, ActionOutcome, AgentChoice, AgentItem, AgentRegistry, AgentRevealBinding,
+    AgentScopeMeta, ChangeSource, ComponentDescriptor, ObserveOptions, REDACTED,
+    current_change_source,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -37,6 +39,12 @@ impl AgentScope {
     /// Sets the `section` label (nested scopes join with `" > "`).
     pub fn with_section(mut self, section: impl Into<String>) -> Self {
         self.meta.section = Some(section.into());
+        self
+    }
+
+    /// Sets optional `row` metadata for disambiguating repeated controls across rows.
+    pub fn row(mut self, row: impl Into<String>) -> Self {
+        self.meta.row = Some(row.into());
         self
     }
 
@@ -393,7 +401,7 @@ impl<T: Clone + PartialEq + Serialize + DeserializeOwned + 'static> SignalContro
     pub fn hidden_signal(mut self, hidden: Signal<bool>) -> Self {
         self.descriptor = self
             .descriptor
-            .hidden_fn(move || untracked(|| hidden.try_get()).unwrap_or(false));
+            .hidden_fn(move || untracked(|| hidden.try_get()).unwrap_or(true));
         self
     }
 
@@ -553,6 +561,14 @@ struct SignalControlParts<T: 'static> {
     to_json: TryToJsonFn<T>,
     observe_changes: bool,
     last_observed: Arc<Mutex<Option<Value>>>,
+    in_managed_emit: Arc<AtomicBool>,
+}
+
+struct ManagedEmitReset<'a>(&'a AtomicBool);
+impl Drop for ManagedEmitReset<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -570,6 +586,7 @@ fn build_signal_control_parts<T: Clone + 'static>(
 ) -> SignalControlParts<T> {
     let initial_value = untracked(|| signal.try_get()).and_then(|v| to_json(v));
     let last_observed = Arc::new(Mutex::new(initial_value));
+    let in_managed_emit = Arc::new(AtomicBool::new(false));
 
     let read_key = state_key.clone();
     let read_to_json = Arc::clone(&to_json);
@@ -589,6 +606,7 @@ fn build_signal_control_parts<T: Clone + 'static>(
     let setter_key = state_key.clone();
     let setter_last = Arc::clone(&last_observed);
     let setter_to_json = Arc::clone(&to_json);
+    let setter_managed = Arc::clone(&in_managed_emit);
     descriptor = descriptor.action_with_context(action_name, move |ctx, args: &[Value]| {
         let Some(raw) = args.first() else {
             return ActionOutcome::Error(format!("missing argument for {setter_key}"));
@@ -631,6 +649,8 @@ fn build_signal_control_parts<T: Clone + 'static>(
                 }
             };
             if let Some(previous) = prior {
+                setter_managed.store(true, Ordering::Release);
+                let _reset = ManagedEmitReset(&setter_managed);
                 ctx.emit_change(setter_key.clone(), next_val, previous, "agent-action");
             }
         }
@@ -644,6 +664,7 @@ fn build_signal_control_parts<T: Clone + 'static>(
         to_json,
         observe_changes,
         last_observed,
+        in_managed_emit,
     }
 }
 
@@ -658,11 +679,42 @@ fn register_signal_parts_in<T: Clone + 'static>(
         to_json,
         observe_changes,
         last_observed,
+        in_managed_emit,
     } = parts;
 
     let handle = register_control_in(registry, descriptor);
 
     if observe_changes {
+        // Deduplicate manual / custom-action `emit_change` calls for this key so
+        // reactive `signal` flushes never double-emit for the same transition.
+        let external_redacted_emits = Arc::new(AtomicBool::new(false));
+        let obs_managed = Arc::clone(&in_managed_emit);
+        let obs_last = Arc::clone(&last_observed);
+        let obs_redacted = Arc::clone(&external_redacted_emits);
+        let obs_key = state_key.clone();
+        let obs_id = handle.id().to_string();
+        let obs_guard = registry.observe(
+            move |change| {
+                if obs_managed.load(Ordering::Acquire) {
+                    return;
+                }
+                if change.id != obs_id || change.key != obs_key {
+                    return;
+                }
+                if change.value.as_str() == Some(REDACTED) {
+                    obs_redacted.store(true, Ordering::Release);
+                    return;
+                }
+                let mut slot = obs_last.lock().unwrap_or_else(|e| e.into_inner());
+                *slot = Some(change.value.clone());
+            },
+            ObserveOptions {
+                r#ref: Some(handle.ref_id().to_string()),
+                ..Default::default()
+            },
+        );
+        cleanup(move || drop(obs_guard));
+
         let observe_handle = handle.clone();
         effect(move || {
             let Some(current) = signal.try_get() else {
@@ -678,10 +730,16 @@ fn register_signal_parts_in<T: Clone + 'static>(
                         *slot = Some(next_json);
                         return;
                     }
-                    Some(existing) if *existing == next_json => return,
+                    Some(existing) if *existing == next_json => {
+                        external_redacted_emits.store(false, Ordering::Release);
+                        return;
+                    }
                     Some(_) => slot.replace(next_json.clone()),
                 }
             };
+            if external_redacted_emits.swap(false, Ordering::AcqRel) {
+                return;
+            }
             if let Some(previous) = prior {
                 let source = current_change_source().unwrap_or(ChangeSource::Programmatic);
                 let reason = if source == ChangeSource::Agent {
@@ -689,6 +747,8 @@ fn register_signal_parts_in<T: Clone + 'static>(
                 } else {
                     "signal-change"
                 };
+                in_managed_emit.store(true, Ordering::Release);
+                let _reset = ManagedEmitReset(&in_managed_emit);
                 observe_handle.emit_change(state_key.clone(), next_json, previous, reason, source);
             }
         });
@@ -866,7 +926,7 @@ impl<T: Clone + 'static> MappedSignalControl<T> {
     pub fn hidden_signal(mut self, hidden: Signal<bool>) -> Self {
         self.descriptor = self
             .descriptor
-            .hidden_fn(move || untracked(|| hidden.try_get()).unwrap_or(false));
+            .hidden_fn(move || untracked(|| hidden.try_get()).unwrap_or(true));
         self
     }
 
@@ -1041,4 +1101,73 @@ where
     T: Clone + 'static,
 {
     register_signal_parts_in(registry, control.into_parts())
+}
+
+impl<T: AgentChoice> MappedSignalControl<T> {
+    /// Builds a closed-option [`MappedSignalControl`] directly from any enum
+    /// implementing [`AgentChoice`].
+    pub fn from_choice(
+        component: impl Into<String>,
+        state_key: impl Into<String>,
+        signal: Signal<T>,
+    ) -> Self {
+        Self::new(
+            component,
+            state_key,
+            signal,
+            |val| Value::String(val.to_wire().to_string()),
+            |raw| {
+                let wire = raw
+                    .as_str()
+                    .ok_or_else(|| "expected option string".to_string())?;
+                T::from_wire(wire).ok_or_else(|| format!("unknown option: {wire}"))
+            },
+        )
+        .closed(true)
+        .items(T::agent_items())
+    }
+}
+
+/// Registers an [`AgentChoice`] selection signal (e.g. `tabs`, `select`, `combobox`)
+/// on the ambient [`AgentRegistry`] and active NSH `Owner`.
+pub fn use_agent_choice<T: AgentChoice>(
+    component: impl Into<String>,
+    label: impl Into<String>,
+    signal: Signal<T>,
+) -> Option<AgentControlHandle> {
+    register_mapped_signal_control(
+        MappedSignalControl::from_choice(component, "value", signal).label(label),
+    )
+}
+
+/// Registers a boolean toggle signal (`component: "switch"`, `checked` / `setChecked`)
+/// on the ambient [`AgentRegistry`] and active NSH `Owner`.
+pub fn use_agent_switch(
+    label: impl Into<String>,
+    signal: Signal<bool>,
+) -> Option<AgentControlHandle> {
+    register_signal_control(SignalControl::new("switch", "checked", signal).label(label))
+}
+
+/// Registers a text input signal (`component: "input"`, `value` / `setValue`)
+/// on the ambient [`AgentRegistry`] and active NSH `Owner`.
+pub fn use_agent_input(
+    label: impl Into<String>,
+    signal: Signal<String>,
+) -> Option<AgentControlHandle> {
+    register_signal_control(SignalControl::new("input", "value", signal).label(label))
+}
+
+/// Registers a stateless trigger control (`component: "button"`, `press` action)
+/// on the ambient [`AgentRegistry`] and active NSH `Owner`.
+pub fn use_agent_action<F, O>(label: impl Into<String>, on_press: F) -> Option<AgentControlHandle>
+where
+    F: Fn() -> O + Send + Sync + 'static,
+    O: Into<ActionOutcome>,
+{
+    register_control(
+        ComponentDescriptor::new("button")
+            .label(label)
+            .action("press", move |_| on_press().into()),
+    )
 }

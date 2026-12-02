@@ -1,5 +1,5 @@
 {
-  "schemaVersion": "0.2.0",
+  "schemaVersion": "0.3.0",
   "name": "guardrails",
   "description": "Security and correctness guardrails: secret redaction, hidden exclusion, confirm fail-closed, allow denial, disabled actions, closed option validation, cancellation, and did-not-take verification.",
   "redactedSentinel": "[redacted]",
@@ -65,7 +65,8 @@
       "expected": {
         "ok": true,
         "ref": "c2",
-        "action": "setChecked"
+        "action": "setChecked",
+        "state": { "checked": true }
       }
     },
     {
@@ -152,7 +153,8 @@
       "expected": {
         "ok": true,
         "ref": "c7",
-        "action": "setValue"
+        "action": "setValue",
+        "state": { "value": "same" }
       }
     }
   ]

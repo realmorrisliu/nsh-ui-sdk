@@ -11,6 +11,7 @@ import {
   withSource,
 } from "nsh-ui-sdk";
 import {
+  PROTOCOL_VERSION,
   REDACTED,
   captureScopeFor,
   createAgent,
@@ -24,8 +25,11 @@ import {
   createLayerStack,
   createPopup,
   createReorder,
+  createRovingFocus,
   createSelection,
   createTypeahead,
+  dropIndex,
+  isComposingKeyEvent,
 } from "nsh-ui-sdk/behaviors";
 import { observe, type ObservedChange } from "nsh-ui-sdk/observe";
 import { combobox, searchField, sortableList, tabs } from "nsh-ui-sdk/primitives";
@@ -37,6 +41,7 @@ import {
   createPanEvent,
 } from "nsh-ui-sdk/testing";
 import actSynonymsFixture from "../../spec/fixtures/act-synonyms.json";
+import actV03Fixture from "../../spec/fixtures/act-v03.json";
 import guardrailsFixture from "../../spec/fixtures/guardrails.json";
 import ipcWireFixture from "../../spec/fixtures/ipc-wire.json";
 import offpageRevealsFixture from "../../spec/fixtures/offpage-reveals.json";
@@ -571,7 +576,7 @@ test("Agent Bridge watches earlier-mounted instances and enforces secret/closed 
 
 test("Agent Bridge act() synonyms and settle verification match spec/fixtures/act-synonyms.json", async () => {
   // Golden conformance against every case in spec/fixtures/act-synonyms.json
-  expect(actSynonymsFixture.schemaVersion).toBe("0.2.0");
+  expect(actSynonymsFixture.schemaVersion).toBe("0.3.0");
   for (const tc of actSynonymsFixture.cases) {
     const resolved = resolveActionSynonym(
       tc.step.action,
@@ -646,7 +651,7 @@ test("Agent Bridge act() synonyms and settle verification match spec/fixtures/ac
 });
 
 test("Agent Bridge offPage + reveals auto-expansion & confirm fail-closed match spec/fixtures/offpage-reveals.json", async () => {
-  expect(offpageRevealsFixture.schemaVersion).toBe("0.2.0");
+  expect(offpageRevealsFixture.schemaVersion).toBe("0.3.0");
   const agent = createAgent();
 
   const tabInst = tabs.create({
@@ -741,7 +746,12 @@ test("Agent Bridge offPage + reveals auto-expansion & confirm fail-closed match 
 
   // Phase 3: act() on offPage Compact Mode auto-switches tab to general, reuses ref, and toggles
   const [toggleRes] = await agent.act([{ ref: originalRef, action: "toggle" }]);
-  expect(toggleRes).toEqual({ ok: true, ref: originalRef, action: "toggle" });
+  expect(toggleRes).toEqual({
+    ok: true,
+    ref: originalRef,
+    action: "toggle",
+    state: { checked: true },
+  });
   expect(tabInst.api.getValue()).toBe("general");
   expect(generalChild?.store.get().checked).toBe(true);
   const snap3 = agent.snapshot({ section: "Workspace" });
@@ -767,9 +777,10 @@ test("Agent Bridge offPage + reveals auto-expansion & confirm fail-closed match 
 });
 
 test("spec/fixtures golden schemas (snapshot-basic, guardrails, ipc-wire) conform to runtime", async () => {
-  expect(snapshotBasicFixture.schemaVersion).toBe("0.2.0");
+  expect(snapshotBasicFixture.schemaVersion).toBe("0.3.0");
   expect(guardrailsFixture.redactedSentinel).toBe(REDACTED);
-  expect(ipcWireFixture.protocol).toBe("nsh-agent/0.2");
+  expect(ipcWireFixture.protocol).toBe(PROTOCOL_VERSION);
+  expect(ipcWireFixture.protocol).toBe("nsh-agent/0.3");
 
   // Verify 25-item snapshot truncation + `more` + uncapped `query({ within })` matches snapshot-basic.json
   const agent = createAgent();
@@ -1130,4 +1141,287 @@ test("act() closes async allow TOCTOU, explicit-ID offPage non-fallthrough, and 
   expect(exactRes.error).toBe("did-not-take");
   expect(exactVal).toBe("v1");
   disposeExact();
+});
+
+test("nsh-agent/0.3 fail-fast, expect, Section > Label + row + ambiguous, confirmToken, and 100-cap snapshotPage", async () => {
+  expect(actV03Fixture.schemaVersion).toBe("0.3.0");
+  const agent = createAgent();
+
+  let syncChecked = false;
+  const dSync = registerExternal({
+    id: "v03.sync",
+    explicitId: true,
+    component: "switch",
+    label: () => "Enable Sync",
+    state: () => ({ checked: syncChecked }),
+    actions: {
+      setChecked: (v: boolean) => {
+        syncChecked = v;
+        return true;
+      },
+    },
+  });
+  captureScopeFor({ id: "v03.sync" }, { section: "Settings > General" });
+
+  // Wait: captureScopeFor runs on registered target or scope passed via external / target object.
+  // Register via definePrimitive or re-register with section scope via external/AgentScope semantics:
+  dSync();
+
+  const syncPrim = definePrimitive({
+    name: "switch",
+    state: () => ({ checked: syncChecked }),
+    api: (ctx) => ({
+      setChecked: (v: boolean) => {
+        syncChecked = v;
+        ctx.store.set({ checked: v });
+        return true;
+      },
+    }),
+    slots: () => ({}),
+    agent: { actions: ["setChecked"], label: () => "Enable Sync" },
+  });
+  const syncInst = syncPrim.create({ id: "v03-sync-inst" });
+  captureScopeFor(syncInst, { section: "Settings > General" });
+
+  let del1 = 0;
+  let del2 = 0;
+  const btnPrim = definePrimitive({
+    name: "button",
+    state: () => ({}),
+    api: () => ({
+      press: () => true,
+    }),
+    slots: () => ({}),
+    agent: { actions: ["press"], label: () => "Delete" },
+  });
+  const b1 = btnPrim.create({ id: "del-1" });
+  captureScopeFor(b1, { section: "Items", row: "item-1" });
+  const b2 = btnPrim.create({ id: "del-2" });
+  captureScopeFor(b2, { section: "Items", row: "item-2" });
+
+  let resetCalls = 0;
+  const resetBtn = definePrimitive({
+    name: "button",
+    state: () => ({}),
+    api: () => ({
+      press: () => {
+        resetCalls++;
+        return true;
+      },
+    }),
+    slots: () => ({}),
+    agent: { actions: ["press"], label: () => "Reset Account" },
+  }).create({ id: "reset-1" });
+  captureScopeFor(resetBtn, { confirm: "Confirm account reset" });
+
+  // 1. Fail-fast default vs continueOnError: true + redacted post-action state
+  const ff = await agent.actBatch([
+    { ref: "Missing", action: "toggle" },
+    { ref: "General > Enable Sync", action: "setChecked", args: [true] },
+  ]);
+  expect(ff.ok).toBe(false);
+  expect(ff.stoppedAt).toBe(0);
+  expect(ff.results.length).toBe(1);
+  expect(syncChecked).toBe(false);
+
+  const ce = await agent.actBatch(
+    [
+      { ref: "Missing", action: "toggle" },
+      { ref: "General > Enable Sync", action: "setChecked", args: [true] },
+    ],
+    { continueOnError: true }
+  );
+  expect(ce.ok).toBe(false);
+  expect(ce.stoppedAt).toBe(undefined);
+  expect(ce.results.length).toBe(2);
+  expect(ce.results[1].ok).toBe(true);
+  expect(ce.results[1].state).toEqual({ checked: true });
+  expect(syncChecked).toBe(true);
+
+  // 2. Ambiguous label vs row disambiguation
+  const amb = await agent.act([{ ref: "Delete", action: "press" }]);
+  expect(amb[0].ok).toBe(false);
+  expect(amb[0].error).toBe("ambiguous");
+  expect(amb[0].detail).toContain("row=item-1");
+
+  const byRow = await agent.act([{ ref: "Delete", row: "item-2", action: "press" }]);
+  expect(byRow[0].ok).toBe(true);
+
+  // 3. `expect` assertions
+  const expOk = await agent.act([
+    { ref: "General > Enable Sync", action: "expect", args: [{ checked: true }] },
+  ]);
+  expect(expOk[0].ok).toBe(true);
+  const expFail = await agent.act([
+    { ref: "General > Enable Sync", action: "expect", args: ["checked", false] },
+  ]);
+  expect(expFail[0].ok).toBe(false);
+  expect(expFail[0].error).toBe("expectation-failed");
+
+  // 4. Two-phase confirmToken + tampered token rejection + AllowDecision::require-confirmation
+  const seenHooks: string[] = [];
+  const rFirst = await agent.act([{ ref: "Reset Account", action: "press" }], {
+    twoPhaseConfirm: true,
+    onConfirmRequest: (req, tok) => seenHooks.push(`${req.action}:${tok}`),
+  });
+  expect(rFirst[0].ok).toBe(false);
+  expect(rFirst[0].error).toBe("confirmation-required");
+  const tok = rFirst[0].confirmToken!;
+  expect(tok.startsWith("ct1.")).toBe(true);
+  expect(seenHooks.length).toBe(1);
+  expect(resetCalls).toBe(0);
+
+  const tampered = tok.slice(0, -1) + (tok.endsWith("0") ? "1" : "0");
+  const rBad = await agent.act([
+    { ref: "Reset Account", action: "press", confirmToken: tampered },
+  ]);
+  expect(rBad[0].error).toBe("confirmation-denied");
+  expect(resetCalls).toBe(0);
+
+  const rSecond = await agent.act(
+    [{ ref: "Reset Account", action: "press", confirmToken: tok }],
+    { allow: () => "require-confirmation" }
+  );
+  expect(rSecond[0].ok).toBe(true);
+  expect(resetCalls).toBe(1);
+
+  // 5. 100-cap snapshotPage + appeared refs
+  const filler: ReturnType<typeof btnPrim.create>[] = [];
+  for (let i = 0; i < 105; i++) {
+    filler.push(btnPrim.create({ id: `fill-${i}` }));
+  }
+  const page = agent.snapshotPage();
+  expect(page.components.length).toBe(100);
+  expect((page.more ?? 0) >= 5).toBe(true);
+  const full = agent.snapshotPage({ limit: 0 });
+  expect(full.more).toBe(undefined);
+  expect(full.components.length >= 105).toBe(true);
+
+  for (const f of filler) f.destroy();
+  syncInst.destroy();
+  b1.destroy();
+  b2.destroy();
+  resetBtn.destroy();
+});
+
+test("P1 behaviors & primitives: IME isComposing, RTL roving focus, Popup exiting, dropIndex, SearchField options, asleep, and dynamic Feature", () => {
+  // 1. IME composition guard
+  expect(
+    isComposingKeyEvent(Object.assign(createKeyEvent("a"), { isComposing: true }))
+  ).toBe(true);
+  expect(isComposingKeyEvent(createKeyEvent("Process"))).toBe(true);
+  expect(isComposingKeyEvent(createKeyEvent("a"))).toBe(false);
+
+  // 2. RTL roving focus swaps ArrowLeft / ArrowRight in horizontal orientation
+  const rtlTabs = tabs.create({
+    id: "rtl-tabs",
+    defaultValue: "a",
+    dir: "rtl",
+  });
+  const refA = createMockViewRef("a");
+  const refB = createMockViewRef("b");
+  const uA = rtlTabs.bindRef(rtlTabs.part("tab", { value: "a", order: 1 }), refA);
+  const uB = rtlTabs.bindRef(rtlTabs.part("tab", { value: "b", order: 2 }), refB);
+  const partA = rtlTabs.part("tab", { value: "a", order: 1 });
+  const bindingsA = rtlTabs.slots.tab.bindings!(rtlTabs.store.get(), partA);
+  // In RTL, ArrowLeft moves to next ("b"), while IME composing ArrowLeft is ignored!
+  bindingsA.onKeyDown?.(
+    Object.assign(createKeyEvent("ArrowLeft"), { isComposing: true })
+  );
+  expect(rtlTabs.store.get().focused).toBe("a");
+  bindingsA.onKeyDown?.(createKeyEvent("ArrowLeft"));
+  expect(rtlTabs.store.get().focused).toBe("b");
+  uA();
+  uB();
+  rtlTabs.destroy();
+
+  // 3. Popup animatedExit + finishExit + presence
+  const popPrim = definePrimitive({
+    name: "pop-test",
+    state: () => ({ open: false }),
+    api: (ctx) => ({
+      popup: createPopup(ctx),
+    }),
+    slots: () => ({}),
+  });
+  const popInst = popPrim.create({ id: "pop-1", animatedExit: true } as any);
+  expect(popInst.api.popup.presence()).toBe("closed");
+  expect(popInst.api.popup.isMounted()).toBe(false);
+  popInst.api.popup.open();
+  expect(popInst.api.popup.presence()).toBe("open");
+  popInst.api.popup.close();
+  expect(popInst.api.popup.presence()).toBe("exiting");
+  expect(popInst.api.popup.isMounted()).toBe(true);
+  popInst.api.popup.finishExit();
+  expect(popInst.api.popup.presence()).toBe("closed");
+  expect(popInst.api.popup.isMounted()).toBe(false);
+  popInst.destroy();
+
+  // 4. Variable-height dropIndex + SearchField options forwarding + SortableList order: "*"
+  expect(dropIndex(85, [20, 80, 160], 0)).toBe(1);
+  expect(dropIndex(165, [20, 80, 160], 0)).toBe(2);
+  expect(dropIndex(15, [20, 80, 160], 2)).toBe(0);
+
+  let submittedText = "";
+  const sf = searchField.create({
+    id: "sf-opts",
+    placeholder: "Filter tasks...",
+    disabled: true,
+    readonly: true,
+    onSubmit: (txt) => {
+      submittedText = txt;
+    },
+  });
+  const sfPart = sf.part("input");
+  const sfBindings = sf.slots.input.bindings!(sf.store.get(), sfPart);
+  expect(sfBindings.placeholder).toBe("Filter tasks...");
+  expect(sfBindings.disabled).toBe(true);
+  expect(sfBindings.readonly).toBe(true);
+  sf.syncOptions({
+    disabled: false,
+    readonly: false,
+    placeholder: "Search",
+    onSubmit: (txt) => {
+      submittedText = txt;
+    },
+  });
+  const sfBindingsLive = sf.slots.input.bindings!(sf.store.get(), sfPart);
+  sfBindingsLive.onSubmit?.({ text: "done" });
+  expect(submittedText).toBe("done");
+  sf.destroy();
+
+  const sl = sortableList.create({ id: "sl-1", defaultOrder: ["x", "y"] });
+  expect((sl.slots.item.selects as Record<string, unknown>)?.order).toBe("*");
+  sl.destroy();
+
+  // 5. `asleep` lazy primitive defers Feature setup until wake()
+  let featureSetups = 0;
+  const lazyFeat = defineFeature({
+    name: "lazy-feat",
+    setup: (ctx) => {
+      featureSetups++;
+      ctx.extendSlot("root", {
+        selects: { count: "*" },
+        present: (s: { count: number }) => s.count > 0,
+      });
+    },
+  });
+  const lazyPrim = definePrimitive({
+    name: "lazy-box",
+    asleep: true,
+    state: () => ({ count: 0 }),
+    api: () => ({}),
+    slots: (slot) => ({ root: slot({}) }),
+    features: [lazyFeat],
+  });
+  const lazyInst = lazyPrim.create({ id: "lazy-1" });
+  expect(lazyInst.isAsleep()).toBe(true);
+  expect(featureSetups).toBe(0);
+  lazyInst.wake();
+  expect(lazyInst.isAsleep()).toBe(false);
+  expect(featureSetups).toBe(1);
+  expect((lazyInst.slots.root.selects as Record<string, unknown>)?.count).toBe("*");
+  expect(lazyInst.slots.root.present?.({ count: 0 }, {} as any)).toBe(false);
+  expect(lazyInst.slots.root.present?.({ count: 2 }, {} as any)).toBe(true);
+  lazyInst.destroy();
 });

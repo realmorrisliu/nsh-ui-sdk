@@ -1,5 +1,5 @@
 {
-  "schemaVersion": "0.2.0",
+  "schemaVersion": "0.3.0",
   "name": "snapshot-basic",
   "description": "Basic AgentComponent serialization, reveals flag, 25-item snapshot truncation with `more`, and AgentQuery filtering.",
   "snapshot": [

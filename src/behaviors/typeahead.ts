@@ -23,7 +23,19 @@ export interface Typeahead {
   reset(): void;
 }
 
+export function isComposingKeyEvent(event: KeyEvent): boolean {
+  const anyEvent = event as KeyEvent & { isComposing?: boolean; keyCode?: number };
+  return (
+    anyEvent.isComposing === true ||
+    event.key === "Process" ||
+    anyEvent.keyCode === 229
+  );
+}
+
 export function isTypeaheadKey(event: KeyEvent): boolean {
+  if (isComposingKeyEvent(event)) {
+    return false;
+  }
   if (event.modifiers.control || event.modifiers.platform || event.modifiers.alt) {
     return false;
   }

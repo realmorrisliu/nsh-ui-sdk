@@ -1,8 +1,8 @@
 {
-  "schemaVersion": "0.2.0",
+  "schemaVersion": "0.3.0",
   "name": "ipc-wire",
-  "description": "Golden NDJSON wire envelopes for ipc-unix transport shared between TSX and Phase 2 Rust crates/nsh-ui-agent.",
-  "protocol": "nsh-agent/0.2",
+  "description": "Golden NDJSON wire envelopes for ipc-unix transport shared between TSX and Rust crates/nsh-ui-agent.",
+  "protocol": "nsh-agent/0.3",
   "exchanges": [
     {
       "method": "ping",
@@ -11,10 +11,21 @@
         "id": "req-1",
         "ok": true,
         "result": {
-          "protocol": "nsh-agent/0.2",
+          "protocol": "nsh-agent/0.3",
           "runtime": "rust",
           "pid": 42100,
-          "capabilities": ["snapshot", "query", "act", "observe", "offPage", "synonyms"]
+          "capabilities": [
+            "snapshot",
+            "query",
+            "act",
+            "observe",
+            "offPage",
+            "synonyms",
+            "expect",
+            "confirmToken",
+            "sectionPath",
+            "snapshotLimit"
+          ]
         }
       }
     },
@@ -86,6 +97,7 @@
         "id": "req-4",
         "ok": true,
         "result": {
+          "ok": true,
           "results": [
             { "ok": true, "ref": "c1", "action": "select" }
           ]

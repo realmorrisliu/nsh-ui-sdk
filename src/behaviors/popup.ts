@@ -105,7 +105,10 @@ export interface PopupOptions {
   align?: Align;
   offset?: number;
   margin?: number;
+  animatedExit?: boolean;
 }
+
+export type PopupPresence = "closed" | "open" | "exiting";
 
 export interface PopupState {
   open: boolean;
@@ -114,6 +117,9 @@ export interface PopupState {
 export interface PopupBehavior {
   isOpen(): boolean;
   isTop(): boolean;
+  presence(): PopupPresence;
+  isMounted(): boolean;
+  finishExit(): void;
   open(options?: ChangeOptions<PopupOpenChangeReason>): boolean;
   close(options?: ChangeOptions<PopupOpenChangeReason>): boolean;
   toggle(options?: ChangeOptions<PopupOpenChangeReason>): boolean;
@@ -150,6 +156,9 @@ export function createPopup<
   let openTimer: ReturnType<typeof setTimeout> | undefined;
   let closeTimer: ReturnType<typeof setTimeout> | undefined;
   let inStack = false;
+  let lastOpen = Boolean(context.store.get().open);
+  let exiting = false;
+  let pendingRestoreFocus = false;
 
   const clearTimers = () => {
     if (openTimer !== undefined) {
@@ -173,19 +182,38 @@ export function createPopup<
     const prev = context.store.get().open;
     if (prev === next) return true;
 
+    const reason = options.reason ?? "imperative";
+    const wantsRestoreFocus =
+      !next &&
+      restoreFocusOnClose &&
+      (reason === "escape-key" || reason === "select");
+    pendingRestoreFocus = wantsRestoreFocus;
+
     const ok = change("open", next as State["open"], {
-      reason: options.reason ?? "imperative",
+      reason,
       source: options.source,
       event: options.event,
     });
 
-    if (ok && !next && restoreFocusOnClose) {
-      const reason = options.reason ?? "imperative";
-      if (reason === "escape-key" || reason === "select") {
+    if (!ok) {
+      pendingRestoreFocus = false;
+      return false;
+    }
+
+    const nowOpen = Boolean(context.store.get().open);
+    if (nowOpen) {
+      exiting = false;
+      pendingRestoreFocus = false;
+    } else if (prev && !nowOpen) {
+      if (context.options().animatedExit) {
+        exiting = true;
+      }
+      if (pendingRestoreFocus) {
+        pendingRestoreFocus = false;
         context.ref(triggerSlot)?.focus();
       }
     }
-    return ok;
+    return true;
   };
 
   const syncLayerMembership = (open: boolean) => {
@@ -204,11 +232,25 @@ export function createPopup<
     }
   };
 
-  syncLayerMembership(Boolean(context.store.get().open));
+  syncLayerMembership(lastOpen);
 
   const unsubStore = context.store.subscribe((changedKeys) => {
     if (changedKeys.includes("open" as keyof State & string)) {
-      syncLayerMembership(Boolean(context.store.get().open));
+      const nextOpen = Boolean(context.store.get().open);
+      syncLayerMembership(nextOpen);
+      if (nextOpen) {
+        exiting = false;
+        pendingRestoreFocus = false;
+      } else if (lastOpen && !nextOpen) {
+        if (context.options().animatedExit) {
+          exiting = true;
+        }
+        if (pendingRestoreFocus) {
+          pendingRestoreFocus = false;
+          context.ref(triggerSlot)?.focus();
+        }
+      }
+      lastOpen = nextOpen;
     }
   });
 
@@ -227,6 +269,19 @@ export function createPopup<
     },
     isTop() {
       return Boolean(context.store.get().open) && stack.isTop(context.id);
+    },
+    presence() {
+      if (context.store.get().open) return "open";
+      return exiting ? "exiting" : "closed";
+    },
+    isMounted() {
+      return Boolean(context.store.get().open) || exiting;
+    },
+    finishExit() {
+      if (exiting) {
+        exiting = false;
+        context.store.set({} as Partial<State>);
+      }
     },
     setOpen,
     open(options = {}) {
@@ -257,9 +312,8 @@ export function createPopup<
     },
     onContentHover(entering) {
       if (!context.options().openOnHover) return;
-      if (entering) {
-        clearTimers();
-      } else {
+      clearTimers();
+      if (!entering) {
         const closeDelay = context.options().closeDelay ?? 150;
         closeTimer = setTimeout(
           () => setOpen(false, { reason: "hover" }),

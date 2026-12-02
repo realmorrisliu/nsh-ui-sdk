@@ -4,14 +4,22 @@ import { sameSlotState, sameValue } from "../kernel/store";
 import type { AgentItem, PrimitiveInstance } from "../kernel/types";
 import { watchEarlier, watchers } from "../kernel/watchers";
 import {
+  type AgentActionRequest,
   type AllowCallback,
+  DEFAULT_CONFIRM_TOKEN_TTL_MS,
   REDACTED,
-  authorizeAction,
+  authorizeActionDecision,
+  mintConfirmToken,
   redactValue,
   resolveActionSynonym,
   resolveClosedItemValue,
   validateClosedItem,
+  verifyConfirmToken,
 } from "./guard";
+
+export const PROTOCOL_VERSION = "nsh-agent/0.3";
+export const SPEC_VERSION = "0.3.0";
+export const MAX_SNAPSHOT_COMPONENTS = 100;
 
 export interface AgentRevealBinding {
   /** Revealer `ref`, instance `id`, accessible `label`, or `PrimitiveInstance`. */
@@ -24,6 +32,7 @@ export interface AgentRevealBinding {
 
 export interface AgentScopeMeta {
   section?: string;
+  row?: string;
   secret?: boolean;
   hidden?: boolean;
   confirm?: string;
@@ -38,6 +47,7 @@ export interface AgentComponent {
   component: string;
   label?: string;
   section?: string;
+  row?: string;
   confirm?: string;
   offPage?: boolean;
   reveals?: boolean;
@@ -50,8 +60,10 @@ export interface AgentComponent {
 
 export interface AgentStep {
   ref: string;
+  row?: string;
   action: string;
   args?: unknown[];
+  confirmToken?: string;
 }
 
 export interface AgentStepResult {
@@ -59,6 +71,21 @@ export interface AgentStepResult {
   ref: string;
   action: string;
   error?: string;
+  detail?: string;
+  confirmToken?: string;
+  state?: Record<string, unknown>;
+}
+
+export interface SnapshotPageResult {
+  components: AgentComponent[];
+  more?: number;
+}
+
+export interface AgentActBatchResult {
+  ok: boolean;
+  stoppedAt?: number;
+  appeared: string[];
+  results: AgentStepResult[];
 }
 
 export interface ObservedChange {
@@ -94,6 +121,7 @@ export interface ExternalAgentTarget {
   secret?: boolean;
   hidden?: boolean;
   confirm?: string;
+  row?: string;
   disabled?: () => boolean;
   revealBy?: string | PrimitiveInstance;
   revealValue?: unknown;
@@ -125,6 +153,7 @@ interface OffPageEntry {
   component: string;
   label?: string;
   section?: string;
+  row?: string;
   secret: boolean;
   closed: boolean;
   confirm?: string;
@@ -202,6 +231,7 @@ function mergeScopeMeta(
       inherited.section && extra?.section
         ? `${inherited.section} > ${extra.section}`
         : extra?.section ?? inherited.section,
+    row: extra?.row ?? inherited.row,
     secret: extra?.secret ?? inherited.secret,
     hidden: extra?.hidden ?? inherited.hidden,
     confirm: extra?.confirm ?? inherited.confirm,
@@ -329,6 +359,33 @@ function readRawState(entry: RegistryEntry): Record<string, unknown> {
   return {};
 }
 
+const RESERVED_COMPONENT_FIELDS = new Set([
+  "ref",
+  "component",
+  "label",
+  "section",
+  "row",
+  "confirm",
+  "offPage",
+  "reveals",
+  "items",
+  "more",
+  "text",
+  "actions",
+]);
+
+function extractRedactedState(comp: AgentComponent): Record<string, unknown> | undefined {
+  const out: Record<string, unknown> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(comp)) {
+    if (!RESERVED_COMPONENT_FIELDS.has(k) && v !== undefined) {
+      out[k] = v;
+      count++;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
 function serializeEntry(entry: RegistryEntry): AgentComponent {
   const secret = isSecret(entry);
   const label = readLabel(entry);
@@ -340,6 +397,7 @@ function serializeEntry(entry: RegistryEntry): AgentComponent {
     component: entry.component,
     ...(label ? { label } : {}),
     ...(entry.scope.section ? { section: entry.scope.section } : {}),
+    ...(entry.scope.row ? { row: entry.scope.row } : {}),
     ...(entry.scope.confirm ? { confirm: entry.scope.confirm } : {}),
     ...(isRevealer(entry) ? { reveals: true } : {}),
     actions,
@@ -351,7 +409,7 @@ function serializeEntry(entry: RegistryEntry): AgentComponent {
       if (v !== undefined) {
         if (k === "text" && Array.isArray(v)) {
           out.text = secret ? [REDACTED] : [...v];
-        } else {
+        } else if (!RESERVED_COMPONENT_FIELDS.has(k)) {
           out[k] = REDACTED_FIELDS.has(k) ? redactValue(v, secret) : v;
         }
       }
@@ -608,6 +666,7 @@ function handleEntryUnmount(entry: RegistryEntry) {
       component: entry.component,
       label,
       section: entry.scope.section,
+      row: entry.scope.row,
       secret: isSecret(entry),
       closed: Boolean(entry.external?.closed ?? entry.instance?.agent?.closed),
       confirm: entry.scope.confirm,
@@ -758,6 +817,7 @@ export function registerExternal(target: ExternalAgentTarget): () => void {
     secret: target.secret,
     hidden: target.hidden,
     confirm: target.confirm,
+    row: target.row,
     ...(extraReveal ? { reveal: extraReveal } : {}),
   });
 
@@ -843,49 +903,265 @@ export function addObserveListener(
   };
 }
 
-function findEntry(target: string): RegistryEntry | undefined {
-  // 1. Exact runtime `ref` match.
-  const byRef = entriesByRef.get(target);
-  if (byRef && !isHidden(byRef)) return byRef;
+type TargetMatch<T> =
+  | { kind: "found"; value: T }
+  | { kind: "ambiguous"; detail: string }
+  | { kind: "not-found" };
 
-  // 2. Case-insensitive trimmed `label` match.
-  const needle = target.trim().toLowerCase();
-  for (const entry of entriesByRef.values()) {
-    if (isHidden(entry)) continue;
-    const label = readLabel(entry);
-    if (label && label.trim().toLowerCase() === needle) {
-      return entry;
-    }
-  }
-
-  // 3. Exact instance `id` fallback.
-  const byId = entriesById.get(target);
-  if (byId && !isHidden(byId)) return byId;
-
-  return undefined;
+function rowMatches(entryRow: string | undefined, rowFilter?: string): boolean {
+  const filter = rowFilter?.trim();
+  if (!filter) return true;
+  return entryRow !== undefined && entryRow.trim().toLowerCase() === filter.toLowerCase();
 }
 
-function findOffPageEntry(target: string): OffPageEntry | undefined {
+function sectionMatchesExact(entrySection: string | undefined, secNeedle: string): boolean {
+  return entrySection !== undefined && entrySection.trim().toLowerCase() === secNeedle;
+}
+
+function sectionMatchesFuzzy(entrySection: string | undefined, secNeedle: string): boolean {
+  if (!entrySection) return false;
+  const lower = entrySection.trim().toLowerCase();
+  return lower === secNeedle || lower.endsWith(`> ${secNeedle}`) || lower.includes(secNeedle);
+}
+
+function formatAmbiguousCandidates(
+  target: string,
+  candidates: readonly { ref: string; section?: string; row?: string }[]
+): string {
+  const desc = candidates.map((c) => {
+    const tags: string[] = [];
+    if (c.section) tags.push(c.section);
+    if (c.row) tags.push(`row=${c.row}`);
+    return tags.length > 0 ? `${c.ref} (${tags.join(", ")})` : c.ref;
+  });
+  return `Multiple matches for "${target}": ${desc.join(", ")}`;
+}
+
+function splitSectionLabelTarget(target: string): { secNeedle: string; lblNeedle: string } | undefined {
+  const sep = target.lastIndexOf(" > ");
+  if (sep < 0) return undefined;
+  const secNeedle = target.slice(0, sep).trim().toLowerCase();
+  const lblNeedle = target.slice(sep + 3).trim().toLowerCase();
+  if (!secNeedle || !lblNeedle) return undefined;
+  return { secNeedle, lblNeedle };
+}
+
+function resolveLiveTarget(target: string, rowFilter?: string): TargetMatch<RegistryEntry> {
+  // 1. Exact runtime `ref` match.
+  const byRef = entriesByRef.get(target);
+  if (byRef && !isHidden(byRef)) {
+    return { kind: "found", value: byRef };
+  }
+
+  // 2. "Section > Label" path targeting.
+  const path = splitSectionLabelTarget(target);
+  if (path) {
+    let matches: RegistryEntry[] = [];
+    for (const entry of entriesByRef.values()) {
+      if (isHidden(entry) || !rowMatches(entry.scope.row, rowFilter)) continue;
+      const label = readLabel(entry);
+      if (
+        label &&
+        label.trim().toLowerCase() === path.lblNeedle &&
+        sectionMatchesExact(entry.scope.section, path.secNeedle)
+      ) {
+        matches.push(entry);
+      }
+    }
+    if (matches.length === 0) {
+      for (const entry of entriesByRef.values()) {
+        if (isHidden(entry) || !rowMatches(entry.scope.row, rowFilter)) continue;
+        const label = readLabel(entry);
+        if (
+          label &&
+          label.trim().toLowerCase() === path.lblNeedle &&
+          sectionMatchesFuzzy(entry.scope.section, path.secNeedle)
+        ) {
+          matches.push(entry);
+        }
+      }
+    }
+    if (matches.length === 1) {
+      return { kind: "found", value: matches[0] };
+    }
+    if (matches.length > 1) {
+      return {
+        kind: "ambiguous",
+        detail: formatAmbiguousCandidates(
+          target,
+          matches.map((e) => ({ ref: e.ref, section: e.scope.section, row: e.scope.row }))
+        ),
+      };
+    }
+  }
+
+  // 3. Case-insensitive trimmed `label` match (with ambiguity check & optional row filter).
+  const needle = target.trim().toLowerCase();
+  const labelMatches: RegistryEntry[] = [];
+  for (const entry of entriesByRef.values()) {
+    if (isHidden(entry) || !rowMatches(entry.scope.row, rowFilter)) continue;
+    const label = readLabel(entry);
+    if (label && label.trim().toLowerCase() === needle) {
+      labelMatches.push(entry);
+    }
+  }
+  if (labelMatches.length === 1) {
+    return { kind: "found", value: labelMatches[0] };
+  }
+  if (labelMatches.length > 1) {
+    return {
+      kind: "ambiguous",
+      detail: formatAmbiguousCandidates(
+        target,
+        labelMatches.map((e) => ({ ref: e.ref, section: e.scope.section, row: e.scope.row }))
+      ),
+    };
+  }
+
+  // 4. Exact instance `id` fallback.
+  const byId = entriesById.get(target);
+  if (byId && !isHidden(byId) && rowMatches(byId.scope.row, rowFilter)) {
+    return { kind: "found", value: byId };
+  }
+
+  return { kind: "not-found" };
+}
+
+function resolveOffPageTarget(target: string, rowFilter?: string): TargetMatch<OffPageEntry> {
   // 1. Exact runtime `ref` match.
   const byRef = offPageByRef.get(target);
-  if (byRef) return byRef;
+  if (byRef) {
+    return { kind: "found", value: byRef };
+  }
 
-  // 2. Case-insensitive trimmed `label` match.
+  // 2. "Section > Label" path targeting.
+  const path = splitSectionLabelTarget(target);
+  if (path) {
+    let matches: OffPageEntry[] = [];
+    for (const entry of offPageByRef.values()) {
+      if (!rowMatches(entry.row, rowFilter)) continue;
+      if (
+        entry.label &&
+        entry.label.trim().toLowerCase() === path.lblNeedle &&
+        sectionMatchesExact(entry.section, path.secNeedle)
+      ) {
+        matches.push(entry);
+      }
+    }
+    if (matches.length === 0) {
+      for (const entry of offPageByRef.values()) {
+        if (!rowMatches(entry.row, rowFilter)) continue;
+        if (
+          entry.label &&
+          entry.label.trim().toLowerCase() === path.lblNeedle &&
+          sectionMatchesFuzzy(entry.section, path.secNeedle)
+        ) {
+          matches.push(entry);
+        }
+      }
+    }
+    if (matches.length === 1) {
+      return { kind: "found", value: matches[0] };
+    }
+    if (matches.length > 1) {
+      return {
+        kind: "ambiguous",
+        detail: formatAmbiguousCandidates(
+          target,
+          matches.map((e) => ({ ref: e.ref, section: e.section, row: e.row }))
+        ),
+      };
+    }
+  }
+
+  // 3. Case-insensitive trimmed `label` match.
   const needle = target.trim().toLowerCase();
+  const labelMatches: OffPageEntry[] = [];
   for (const entry of offPageByRef.values()) {
+    if (!rowMatches(entry.row, rowFilter)) continue;
     if (entry.label && entry.label.trim().toLowerCase() === needle) {
-      return entry;
+      labelMatches.push(entry);
     }
   }
+  if (labelMatches.length === 1) {
+    return { kind: "found", value: labelMatches[0] };
+  }
+  if (labelMatches.length > 1) {
+    return {
+      kind: "ambiguous",
+      detail: formatAmbiguousCandidates(
+        target,
+        labelMatches.map((e) => ({ ref: e.ref, section: e.section, row: e.row }))
+      ),
+    };
+  }
 
-  // 3. Exact instance `id` fallback.
+  // 4. Exact instance `id` fallback.
   for (const entry of offPageByRef.values()) {
-    if (entry.id === target) {
-      return entry;
+    if (entry.id === target && rowMatches(entry.row, rowFilter)) {
+      return { kind: "found", value: entry };
     }
   }
 
-  return undefined;
+  return { kind: "not-found" };
+}
+
+function evaluateExpectStep(
+  step: AgentStep,
+  targetComp?: AgentComponent
+): AgentStepResult {
+  const args = step.args ?? [];
+  let pairs: [string, unknown][];
+  if (
+    args.length === 1 &&
+    args[0] !== null &&
+    typeof args[0] === "object" &&
+    !Array.isArray(args[0]) &&
+    Object.keys(args[0] as Record<string, unknown>).length > 0
+  ) {
+    pairs = Object.entries(args[0] as Record<string, unknown>);
+  } else if (args.length === 2 && typeof args[0] === "string") {
+    pairs = [[args[0], args[1]]];
+  } else {
+    return {
+      ok: false,
+      ref: step.ref,
+      action: step.action,
+      error: "invalid-expect-args",
+      detail: "expect requires { key: expected } or [key, expected]",
+    };
+  }
+
+  if (!targetComp) {
+    if (pairs.length === 1 && pairs[0][0] === "visible" && pairs[0][1] === false) {
+      return { ok: true, ref: step.ref, action: step.action };
+    }
+    return { ok: false, ref: step.ref, action: step.action, error: "not-found" };
+  }
+
+  for (const [key, expected] of pairs) {
+    let actual: unknown;
+    if (key === "visible") {
+      actual = targetComp.offPage !== true;
+    } else if (key === "disabled") {
+      actual = targetComp.disabled ?? false;
+    } else if (key === "offPage") {
+      actual = targetComp.offPage === true;
+    } else {
+      actual = key in targetComp ? targetComp[key] : null;
+    }
+    if (!sameValue(actual, expected)) {
+      return {
+        ok: false,
+        ref: targetComp.ref,
+        action: step.action,
+        error: "expectation-failed",
+        detail: `Expected ${key}=${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`,
+      };
+    }
+  }
+
+  return { ok: true, ref: targetComp.ref, action: step.action };
 }
 
 async function settleTick(): Promise<void> {
@@ -1070,9 +1346,16 @@ function inferStateMutation(
   return { verifiable: false, isIdempotent: false };
 }
 
+export type ConfirmRequestHook = (
+  action: AgentActionRequest,
+  confirmToken: string
+) => void;
+
 export interface AgentSnapshotOptions {
   section?: string;
   includeOffPage?: boolean;
+  /** Maximum top-level components to return (default `100`; `0` means unlimited). */
+  limit?: number;
 }
 
 export interface AgentQueryOptions {
@@ -1090,26 +1373,515 @@ export interface AgentQueryResult {
 
 export interface AgentActOptions {
   allow?: AllowCallback;
+  /** When `true`, continue executing remaining steps after a failure instead of fail-fast. */
+  continueOnError?: boolean;
+  /** Override registry-level stateless two-phase `confirmToken` mode for this batch. */
+  twoPhaseConfirm?: boolean;
+  /** Override `confirmToken` expiry TTL (ms) for minted tokens in this batch. */
+  confirmTokenTtlMs?: number;
+  /** Optional confirmation request hook invoked when minting a `confirmToken`. */
+  onConfirmRequest?: ConfirmRequestHook;
 }
 
 export interface Agent {
   snapshot(options?: AgentSnapshotOptions): AgentComponent[];
+  snapshotPage(options?: AgentSnapshotOptions): SnapshotPageResult;
   query(options?: AgentQueryOptions): AgentQueryResult;
   act(
     steps: AgentStep[],
     options?: AgentActOptions
   ): Promise<AgentStepResult[]>;
+  actBatch(
+    steps: AgentStep[],
+    options?: AgentActOptions
+  ): Promise<AgentActBatchResult>;
   subscribe(
     listener: (change: ObservedChange) => void,
     options?: ObserveOptions
   ): () => void;
+  setTwoPhaseConfirm(enabled: boolean, ttlMs?: number): void;
+  onConfirmRequest(hook?: ConfirmRequestHook): void;
+}
+
+function tokenErrorDetail(reason: "malformed" | "expired" | "mismatch"): string {
+  switch (reason) {
+    case "expired":
+      return "Confirmation token expired";
+    case "malformed":
+      return "Malformed confirmation token";
+    case "mismatch":
+      return "Confirmation token does not match requested action or arguments";
+  }
 }
 
 export function createAgentRegistryApi(): Agent {
   ensureRegistryInstalled();
+  let twoPhaseConfirm = false;
+  let confirmTokenTtlMs = DEFAULT_CONFIRM_TOKEN_TTL_MS;
+  let confirmRequestHook: ConfirmRequestHook | undefined;
+
+  async function executeStep(
+    step: AgentStep,
+    options: AgentActOptions
+  ): Promise<AgentStepResult> {
+    const rowFilter = step.row?.trim() ? step.row.trim() : undefined;
+    const liveMatch = resolveLiveTarget(step.ref, rowFilter);
+    if (liveMatch.kind === "ambiguous") {
+      return {
+        ok: false,
+        ref: step.ref,
+        action: step.action,
+        error: "ambiguous",
+        detail: liveMatch.detail,
+      };
+    }
+
+    let liveEntry = liveMatch.kind === "found" ? liveMatch.value : undefined;
+    let offPageEntry: OffPageEntry | undefined;
+    if (!liveEntry) {
+      const offMatch = resolveOffPageTarget(step.ref, rowFilter);
+      if (offMatch.kind === "ambiguous") {
+        return {
+          ok: false,
+          ref: step.ref,
+          action: step.action,
+          error: "ambiguous",
+          detail: offMatch.detail,
+        };
+      }
+      if (offMatch.kind === "found") {
+        offPageEntry = offMatch.value;
+      }
+    }
+
+    if (step.action === "expect") {
+      const comp = liveEntry
+        ? serializeEntry(liveEntry)
+        : offPageEntry
+          ? cloneSnapshot(offPageEntry.snapshot)
+          : undefined;
+      return evaluateExpectStep(step, comp);
+    }
+
+    if (!liveEntry && !offPageEntry) {
+      return {
+        ok: false,
+        ref: step.ref,
+        action: step.action,
+        error: "not-found",
+      };
+    }
+
+    const targetRef = liveEntry ? liveEntry.ref : offPageEntry!.ref;
+    const targetComponent = liveEntry
+      ? liveEntry.component
+      : offPageEntry!.component;
+    const targetLabel = liveEntry ? readLabel(liveEntry) : offPageEntry!.label;
+    const targetSection = liveEntry
+      ? liveEntry.scope.section
+      : offPageEntry!.section;
+    const targetConfirm = liveEntry
+      ? liveEntry.scope.confirm
+      : offPageEntry!.confirm;
+    const targetDisabled = liveEntry
+      ? isDisabled(liveEntry)
+      : offPageEntry!.disabled;
+
+    if (targetDisabled) {
+      return {
+        ok: false,
+        ref: targetRef,
+        action: step.action,
+        error: "disabled",
+      };
+    }
+
+    const rawArgs = step.args ?? [];
+    const availableActions = liveEntry
+      ? listActions(liveEntry)
+      : offPageEntry!.snapshot.actions;
+    const currentState = liveEntry
+      ? readRawState(liveEntry)
+      : (offPageEntry!.snapshot as Record<string, unknown>);
+
+    let resolved = resolveActionSynonym(
+      step.action,
+      rawArgs,
+      availableActions,
+      currentState
+    );
+    if (!resolved) {
+      return {
+        ok: false,
+        ref: targetRef,
+        action: step.action,
+        error: "unsupported-action",
+      };
+    }
+
+    const targetItems = liveEntry ? readItems(liveEntry) : offPageEntry!.items;
+    const targetClosed = liveEntry
+      ? Boolean(liveEntry.external?.closed ?? liveEntry.instance?.agent?.closed)
+      : offPageEntry!.closed;
+
+    const closedErr = validateClosedItem(
+      targetClosed,
+      targetItems,
+      resolved.action,
+      resolved.args
+    );
+    if (closedErr) {
+      return {
+        ok: false,
+        ref: targetRef,
+        action: step.action,
+        error: closedErr,
+      };
+    }
+
+    const authArgs = [...resolved.args];
+    if (
+      targetClosed &&
+      (resolved.action === "setValue" || resolved.action === "select")
+    ) {
+      const canonical = resolveClosedItemValue(targetItems, authArgs[0]);
+      if (canonical !== undefined) {
+        authArgs[0] = canonical;
+      }
+    }
+
+    const authReq: AgentActionRequest = {
+      ref: targetRef,
+      component: targetComponent,
+      label: targetLabel,
+      section: targetSection,
+      action: resolved.action,
+      args: authArgs,
+      confirm: targetConfirm,
+    };
+
+    const effectiveTwoPhase = options.twoPhaseConfirm ?? twoPhaseConfirm;
+    const effectiveTtl = options.confirmTokenTtlMs ?? confirmTokenTtlMs;
+    const effectiveHook = options.onConfirmRequest ?? confirmRequestHook;
+
+    if (options.allow) {
+      const decision = await authorizeActionDecision(authReq, options.allow);
+      if (decision === "deny") {
+        return {
+          ok: false,
+          ref: targetRef,
+          action: step.action,
+          error:
+            authReq.confirm !== undefined ? "confirmation-denied" : "denied",
+        };
+      }
+      if (decision === "require-confirmation") {
+        if (step.confirmToken !== undefined) {
+          const v = verifyConfirmToken(step.confirmToken, authReq);
+          if (!v.ok) {
+            return {
+              ok: false,
+              ref: targetRef,
+              action: step.action,
+              error: "confirmation-denied",
+              detail: tokenErrorDetail(v.reason),
+            };
+          }
+        } else {
+          const token = mintConfirmToken(authReq, effectiveTtl);
+          effectiveHook?.(authReq, token);
+          return {
+            ok: false,
+            ref: targetRef,
+            action: step.action,
+            error: "confirmation-required",
+            confirmToken: token,
+            detail: authReq.confirm ?? "Confirmation required",
+          };
+        }
+      }
+    } else if (authReq.confirm !== undefined) {
+      if (step.confirmToken !== undefined) {
+        const v = verifyConfirmToken(step.confirmToken, authReq);
+        if (!v.ok) {
+          return {
+            ok: false,
+            ref: targetRef,
+            action: step.action,
+            error: "confirmation-denied",
+            detail: tokenErrorDetail(v.reason),
+          };
+        }
+      } else if (effectiveTwoPhase) {
+        const token = mintConfirmToken(authReq, effectiveTtl);
+        effectiveHook?.(authReq, token);
+        return {
+          ok: false,
+          ref: targetRef,
+          action: step.action,
+          error: "confirmation-required",
+          confirmToken: token,
+          detail: authReq.confirm || "Confirmation required",
+        };
+      } else {
+        return {
+          ok: false,
+          ref: targetRef,
+          action: step.action,
+          error: "confirmation-denied",
+        };
+      }
+    }
+
+    // Re-validate live target across async authorization to close TOCTOU races.
+    if (liveEntry) {
+      if (entriesById.get(liveEntry.id) !== liveEntry || isHidden(liveEntry)) {
+        return {
+          ok: false,
+          ref: targetRef,
+          action: step.action,
+          error: "not-found",
+        };
+      }
+      if (isDisabled(liveEntry)) {
+        return {
+          ok: false,
+          ref: liveEntry.ref,
+          action: step.action,
+          error: "disabled",
+        };
+      }
+      const freshActions = listActions(liveEntry);
+      const freshState = readRawState(liveEntry);
+      const freshResolved = resolveActionSynonym(
+        step.action,
+        rawArgs,
+        freshActions,
+        freshState
+      );
+      if (!freshResolved) {
+        return {
+          ok: false,
+          ref: liveEntry.ref,
+          action: step.action,
+          error: "unsupported-action",
+        };
+      }
+      const freshItems = readItems(liveEntry);
+      const freshClosed = Boolean(
+        liveEntry.external?.closed ?? liveEntry.instance?.agent?.closed
+      );
+      const freshClosedErr = validateClosedItem(
+        freshClosed,
+        freshItems,
+        freshResolved.action,
+        freshResolved.args
+      );
+      if (freshClosedErr) {
+        return {
+          ok: false,
+          ref: liveEntry.ref,
+          action: step.action,
+          error: freshClosedErr,
+        };
+      }
+      resolved = freshResolved;
+    }
+
+    // If target was offPage, expand its revealer chain outermost -> innermost.
+    if (!liveEntry && offPageEntry) {
+      const expanded = await expandRevealChain(offPageEntry.revealChain);
+      if (!expanded) {
+        return {
+          ok: false,
+          ref: offPageEntry.ref,
+          action: step.action,
+          error: "not-found",
+        };
+      }
+
+      // Re-resolve live entry (reclaimed ref first, then identity fallback).
+      liveEntry = entriesByRef.get(offPageEntry.ref);
+      if (!liveEntry) {
+        for (const candidate of entriesByRef.values()) {
+          if (isHidden(candidate)) continue;
+          if (candidate.component !== offPageEntry.component) continue;
+          if (
+            (readLabel(candidate) ?? "") === (offPageEntry.label ?? "") &&
+            (candidate.scope.section ?? "") === (offPageEntry.section ?? "")
+          ) {
+            const candChain = snapshotRevealChain(candidate.scope);
+            if (sameRevealChain(candChain, offPageEntry.revealChain)) {
+              offPageByRef.delete(offPageEntry.ref);
+              liveEntry = candidate;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!liveEntry || isHidden(liveEntry)) {
+        return {
+          ok: false,
+          ref: offPageEntry.ref,
+          action: step.action,
+          error: "not-found",
+        };
+      }
+
+      if (isDisabled(liveEntry)) {
+        return {
+          ok: false,
+          ref: liveEntry.ref,
+          action: step.action,
+          error: "disabled",
+        };
+      }
+
+      // Re-resolve against live state (e.g. `toggle` flips actual live state).
+      const liveActions = listActions(liveEntry);
+      const liveState = readRawState(liveEntry);
+      resolved = resolveActionSynonym(
+        step.action,
+        rawArgs,
+        liveActions,
+        liveState
+      );
+      if (!resolved) {
+        return {
+          ok: false,
+          ref: liveEntry.ref,
+          action: step.action,
+          error: "unsupported-action",
+        };
+      }
+    }
+
+    const entry = liveEntry!;
+    const liveItems = readItems(entry);
+    const liveClosed = Boolean(
+      entry.external?.closed ?? entry.instance?.agent?.closed
+    );
+    const finalArgs = [...resolved.args];
+    if (
+      liveClosed &&
+      (resolved.action === "setValue" || resolved.action === "select")
+    ) {
+      const canonical = resolveClosedItemValue(liveItems, finalArgs[0]);
+      if (canonical !== undefined) {
+        finalArgs[0] = canonical;
+      }
+    }
+
+    const beforeState = readRawState(entry);
+    const beforeVersion = entry.instance?.store.version();
+    const beforeCommit = lastCommitById.get(entry.id) ?? 0;
+    const beforeExtChange = lastExternalChangeById.get(entry.id) ?? 0;
+    const mutation = inferStateMutation(
+      resolved.action,
+      finalArgs,
+      beforeState,
+      entry
+    );
+
+    let ok = true;
+    let error: string | undefined;
+
+    withSource("agent", () => {
+      try {
+        if (entry.external) {
+          const fn = entry.external.actions[resolved!.action];
+          const res = fn(...finalArgs);
+          if (res === false) {
+            ok = false;
+            error = "canceled";
+          }
+        } else if (entry.instance) {
+          const api = entry.instance.api as Record<
+            string,
+            (...a: any[]) => unknown
+          >;
+          const res = api[resolved!.action](...finalArgs);
+          if (res === false) {
+            ok = false;
+            error = "canceled";
+          }
+        }
+      } catch (err) {
+        ok = false;
+        error = err instanceof Error ? err.message : String(err);
+      }
+    });
+
+    if (ok) {
+      await settleTick();
+
+      // Post-action settle & key-specific verification (with bounded async patience).
+      if (mutation.verifiable && !mutation.isIdempotent) {
+        const checkTook = (): boolean => {
+          const stillMounted = entriesById.get(entry.id) === entry;
+          if (!stillMounted) return true;
+          const afterState = readRawState(entry);
+          const mutationKeyChanged = mutation.key
+            ? !sameSlotState(beforeState[mutation.key], afterState[mutation.key])
+            : !sameSlotState(beforeState, afterState);
+
+          if (entry.instance) {
+            const afterVersion = entry.instance.store.version();
+            const stateChanged = mutation.key
+              ? mutationKeyChanged
+              : afterVersion !== beforeVersion || mutationKeyChanged;
+            const isControlledKey = Boolean(
+              mutation.key &&
+                entry.instance.controlledKeys.includes(mutation.key) &&
+                (entry.instance.options() as Record<string, unknown>)[
+                  mutation.key
+                ] !== undefined
+            );
+            const committed =
+              (lastCommitById.get(entry.id) ?? 0) !== beforeCommit;
+            return isControlledKey ? stateChanged : stateChanged || committed;
+          }
+
+          const extChanged =
+            (lastExternalChangeById.get(entry.id) ?? 0) !== beforeExtChange;
+          return mutationKeyChanged || extChanged;
+        };
+
+        let took = checkTook();
+        const MAX_ASYNC_SETTLE_POLLS = 4;
+        for (let attempt = 0; !took && attempt < MAX_ASYNC_SETTLE_POLLS; attempt++) {
+          if (typeof setTimeout === "function") {
+            await new Promise<void>((resolve) => setTimeout(resolve, 4));
+          } else {
+            await Promise.resolve();
+          }
+          took = checkTook();
+        }
+
+        if (!took) {
+          ok = false;
+          error = "did-not-take";
+        }
+      }
+    }
+
+    let state: Record<string, unknown> | undefined;
+    if (ok && entriesById.get(entry.id) === entry) {
+      state = extractRedactedState(serializeEntry(entry));
+    }
+
+    return {
+      ok,
+      ref: entry.ref,
+      action: step.action,
+      ...(error ? { error } : {}),
+      ...(state ? { state } : {}),
+    };
+  }
 
   return {
-    snapshot(options = {}) {
+    snapshotPage(options = {}) {
       const list: AgentComponent[] = [];
       const secNeedle = options.section?.toLowerCase();
 
@@ -1130,13 +1902,27 @@ export function createAgentRegistryApi(): Agent {
         }
       }
 
-      return list;
+      const limit = options.limit ?? MAX_SNAPSHOT_COMPONENTS;
+      if (limit > 0 && list.length > limit) {
+        const more = list.length - limit;
+        return {
+          components: list.slice(0, limit),
+          more,
+        };
+      }
+
+      return { components: list };
+    },
+
+    snapshot(options = {}) {
+      return this.snapshotPage(options).components;
     },
 
     query(options = {}) {
       if (options.within) {
-        const live = findEntry(options.within);
-        if (live) {
+        const liveMatch = resolveLiveTarget(options.within);
+        if (liveMatch.kind === "found") {
+          const live = liveMatch.value;
           const items = readItems(live) ?? [];
           const needle = options.text?.trim().toLowerCase();
           const filtered = needle
@@ -1152,9 +1938,10 @@ export function createAgentRegistryApi(): Agent {
           };
         }
 
-        if (options.includeOffPage !== false) {
-          const off = findOffPageEntry(options.within);
-          if (off) {
+        if (options.includeOffPage !== false && liveMatch.kind === "not-found") {
+          const offMatch = resolveOffPageTarget(options.within);
+          if (offMatch.kind === "found") {
+            const off = offMatch.value;
             const items = off.items ?? [];
             const needle = options.text?.trim().toLowerCase();
             const filtered = needle
@@ -1178,9 +1965,10 @@ export function createAgentRegistryApi(): Agent {
       const comp = options.component?.trim().toLowerCase();
       const sec = options.section?.trim().toLowerCase();
 
-      const components = this.snapshot({
+      const components = this.snapshotPage({
         includeOffPage: options.includeOffPage,
-      }).filter((c) => {
+        limit: 0,
+      }).components.filter((c) => {
         if (comp && c.component.toLowerCase() !== comp) return false;
         if (sec && !c.section?.toLowerCase().includes(sec)) return false;
         if (text) {
@@ -1201,380 +1989,52 @@ export function createAgentRegistryApi(): Agent {
       return { components };
     },
 
-    async act(steps, options = {}) {
+    async actBatch(steps, options = {}) {
+      const initialRefs = new Set<string>(entriesByRef.keys());
       const results: AgentStepResult[] = [];
+      let stoppedAt: number | undefined;
 
-      for (const step of steps) {
-        let liveEntry = findEntry(step.ref);
-        const offPageEntry = liveEntry ? undefined : findOffPageEntry(step.ref);
-
-        if (!liveEntry && !offPageEntry) {
-          results.push({
-            ok: false,
-            ref: step.ref,
-            action: step.action,
-            error: "not-found",
-          });
-          continue;
+      for (let idx = 0; idx < steps.length; idx++) {
+        const res = await executeStep(steps[idx], options);
+        results.push(res);
+        if (!res.ok && !options.continueOnError) {
+          stoppedAt = idx;
+          break;
         }
-
-        const targetRef = liveEntry ? liveEntry.ref : offPageEntry!.ref;
-        const targetComponent = liveEntry
-          ? liveEntry.component
-          : offPageEntry!.component;
-        const targetLabel = liveEntry ? readLabel(liveEntry) : offPageEntry!.label;
-        const targetSection = liveEntry
-          ? liveEntry.scope.section
-          : offPageEntry!.section;
-        const targetConfirm = liveEntry
-          ? liveEntry.scope.confirm
-          : offPageEntry!.confirm;
-        const targetDisabled = liveEntry
-          ? isDisabled(liveEntry)
-          : offPageEntry!.disabled;
-
-        if (targetDisabled) {
-          results.push({
-            ok: false,
-            ref: targetRef,
-            action: step.action,
-            error: "disabled",
-          });
-          continue;
-        }
-
-        const rawArgs = step.args ?? [];
-        const availableActions = liveEntry
-          ? listActions(liveEntry)
-          : offPageEntry!.snapshot.actions;
-        const currentState = liveEntry
-          ? readRawState(liveEntry)
-          : (offPageEntry!.snapshot as Record<string, unknown>);
-
-        let resolved = resolveActionSynonym(
-          step.action,
-          rawArgs,
-          availableActions,
-          currentState
-        );
-        if (!resolved) {
-          results.push({
-            ok: false,
-            ref: targetRef,
-            action: step.action,
-            error: "unsupported-action",
-          });
-          continue;
-        }
-
-        const targetItems = liveEntry ? readItems(liveEntry) : offPageEntry!.items;
-        const targetClosed = liveEntry
-          ? Boolean(liveEntry.external?.closed ?? liveEntry.instance?.agent?.closed)
-          : offPageEntry!.closed;
-
-        const closedErr = validateClosedItem(
-          targetClosed,
-          targetItems,
-          resolved.action,
-          resolved.args
-        );
-        if (closedErr) {
-          results.push({
-            ok: false,
-            ref: targetRef,
-            action: step.action,
-            error: closedErr,
-          });
-          continue;
-        }
-
-        const authArgs = [...resolved.args];
-        if (
-          targetClosed &&
-          (resolved.action === "setValue" || resolved.action === "select")
-        ) {
-          const canonical = resolveClosedItemValue(targetItems, authArgs[0]);
-          if (canonical !== undefined) {
-            authArgs[0] = canonical;
-          }
-        }
-
-        const allowed = await authorizeAction(
-          {
-            ref: targetRef,
-            component: targetComponent,
-            label: targetLabel,
-            section: targetSection,
-            action: resolved.action,
-            args: authArgs,
-            confirm: targetConfirm,
-          },
-          options.allow
-        );
-        if (!allowed) {
-          results.push({
-            ok: false,
-            ref: targetRef,
-            action: step.action,
-            error: targetConfirm ? "confirmation-denied" : "denied",
-          });
-          continue;
-        }
-
-        // Re-validate live target across async authorization to close TOCTOU races.
-        if (liveEntry) {
-          if (entriesById.get(liveEntry.id) !== liveEntry || isHidden(liveEntry)) {
-            results.push({
-              ok: false,
-              ref: targetRef,
-              action: step.action,
-              error: "not-found",
-            });
-            continue;
-          }
-          if (isDisabled(liveEntry)) {
-            results.push({
-              ok: false,
-              ref: liveEntry.ref,
-              action: step.action,
-              error: "disabled",
-            });
-            continue;
-          }
-          const freshActions = listActions(liveEntry);
-          const freshState = readRawState(liveEntry);
-          const freshResolved = resolveActionSynonym(
-            step.action,
-            rawArgs,
-            freshActions,
-            freshState
-          );
-          if (!freshResolved) {
-            results.push({
-              ok: false,
-              ref: liveEntry.ref,
-              action: step.action,
-              error: "unsupported-action",
-            });
-            continue;
-          }
-          const freshItems = readItems(liveEntry);
-          const freshClosed = Boolean(
-            liveEntry.external?.closed ?? liveEntry.instance?.agent?.closed
-          );
-          const freshClosedErr = validateClosedItem(
-            freshClosed,
-            freshItems,
-            freshResolved.action,
-            freshResolved.args
-          );
-          if (freshClosedErr) {
-            results.push({
-              ok: false,
-              ref: liveEntry.ref,
-              action: step.action,
-              error: freshClosedErr,
-            });
-            continue;
-          }
-          resolved = freshResolved;
-        }
-
-        // If target was offPage, expand its revealer chain outermost -> innermost.
-        if (!liveEntry && offPageEntry) {
-          const expanded = await expandRevealChain(offPageEntry.revealChain);
-          if (!expanded) {
-            results.push({
-              ok: false,
-              ref: offPageEntry.ref,
-              action: step.action,
-              error: "not-found",
-            });
-            continue;
-          }
-
-          // Re-resolve live entry (reclaimed ref first, then identity fallback).
-          liveEntry = entriesByRef.get(offPageEntry.ref);
-          if (!liveEntry) {
-            for (const candidate of entriesByRef.values()) {
-              if (isHidden(candidate)) continue;
-              if (candidate.component !== offPageEntry.component) continue;
-              if (
-                (readLabel(candidate) ?? "") === (offPageEntry.label ?? "") &&
-                (candidate.scope.section ?? "") === (offPageEntry.section ?? "")
-              ) {
-                const candChain = snapshotRevealChain(candidate.scope);
-                if (sameRevealChain(candChain, offPageEntry.revealChain)) {
-                  offPageByRef.delete(offPageEntry.ref);
-                  liveEntry = candidate;
-                  break;
-                }
-              }
-            }
-          }
-
-          if (!liveEntry || isHidden(liveEntry)) {
-            results.push({
-              ok: false,
-              ref: offPageEntry.ref,
-              action: step.action,
-              error: "not-found",
-            });
-            continue;
-          }
-
-          if (isDisabled(liveEntry)) {
-            results.push({
-              ok: false,
-              ref: liveEntry.ref,
-              action: step.action,
-              error: "disabled",
-            });
-            continue;
-          }
-
-          // Re-resolve against live state (e.g. `toggle` flips actual live state).
-          const liveActions = listActions(liveEntry);
-          const liveState = readRawState(liveEntry);
-          resolved = resolveActionSynonym(
-            step.action,
-            rawArgs,
-            liveActions,
-            liveState
-          );
-          if (!resolved) {
-            results.push({
-              ok: false,
-              ref: liveEntry.ref,
-              action: step.action,
-              error: "unsupported-action",
-            });
-            continue;
-          }
-        }
-
-        const entry = liveEntry!;
-        const liveItems = readItems(entry);
-        const liveClosed = Boolean(
-          entry.external?.closed ?? entry.instance?.agent?.closed
-        );
-        const finalArgs = [...resolved.args];
-        if (
-          liveClosed &&
-          (resolved.action === "setValue" || resolved.action === "select")
-        ) {
-          const canonical = resolveClosedItemValue(liveItems, finalArgs[0]);
-          if (canonical !== undefined) {
-            finalArgs[0] = canonical;
-          }
-        }
-
-        const beforeState = readRawState(entry);
-        const beforeVersion = entry.instance?.store.version();
-        const beforeCommit = lastCommitById.get(entry.id) ?? 0;
-        const beforeExtChange = lastExternalChangeById.get(entry.id) ?? 0;
-        const mutation = inferStateMutation(
-          resolved.action,
-          finalArgs,
-          beforeState,
-          entry
-        );
-
-        let ok = true;
-        let error: string | undefined;
-
-        withSource("agent", () => {
-          try {
-            if (entry.external) {
-              const fn = entry.external.actions[resolved!.action];
-              const res = fn(...finalArgs);
-              if (res === false) {
-                ok = false;
-                error = "canceled";
-              }
-            } else if (entry.instance) {
-              const api = entry.instance.api as Record<
-                string,
-                (...a: any[]) => unknown
-              >;
-              const res = api[resolved!.action](...finalArgs);
-              if (res === false) {
-                ok = false;
-                error = "canceled";
-              }
-            }
-          } catch (err) {
-            ok = false;
-            error = err instanceof Error ? err.message : String(err);
-          }
-        });
-
-        if (ok) {
-          await settleTick();
-
-          // Post-action settle & key-specific verification (with bounded async patience).
-          if (mutation.verifiable && !mutation.isIdempotent) {
-            const checkTook = (): boolean => {
-              const stillMounted = entriesById.get(entry.id) === entry;
-              if (!stillMounted) return true;
-              const afterState = readRawState(entry);
-              const mutationKeyChanged = mutation.key
-                ? !sameSlotState(beforeState[mutation.key], afterState[mutation.key])
-                : !sameSlotState(beforeState, afterState);
-
-              if (entry.instance) {
-                const afterVersion = entry.instance.store.version();
-                const stateChanged = mutation.key
-                  ? mutationKeyChanged
-                  : afterVersion !== beforeVersion || mutationKeyChanged;
-                const isControlledKey = Boolean(
-                  mutation.key &&
-                    entry.instance.controlledKeys.includes(mutation.key) &&
-                    (entry.instance.options() as Record<string, unknown>)[
-                      mutation.key
-                    ] !== undefined
-                );
-                const committed =
-                  (lastCommitById.get(entry.id) ?? 0) !== beforeCommit;
-                return isControlledKey ? stateChanged : stateChanged || committed;
-              }
-
-              const extChanged =
-                (lastExternalChangeById.get(entry.id) ?? 0) !== beforeExtChange;
-              return mutationKeyChanged || extChanged;
-            };
-
-            let took = checkTook();
-            const MAX_ASYNC_SETTLE_POLLS = 4;
-            for (let attempt = 0; !took && attempt < MAX_ASYNC_SETTLE_POLLS; attempt++) {
-              if (typeof setTimeout === "function") {
-                await new Promise<void>((resolve) => setTimeout(resolve, 4));
-              } else {
-                await Promise.resolve();
-              }
-              took = checkTook();
-            }
-
-            if (!took) {
-              ok = false;
-              error = "did-not-take";
-            }
-          }
-        }
-
-        results.push({
-          ok,
-          ref: entry.ref,
-          action: step.action,
-          ...(error ? { error } : {}),
-        });
       }
 
-      return results;
+      const appeared: string[] = [];
+      for (const ref of entriesByRef.keys()) {
+        if (!initialRefs.has(ref)) {
+          appeared.push(ref);
+        }
+      }
+
+      return {
+        ok: results.every((r) => r.ok),
+        ...(stoppedAt !== undefined ? { stoppedAt } : {}),
+        appeared,
+        results,
+      };
+    },
+
+    async act(steps, options = {}) {
+      return (await this.actBatch(steps, options)).results;
     },
 
     subscribe(listener, options) {
       return addObserveListener(listener, options);
+    },
+
+    setTwoPhaseConfirm(enabled, ttlMs) {
+      twoPhaseConfirm = enabled;
+      if (ttlMs !== undefined) {
+        confirmTokenTtlMs = ttlMs;
+      }
+    },
+
+    onConfirmRequest(hook) {
+      confirmRequestHook = hook;
     },
   };
 }

@@ -16,11 +16,12 @@ pub use details::{
     with_source,
 };
 pub use popup::{
-    DismissedLayer, LayerDismissReason, LayerStack, OpenChangeReason, PopupState, PopupTransition,
+    DismissedLayer, LayerDismissReason, LayerStack, OpenChangeReason, PopupPresence, PopupState,
+    PopupTransition,
 };
 pub use reorder::{
     DragDeltaOptions, Reorder, ReorderAxis, ReorderCommit, ReorderDraft, ReorderReason, array_move,
-    compute_drag_delta,
+    compute_drag_delta, drop_index,
 };
 pub use selection::{ExtendOptions, SelectionMode, SelectionModel};
 pub use typeahead::{

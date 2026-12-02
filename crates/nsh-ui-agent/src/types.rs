@@ -6,16 +6,19 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 /// Unified Agent Protocol identifier.
-pub const PROTOCOL_VERSION: &str = "nsh-agent/0.2";
+pub const PROTOCOL_VERSION: &str = "nsh-agent/0.3";
 
 /// Specification schema version.
-pub const SPEC_VERSION: &str = "0.2.0";
+pub const SPEC_VERSION: &str = "0.3.0";
 
 /// Sentinel string substituted for secret values in snapshots, queries, and observations.
 pub const REDACTED: &str = "[redacted]";
 
 /// Maximum number of items included directly in `AgentComponent::items` before truncation.
 pub const MAX_SNAPSHOT_ITEMS: usize = 25;
+
+/// Default maximum number of top-level components returned by `snapshot()` before `more` truncation.
+pub const MAX_SNAPSHOT_COMPONENTS: usize = 100;
 
 /// Structured option or row entry exposed by collection/selection controls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +69,8 @@ pub struct AgentComponent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm: Option<String>,
     #[serde(rename = "offPage", default, skip_serializing_if = "Option::is_none")]
     pub off_page: Option<bool>,
@@ -105,6 +110,8 @@ pub struct AgentSnapshotOptions {
         skip_serializing_if = "Option::is_none"
     )]
     pub include_off_page: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
 }
 
 impl AgentSnapshotOptions {
@@ -151,18 +158,33 @@ pub struct AgentQueryResult {
 pub struct AgentStep {
     #[serde(rename = "ref")]
     pub r#ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<String>,
     pub action: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<Value>,
+    #[serde(
+        rename = "confirmToken",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub confirm_token: Option<String>,
 }
 
 impl AgentStep {
     pub fn new(target: impl Into<String>, action: impl Into<String>) -> Self {
         Self {
             r#ref: target.into(),
+            row: None,
             action: action.into(),
             args: Vec::new(),
+            confirm_token: None,
         }
+    }
+
+    pub fn with_row(mut self, row: impl Into<String>) -> Self {
+        self.row = Some(row.into());
+        self
     }
 
     pub fn with_args(mut self, args: impl Into<Vec<Value>>) -> Self {
@@ -174,16 +196,24 @@ impl AgentStep {
         self.args.push(arg.into());
         self
     }
+
+    pub fn with_confirm_token(mut self, token: impl Into<String>) -> Self {
+        self.confirm_token = Some(token.into());
+        self
+    }
 }
 
-/// Canonical error codes defined by `nsh-agent/0.2` §2.6, plus custom action errors.
+/// Canonical error codes defined by `nsh-agent/0.3`, plus custom action errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentErrorCode {
     NotFound,
+    Ambiguous,
     Disabled,
     UnsupportedAction,
     InvalidOption(String),
     ConfirmationDenied,
+    ConfirmationRequired,
+    ExpectationFailed,
     Denied,
     Canceled,
     DidNotTake,
@@ -200,10 +230,13 @@ impl fmt::Display for AgentErrorCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound => f.write_str("not-found"),
+            Self::Ambiguous => f.write_str("ambiguous"),
             Self::Disabled => f.write_str("disabled"),
             Self::UnsupportedAction => f.write_str("unsupported-action"),
             Self::InvalidOption(value) => write!(f, "invalid-option:{value}"),
             Self::ConfirmationDenied => f.write_str("confirmation-denied"),
+            Self::ConfirmationRequired => f.write_str("confirmation-required"),
+            Self::ExpectationFailed => f.write_str("expectation-failed"),
             Self::Denied => f.write_str("denied"),
             Self::Canceled => f.write_str("canceled"),
             Self::DidNotTake => f.write_str("did-not-take"),
@@ -218,9 +251,12 @@ impl FromStr for AgentErrorCode {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let code = match s {
             "not-found" => Self::NotFound,
+            "ambiguous" => Self::Ambiguous,
             "disabled" => Self::Disabled,
             "unsupported-action" => Self::UnsupportedAction,
             "confirmation-denied" => Self::ConfirmationDenied,
+            "confirmation-required" => Self::ConfirmationRequired,
+            "expectation-failed" => Self::ExpectationFailed,
             "denied" => Self::Denied,
             "canceled" => Self::Canceled,
             "did-not-take" => Self::DidNotTake,
@@ -253,12 +289,15 @@ impl PartialEq<str> for AgentErrorCode {
     fn eq(&self, other: &str) -> bool {
         match self {
             Self::NotFound => other == "not-found",
+            Self::Ambiguous => other == "ambiguous",
             Self::Disabled => other == "disabled",
             Self::UnsupportedAction => other == "unsupported-action",
             Self::InvalidOption(value) => {
                 other.strip_prefix("invalid-option:") == Some(value.as_str())
             }
             Self::ConfirmationDenied => other == "confirmation-denied",
+            Self::ConfirmationRequired => other == "confirmation-required",
+            Self::ExpectationFailed => other == "expectation-failed",
             Self::Denied => other == "denied",
             Self::Canceled => other == "canceled",
             Self::DidNotTake => other == "did-not-take",
@@ -274,7 +313,7 @@ impl PartialEq<&str> for AgentErrorCode {
 }
 
 /// Per-step execution result returned by `AgentRegistry::act`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentStepResult {
     pub ok: bool,
     #[serde(rename = "ref")]
@@ -282,6 +321,16 @@ pub struct AgentStepResult {
     pub action: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<AgentErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(
+        rename = "confirmToken",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub confirm_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<BTreeMap<String, Value>>,
 }
 
 impl AgentStepResult {
@@ -291,6 +340,9 @@ impl AgentStepResult {
             r#ref: ref_id.into(),
             action: action.into(),
             error: None,
+            detail: None,
+            confirm_token: None,
+            state: None,
         }
     }
 
@@ -304,7 +356,27 @@ impl AgentStepResult {
             r#ref: ref_id.into(),
             action: action.into(),
             error: Some(error),
+            detail: None,
+            confirm_token: None,
+            state: None,
         }
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn with_confirm_token(mut self, token: impl Into<String>) -> Self {
+        self.confirm_token = Some(token.into());
+        self
+    }
+
+    pub fn with_state(mut self, state: BTreeMap<String, Value>) -> Self {
+        if !state.is_empty() {
+            self.state = Some(state);
+        }
+        self
     }
 }
 
@@ -381,6 +453,8 @@ pub struct AgentScopeMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
@@ -424,6 +498,7 @@ impl AgentScopeMeta {
 
         AgentScopeMeta {
             section,
+            row: child.row.clone().or_else(|| self.row.clone()),
             secret: child.secret.or(self.secret),
             hidden: child.hidden.or(self.hidden),
             confirm: child.confirm.clone().or_else(|| self.confirm.clone()),

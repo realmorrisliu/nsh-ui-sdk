@@ -141,6 +141,10 @@ impl PingResult {
                 "observe".to_string(),
                 "offPage".to_string(),
                 "synonyms".to_string(),
+                "expect".to_string(),
+                "confirmToken".to_string(),
+                "sectionPath".to_string(),
+                "snapshotLimit".to_string(),
             ],
         }
     }
@@ -150,17 +154,26 @@ impl PingResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotResult {
     pub components: Vec<AgentComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<usize>,
 }
 
 /// Params payload for `act`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActParams {
     pub steps: Vec<AgentStep>,
+    #[serde(rename = "continueOnError", default)]
+    pub continue_on_error: bool,
 }
 
 /// Result payload returned by `act`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActResult {
+    pub ok: bool,
+    #[serde(rename = "stoppedAt", default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub appeared: Vec<String>,
     pub results: Vec<AgentStepResult>,
 }
 

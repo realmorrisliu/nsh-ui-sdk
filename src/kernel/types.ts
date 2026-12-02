@@ -335,6 +335,8 @@ export interface PrimitiveDefinition<
   slots: (slot: SlotFactory<State, NoInfer<Api>>) => Slots;
   features?: readonly Feature<Options, State, NoInfer<Api>, NoInfer<Slots>>[];
   agent?: AgentSurface<NoInfer<State>, NoInfer<Api>>;
+  /** When true, defers feature setup and registry watching until `wake()` or slot mount. */
+  asleep?: boolean;
 }
 
 export interface PrimitiveInstance<
@@ -371,6 +373,10 @@ export interface PrimitiveInstance<
   ): () => void;
   /** Subscribes to dynamic slot definition updates (e.g. from `instance.use(feature)`). */
   onSlotsChange(listener: (slot: string) => void): () => void;
+  /** Returns `true` when this primitive is still deferred in `asleep` mode. */
+  isAsleep(): boolean;
+  /** Wakes an `asleep` primitive, attaching deferred features and registering watchers. */
+  wake(): void;
   destroy(): void;
 }
 
@@ -385,7 +391,7 @@ export interface Primitive<
   readonly definition: PrimitiveDefinition<Options, State, Api, Slots>;
   readonly slots: Slots;
   create(
-    initialOptions: Options & { id: string }
+    initialOptions: Options & { id: string; asleep?: boolean }
   ): PrimitiveInstance<Options, State, Api, Slots>;
 }
 

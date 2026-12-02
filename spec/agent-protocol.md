@@ -1,7 +1,7 @@
 # NSH UI SDK — Unified Agent Protocol Specification
 
-- **Protocol identifier:** `nsh-agent/0.2`
-- **Specification version:** `0.2.0`
+- **Protocol identifier:** `nsh-agent/0.3`
+- **Specification version:** `0.3.0`
 - **Scope:** Shared contract for both the TSX runtime (`nsh-ui-sdk/agent`, `nsh-ui-sdk/observe`) and future Rust crates (`crates/nsh-ui-agent`) over in-process calls and `ipc-unix` NDJSON transport.
 
 ---
@@ -63,6 +63,7 @@ Serialized representation of a single semantic UI control returned by `snapshot(
 | `component` | `string` | Yes | Kebab-case semantic component kind (e.g. `"tabs"`, `"combobox"`, `"search-field"`, `"sortable-list"`, `"switch"`, `"button"`). |
 | `label` | `string` | No | Accessible name. Resolution order: `options.accessibilityLabel` → `options.label` → `agent.label(options, state)` → first slot `props.accessibilityLabel`. Omitted when empty/absent. |
 | `section` | `string` | No | Hierarchical section path from enclosing `<AgentScope section="...">` boundaries, joined with `" > "` (e.g. `"Settings > Billing"`). Omitted when unscoped. |
+| `row` | `string` | No | Optional row identifier from enclosing `<AgentScope row="...">` or component metadata used to disambiguate repeated controls inside list/table rows. Omitted when absent. |
 | `confirm` | `string` | No | Human-readable confirmation prompt inherited from `<AgentScope confirm="...">` or target `confirm`. Present iff explicit approval is required before `act()` may execute. |
 | `offPage` | `boolean` | No | `true` when the component is currently unmounted because an enclosing revealer (`reveals: true`) switched away, and its last snapshot was retained. Omitted when live/mounted. |
 | `reveals` | `boolean` | No | `true` when activating or switching this component's state mounts/unmounts descendant subtrees (e.g. `tabs`, `accordion`, `collapsible`). Omitted when `false`. |
@@ -101,12 +102,13 @@ When hidden:
 
 ---
 
-### 2.3 `AgentSnapshotOptions`
+### 2.3 `AgentSnapshotOptions` & `SnapshotResult`
 
 ```json
 {
   "section": "Workspace",
-  "includeOffPage": true
+  "includeOffPage": true,
+  "limit": 100
 }
 ```
 
@@ -114,6 +116,7 @@ When hidden:
 | --- | --- | --- | --- |
 | `section` | `string` | `undefined` | Case-insensitive substring filter matched against `AgentComponent.section`. |
 | `includeOffPage` | `boolean` | `true` | When `false`, excludes retained `offPage: true` entries from the returned array. |
+| `limit` | `number` | `100` | Maximum top-level components to return (`0` means unlimited). When omitted components exceed `limit`, `snapshotPage()` / IPC `snapshot` include `more: total - limit`. |
 
 ---
 
@@ -164,27 +167,34 @@ When hidden:
 
 | Field | Type | Required | Semantics |
 | --- | --- | --- | --- |
-| `ref` | `string` | Yes | Target identifier resolved in strict precedence order: (1) exact runtime `ref` (e.g. `"c2"`), (2) case-insensitive trimmed `label`, (3) exact instance `id` fallback. Live visible entries take precedence over `offPage` entries. |
-| `action` | `string` | Yes | Canonical action name (e.g. `"setValue"`, `"setOpen"`, `"move"`) or supported synonym (`"open"`, `"close"`, `"show"`, `"hide"`, `"toggle"`, `"select"`). |
-| `args` | `unknown[]` | No | Positional arguments passed to the action. Defaults to `[]`. |
+| `ref` | `string` | Yes | Target identifier resolved in strict precedence order: (1) exact runtime `ref` (e.g. `"c2"`), (2) `"Section > Label"` hierarchical path (exact section match then suffix/fuzzy match), (3) case-insensitive trimmed `label`, (4) exact instance `id` fallback. Live visible entries take precedence over `offPage` entries; multiple non-ref matches fail with `"ambiguous"`. |
+| `row` | `string` | No | Optional case-insensitive filter matched against `AgentComponent.row` to disambiguate repeated controls across rows. |
+| `action` | `string` | Yes | Canonical action name (e.g. `"setValue"`, `"setOpen"`, `"move"`), `"expect"` assertion, or supported synonym (`"open"`, `"close"`, `"show"`, `"hide"`, `"toggle"`, `"select"`). |
+| `args` | `unknown[]` | No | Positional arguments passed to the action. Defaults to `[]`. For `"expect"`, either `[expectedMap]` (e.g. `[{ "checked": true }]`) or `[key, expected]`. |
+| `confirmToken` | `string` | No | Short-lived, process-keyed 128-bit MAC token (`ct1.<expiry>.<mac>`) approving a specific `(ref, action, args, confirm)` invocation in stateless two-phase confirmation flows. |
 
 #### Result (`AgentStepResult`)
 
 ```json
 {
-  "ok": false,
+  "ok": true,
   "ref": "c7",
   "action": "setChecked",
-  "error": "confirmation-denied"
+  "state": {
+    "checked": true
+  }
 }
 ```
 
 | Field | Type | Required | Semantics |
 | --- | --- | --- | --- |
 | `ok` | `boolean` | Yes | `true` if the step succeeded and settled cleanly; `false` otherwise. |
-| `ref` | `string` | Yes | Resolved component `ref` (or the original `step.ref` when `"not-found"`). |
+| `ref` | `string` | Yes | Resolved component `ref` (or the original `step.ref` when `"not-found"` / `"ambiguous"`). |
 | `action` | `string` | Yes | The requested `step.action` echoed back for 1:1 correlation with input steps. |
 | `error` | `string` | When `ok: false` | Canonical error code (see §2.6) or thrown exception message string. Omitted when `ok: true`. |
+| `detail` | `string` | No | Human-readable context (e.g. ambiguity candidates list, `expect` mismatch details, confirmation prompt, or token rejection reason). Omitted when absent. |
+| `confirmToken` | `string` | When `error === "confirmation-required"` | Minted `ct1.<expiry>.<mac>` token bound to the resolved action and arguments for two-phase confirmation. |
+| `state` | `object` | No | Redacted post-action state snapshot captured from the target component when `ok: true` and still mounted. Omitted on failure or unmount. |
 
 ---
 
@@ -192,12 +202,15 @@ When hidden:
 
 | Error Code | Meaning |
 | --- | --- |
-| `"not-found"` | No visible (live or `offPage`) component matches `step.ref`, OR an `offPage` component could not be re-mounted after expanding its revealer chain. |
+| `"not-found"` | No visible (live or `offPage`) component matches `step.ref` (after optional `row` filter), OR an `offPage` component could not be re-mounted after expanding its revealer chain. |
+| `"ambiguous"` | A `"Section > Label"` or `label` target matched more than one component after applying any `row` filter; `detail` lists candidate `ref`s. |
 | `"disabled"` | The target component is currently disabled. |
 | `"unsupported-action"` | Neither `step.action` nor any applicable synonym resolves to a method in the component's `actions` list. |
 | `"invalid-option:<value>"` | Component is `closed: true` and `<value>` is missing from or disabled in `items`. |
-| `"confirmation-denied"` | Target has `confirm` set and either no `allow` callback was provided (fail-closed) or `allow` returned `false`. |
-| `"denied"` | Target does not have `confirm`, but `allow` returned `false`. |
+| `"confirmation-required"` | Action requires confirmation and two-phase confirmation is active (without a supplied `confirmToken`); response includes `confirmToken` and `detail` prompt. |
+| `"confirmation-denied"` | Target has `confirm` set and was denied (missing policy / denied / invalid or expired `confirmToken`). |
+| `"expectation-failed"` | An `"expect"` assertion step did not match the serialized redacted state (`detail` describes expected vs actual). |
+| `"denied"` | Target does not have `confirm`, but authorization policy denied execution. |
 | `"canceled"` | The invoked action returned `false` (e.g., `on<Key>Change` called `details.cancel()`). |
 | `"did-not-take"` | Post-action settle verification detected that a state-mutating action returned without throwing or returning `false`, was not an idempotent no-op to the same value, and the target remained mounted, yet neither its state/store version changed nor a commit occurred (e.g. a controlled parent silently ignored `on<Key>Change`). |
 
@@ -245,18 +258,18 @@ When `step.action` is already present in the component's native `actions` list, 
 
 ### 2.9 `act()` Execution & Post-Action Settle Pipeline
 
-Steps in `act(steps, options)` execute **sequentially** in array order. Each step follows this exact 8-stage pipeline:
+Steps in `act(steps, options)` execute **sequentially** in array order and **fail-fast by default** (stopping at the first failed step and setting `stoppedAt` unless `continueOnError: true` is set; batch results also report `appeared: string[]` for newly mounted refs). Each step follows this pipeline:
 
-1. **Resolve target:** Exact `ref` → case-insensitive trimmed `label` → exact instance `id` fallback (live first, then `offPage`). Missing or `hidden` → `"not-found"`.
+1. **Resolve target:** Exact `ref` → `"Section > Label"` path → case-insensitive trimmed `label` → exact instance `id` fallback (with optional `row` filter; live first, then `offPage`). Missing or `hidden` → `"not-found"`; multiple matches → `"ambiguous"`. If `step.action === "expect"`, evaluate assertions against the serialized redacted target state and return without mutating state.
 2. **Disabled check:** If disabled → `"disabled"`.
 3. **Action & synonym resolution:** Native `actions` first, then §2.7 synonyms. Unmatched → `"unsupported-action"`.
 4. **Closed-option validation:** If `closed: true` and resolved action is `"setValue"` or `"select"`, verify `args[0]` matches a non-disabled `item.value` or case-insensitive `item.label`, resolving to canonical `item.value`. Mismatch → `"invalid-option:<arg>"`.
-5. **Authorization:** Evaluate `confirm` (fail-closed if `allow` absent) and `allow(request)`. Rejected → `"confirmation-denied"` (when `confirm` set) or `"denied"`.
+5. **Authorization & two-phase `confirmToken`:** Evaluate `allowDecision` / `allow` policy and stateless `confirmToken` (`ct1.<expiry>.<mac>`). Mints `confirmToken` + returns `"confirmation-required"` when two-phase confirmation is requested without a token; verifies token expiry/HMAC/payload when supplied. Rejected → `"confirmation-denied"` or `"denied"`.
 6. **Auto-expand `offPage` (if needed):** Follow §2.8. Re-check `disabled` on the live instance.
 7. **Invoke under `source = "agent"`:** Capture pre-action state snapshot, store version, and commit counter. Invoke resolved method. Return value `false` → `"canceled"`; thrown error → error message string.
 8. **Settle & verify:**
    - Await a settle tick (microtasks + macrotask turn when timers are available) so reactive signals, `effect()` option syncs, and host updates complete.
-   - Succeed (`ok: true`) if ANY of:
+   - Succeed (`ok: true`, including redacted post-action `state` when still mounted) if ANY of:
      - Target unmounted as a result of the action.
      - Action was an idempotent no-op targeting the current value (e.g. `setValue("a")` when `value === "a"`, `clear()` when already empty, `reorder(same)`).
      - Action is not a state-mutating setter/controller action on a tracked state key (e.g. a stateless button's `press` or `submit`).
@@ -320,7 +333,7 @@ For out-of-process agent clients (and Phase 2 Rust `crates/nsh-ui-agent`), the r
 
 | Field | Type | Required | Semantics |
 | --- | --- | --- | --- |
-| `id` | `string \| number` | Yes | Caller-chosen request correlation identifier echoed in the response. |
+| `id` | `string \| number` | Yes | Caller-chosen non-null request correlation identifier echoed in the response (`null` is rejected with `invalid-request`; non-UTF-8 lines return `invalid-json`; client validates `response.id === request.id`). |
 | `method` | `"ping" \| "snapshot" \| "query" \| "act" \| "observe" \| "unobserve"` | Yes | RPC method name. |
 | `params` | `object` | No | Method parameters object (defaults to `{}`). |
 
@@ -373,17 +386,17 @@ Protocol-level error codes: `"invalid-json"`, `"invalid-request"`, `"unknown-met
 - **Result:**
   ```json
   {
-    "protocol": "nsh-agent/0.2",
+    "protocol": "nsh-agent/0.3",
     "runtime": "rust",
     "pid": 42100,
-    "capabilities": ["snapshot", "query", "act", "observe", "offPage", "synonyms"]
+    "capabilities": ["snapshot", "query", "act", "observe", "offPage", "synonyms", "expect", "confirmToken", "sectionPath", "snapshotLimit"]
   }
   ```
   (`runtime` is `"tsx"` or `"rust"`.)
 
 #### `snapshot`
-- **Params:** `AgentSnapshotOptions` (`{ section?: string, includeOffPage?: boolean }`)
-- **Result:** `{ "components": AgentComponent[] }`
+- **Params:** `AgentSnapshotOptions` (`{ section?: string, includeOffPage?: boolean, limit?: number }`)
+- **Result:** `{ "components": AgentComponent[], "more"?: number }`
 
 #### `query`
 - **Params:** `AgentQueryOptions` (`{ within?: string, text?: string, component?: string, section?: string, includeOffPage?: boolean }`)
@@ -395,10 +408,11 @@ Protocol-level error codes: `"invalid-json"`, `"invalid-request"`, `"unknown-met
   {
     "steps": [
       { "ref": "c2", "action": "select", "args": ["security"] }
-    ]
+    ],
+    "continueOnError": false
   }
   ```
-- **Result:** `{ "results": AgentStepResult[] }`
+- **Result:** `{ "ok": boolean, "stoppedAt"?: number, "appeared"?: string[], "results": AgentStepResult[] }`
 
 #### `observe`
 - **Params:** `{ "ref"?: string, "component"?: string, "section"?: string }`
@@ -421,4 +435,5 @@ Machine-readable golden test vectors live under `spec/fixtures/`:
 | `spec/fixtures/guardrails.json` | `secret`/`[redacted]`, `hidden`, `confirm`, `allow` denial, `disabled`, `closed` options, `canceled`, and `did-not-take` vs idempotent no-op. |
 | `spec/fixtures/act-synonyms.json` | Canonical synonym mappings (`open`/`show`, `close`/`hide`, `toggle`, `select`), native precedence, and `unsupported-action`. |
 | `spec/fixtures/offpage-reveals.json` | `offPage: true` retention, ref preservation on re-mount, automatic revealer expansion in `act()`, fail-closed confirm before expansion, and cascade cleanup on revealer unmount. |
+| `spec/fixtures/act-v03.json` | `nsh-agent/0.3` batch fail-fast & `continueOnError`, `appeared` refs, `expect` assertions, `"Section > Label"` + `row` + `ambiguous` targeting, and stateless two-phase `confirmToken`. |
 | `spec/fixtures/ipc-wire.json` | NDJSON wire request, response, error, and streaming event frames for `ipc-unix`. |

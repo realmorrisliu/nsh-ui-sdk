@@ -1,9 +1,11 @@
+import type { Bounds } from "nsh";
 import {
   type ReorderDraft,
   type ReorderReason,
   createReorder,
 } from "../behaviors/reorder";
 import { createRovingFocus } from "../behaviors/roving-focus";
+import { isComposingKeyEvent } from "../behaviors/typeahead";
 import { createChange, createCommit } from "../kernel/change";
 import { createController } from "../kernel/controller";
 import type { ChangeDetails } from "../kernel/details";
@@ -97,11 +99,13 @@ export const sortableList = definePrimitive({
     };
 
     let measuredItemExtent = 44;
+    const itemBoundsMap = new Map<string, Bounds>();
 
     const reorderBehavior = createReorder({
       keys: () => context.store.get().order,
       axis: "vertical",
       itemExtent: () => measuredItemExtent,
+      itemBounds: () => itemBoundsMap,
       onDraft: (draft) => {
         context.store.set({
           draft,
@@ -111,6 +115,10 @@ export const sortableList = definePrimitive({
       onCommit: (nextKeys, { reason }) => {
         applyOrder(nextKeys, reason);
       },
+    });
+
+    context.onDestroy(() => {
+      itemBoundsMap.clear();
     });
 
     const roving = createRovingFocus<SortableListState, SortableItemSlotProps>(
@@ -135,6 +143,12 @@ export const sortableList = definePrimitive({
         setMeasuredItemExtent: (height: number) => {
           if (height > 0) measuredItemExtent = height;
         },
+        setItemBounds: (key: string, bounds: Bounds) => {
+          itemBoundsMap.set(key, bounds);
+        },
+        deleteItemBounds: (key: string) => {
+          itemBoundsMap.delete(key);
+        },
       },
     };
   },
@@ -157,6 +171,7 @@ export const sortableList = definePrimitive({
       selects: selects<SortableListState, any, SortableItemSlotProps>({
         focused: ({ key }) => [key],
         grabbed: ({ key }) => [key],
+        order: "*",
       }),
       state: (state, part) => ({
         focused: state.focused === part.key,
@@ -174,6 +189,7 @@ export const sortableList = definePrimitive({
         },
         captureKeys: ["up", "down", "home", "end", "space", "escape", "alt+up", "alt+down"],
         onKeyDown: (event) => {
+          if (isComposingKeyEvent(event)) return;
           const reorder = part.api.internal.reorder;
           if (event.modifiers.alt && event.key === "ArrowUp") {
             reorder.step(part.key, -1, "keyboard");
@@ -212,6 +228,7 @@ export const sortableList = definePrimitive({
         },
         onLayout: ({ bounds }) => {
           part.api.internal.setMeasuredItemExtent(bounds.size.height);
+          part.api.internal.setItemBounds(part.key, bounds);
         },
         panActivation: part.api.internal.reorder.panActivation(),
         onPanStart: (event) => {
@@ -222,7 +239,13 @@ export const sortableList = definePrimitive({
           part.api.internal.reorder.onPanEnd(event);
         },
       }),
-      bind: (ref, part) => part.api.internal.roving.bind(ref, part),
+      bind: (ref, part) => {
+        const unbind = part.api.internal.roving.bind(ref, part);
+        return () => {
+          part.api.internal.deleteItemBounds(part.key);
+          unbind();
+        };
+      },
     }),
   }),
   agent: {

@@ -144,6 +144,7 @@ function App() {
         { ref: "Auto Renew", action: "setChecked", args: [true] },
       ],
       {
+        continueOnError: true,
         allow: async (req) => {
           if (req.confirm) {
             return confirmPolicy() === "approve";

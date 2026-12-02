@@ -15,6 +15,8 @@ setScopeReader(() => AgentScopeContext());
 export interface AgentScopeProps {
   /** Hierarchical section label (nested scopes join with `" > "`). */
   section?: string;
+  /** Optional row identifier for disambiguating repeated controls across rows. */
+  row?: string;
   /** Redacts values of descendant components as `"[redacted]"`. */
   secret?: boolean;
   /** Excludes descendant components from `agent.snapshot()` / `act()` / `query()` / `observe()`. */
@@ -65,6 +67,7 @@ export function AgentScope(props: AgentScopeProps): JSX.Element {
 
   const value: AgentScopeMeta = {
     section: nextSection,
+    row: props.row ?? parent.row,
     secret: props.secret ?? parent.secret,
     hidden: props.hidden ?? parent.hidden,
     confirm: props.confirm ?? parent.confirm,
@@ -92,9 +95,13 @@ export function createAgent(): Agent {
 }
 
 export {
+  MAX_SNAPSHOT_COMPONENTS,
+  PROTOCOL_VERSION,
+  SPEC_VERSION,
   captureScopeFor,
   setScopeReader,
   type Agent,
+  type AgentActBatchResult,
   type AgentActOptions,
   type AgentComponent,
   type AgentQueryOptions,
@@ -104,16 +111,25 @@ export {
   type AgentSnapshotOptions,
   type AgentStep,
   type AgentStepResult,
+  type ConfirmRequestHook,
   type ExternalAgentTarget,
   type ObserveOptions,
   type ObservedChange,
+  type SnapshotPageResult,
 } from "./registry";
 export {
+  DEFAULT_CONFIRM_TOKEN_TTL_MS,
   REDACTED,
+  mintConfirmToken,
+  mintConfirmTokenAt,
   resolveActionSynonym,
+  verifyConfirmToken,
+  verifyConfirmTokenAt,
   type AgentActionRequest,
   type AgentErrorCode,
   type AllowCallback,
+  type AllowDecision,
+  type ConfirmTokenError,
   type ResolvedAction,
 } from "./guard";
 export {

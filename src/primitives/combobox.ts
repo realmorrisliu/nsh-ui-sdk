@@ -3,7 +3,7 @@ import {
   createPopup,
 } from "../behaviors/popup";
 import { createSelection } from "../behaviors/selection";
-import { createTypeahead } from "../behaviors/typeahead";
+import { createTypeahead, isComposingKeyEvent } from "../behaviors/typeahead";
 import { createChange } from "../kernel/change";
 import { createController } from "../kernel/controller";
 import type { ChangeDetails, ChangeOptions } from "../kernel/details";
@@ -245,6 +245,7 @@ export const combobox = definePrimitive({
           ? ["up", "down", "enter", "escape"]
           : ["down", "enter", "space"],
         onKeyDown: (event) => {
+          if (isComposingKeyEvent(event)) return;
           if (!state.open) {
             if (
               event.key === "ArrowDown" ||
@@ -290,6 +291,7 @@ export const combobox = definePrimitive({
           }
         },
         onKeyDown: (event) => {
+          if (isComposingKeyEvent(event)) return;
           if (event.key === "ArrowDown") {
             if (!state.open) {
               part.api.setOpen(true, { reason: "input-change", event });

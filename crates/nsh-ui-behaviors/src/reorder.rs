@@ -179,6 +179,36 @@ pub fn compute_drag_delta(dx: f64, dy: f64, options: DragDeltaOptions) -> isize 
     if offset > 0.0 { steps } else { -steps }
 }
 
+/// Computes the destination slot index for variable-size items along the drag axis
+/// using `pointer_offset` compared against each item's center midpoint.
+pub fn drop_index(pointer_offset: f64, item_midpoints: &[f64], from_index: usize) -> usize {
+    let n = item_midpoints.len();
+    if n == 0 || !pointer_offset.is_finite() {
+        return from_index;
+    }
+    let from = from_index.min(n - 1);
+    if pointer_offset >= item_midpoints[from] {
+        let mut target = from;
+        for (i, &mid) in item_midpoints.iter().enumerate().skip(from + 1) {
+            if pointer_offset >= mid {
+                target = i;
+            } else {
+                break;
+            }
+        }
+        return target;
+    }
+    let mut target = from;
+    for i in (0..from).rev() {
+        if pointer_offset <= item_midpoints[i] {
+            target = i;
+        } else {
+            break;
+        }
+    }
+    target
+}
+
 /// Live preview state during an active grab or drag reorder gesture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -577,5 +607,17 @@ mod tests {
             r.move_key_to(&order, &"b", 1, ReorderReason::Imperative)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn variable_height_drop_index_uses_midpoints() {
+        // Items with heights [40, 80, 40] -> origins [0, 40, 120] -> midpoints [20, 80, 160].
+        let mids = [20.0, 80.0, 160.0];
+        assert_eq!(drop_index(50.0, &mids, 0), 0);
+        assert_eq!(drop_index(85.0, &mids, 0), 1);
+        assert_eq!(drop_index(165.0, &mids, 0), 2);
+        assert_eq!(drop_index(15.0, &mids, 2), 0);
+        assert_eq!(drop_index(75.0, &mids, 2), 1);
+        assert_eq!(drop_index(85.0, &mids, 2), 2);
     }
 }

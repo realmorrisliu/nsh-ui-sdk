@@ -1,9 +1,189 @@
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::types::{AgentErrorCode, AgentItem, REDACTED};
+
+/// Authorization outcome returned by an `AllowDecision` host policy callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowDecision {
+    Allow,
+    Deny,
+    RequireConfirmation,
+}
+
+/// Default time-to-live for stateless two-phase confirmation tokens (60 seconds).
+pub const DEFAULT_CONFIRM_TOKEN_TTL: Duration = Duration::from_secs(60);
+
+/// Verification failure reason for a stateless `confirmToken`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmTokenError {
+    Malformed,
+    Expired,
+    Mismatch,
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn sip_mac_tag(keys: [u64; 2], payload: &[u8]) -> [u8; 16] {
+    let mut h1 = 0x736f_6d65_7073_6575u64 ^ keys[0];
+    let mut h2 = 0x646f_7261_6e64_6f6du64 ^ keys[1];
+    for (idx, &byte) in payload.iter().enumerate() {
+        h1 ^= (byte as u64).wrapping_add((idx as u64).wrapping_mul(0x9E37_79B1));
+        h1 = h1.rotate_left(13).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h2 ^= (byte as u64).rotate_left((idx % 64) as u32) ^ h1;
+        h2 = h2.rotate_right(17).wrapping_mul(0x94D0_49BB_1331_11EB);
+    }
+    h1 = splitmix64(h1 ^ (payload.len() as u64) ^ keys[1]);
+    h2 = splitmix64(h2 ^ (payload.len() as u64).rotate_left(29) ^ keys[0]);
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..].copy_from_slice(&h2.to_be_bytes());
+    out
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+fn decode_hex_16(hex: &str) -> Option<[u8; 16]> {
+    if hex.len() != 32 {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let hex_val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 16];
+    let (chunks, _) = bytes.as_chunks::<2>();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let hi = hex_val(chunk[0])?;
+        let lo = hex_val(chunk[1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn canonical_confirm_payload(expiry_secs: u64, request: &AgentActionRequest) -> Vec<u8> {
+    let args_json = serde_json::to_string(&request.args).unwrap_or_else(|_| "[]".to_string());
+    let prompt = request.confirm.as_deref().unwrap_or("");
+    format!(
+        "ct1|{expiry_secs}|{}|{}|{}|{}",
+        request.r#ref, request.action, args_json, prompt
+    )
+    .into_bytes()
+}
+
+fn process_confirm_keys() -> [u64; 2] {
+    static KEYS: OnceLock<[u64; 2]> = OnceLock::new();
+    *KEYS.get_or_init(|| {
+        let s1 = RandomState::new();
+        let s2 = RandomState::new();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let mut h1 = s1.build_hasher();
+        h1.write_u32(std::process::id());
+        h1.write_u64(nanos);
+        let mut h2 = s2.build_hasher();
+        h2.write_u64(nanos.rotate_left(19));
+        h2.write_u32(std::process::id() ^ 0xA5A5_5A5A);
+        [splitmix64(h1.finish()), splitmix64(h2.finish())]
+    })
+}
+
+/// Mints a stateless two-phase confirmation token bound to `request` and valid for `ttl`.
+pub fn mint_confirm_token(request: &AgentActionRequest, ttl: Duration) -> String {
+    mint_confirm_token_at(request, current_unix_secs(), ttl, process_confirm_keys())
+}
+
+/// Mints a confirmation token with an explicit timestamp and key pair (primarily for testing).
+pub fn mint_confirm_token_at(
+    request: &AgentActionRequest,
+    now_secs: u64,
+    ttl: Duration,
+    keys: [u64; 2],
+) -> String {
+    let expiry_secs = now_secs.saturating_add(ttl.as_secs().max(1));
+    let payload = canonical_confirm_payload(expiry_secs, request);
+    let tag = sip_mac_tag(keys, &payload);
+    format!("ct1.{expiry_secs}.{}", encode_hex(&tag))
+}
+
+/// Verifies a stateless two-phase confirmation token against `request` using current wall clock time.
+pub fn verify_confirm_token(
+    token: &str,
+    request: &AgentActionRequest,
+) -> Result<(), ConfirmTokenError> {
+    verify_confirm_token_at(token, request, current_unix_secs(), process_confirm_keys())
+}
+
+/// Verifies a confirmation token against explicit timestamp and key pair (primarily for testing).
+pub fn verify_confirm_token_at(
+    token: &str,
+    request: &AgentActionRequest,
+    now_secs: u64,
+    keys: [u64; 2],
+) -> Result<(), ConfirmTokenError> {
+    let mut parts = token.split('.');
+    let Some("ct1") = parts.next() else {
+        return Err(ConfirmTokenError::Malformed);
+    };
+    let Some(exp_str) = parts.next() else {
+        return Err(ConfirmTokenError::Malformed);
+    };
+    let Some(hex_tag) = parts.next() else {
+        return Err(ConfirmTokenError::Malformed);
+    };
+    if parts.next().is_some() {
+        return Err(ConfirmTokenError::Malformed);
+    }
+    let expiry_secs: u64 = exp_str.parse().map_err(|_| ConfirmTokenError::Malformed)?;
+    let provided_tag = decode_hex_16(hex_tag).ok_or(ConfirmTokenError::Malformed)?;
+    if now_secs > expiry_secs {
+        return Err(ConfirmTokenError::Expired);
+    }
+    let payload = canonical_confirm_payload(expiry_secs, request);
+    let expected_tag = sip_mac_tag(keys, &payload);
+    let diff = provided_tag
+        .iter()
+        .zip(expected_tag.iter())
+        .fold(0u8, |acc, (&a, &b)| acc | (a ^ b));
+    if diff == 0 {
+        Ok(())
+    } else {
+        Err(ConfirmTokenError::Mismatch)
+    }
+}
 
 /// Authorization request passed to an `allow` policy callback.
 ///

@@ -241,6 +241,7 @@ fn owner_cleanup_offpage_retention_and_auto_reveal_expansion() {
         ActOptions {
             allow: None,
             settle: Some(&settle),
+            ..Default::default()
         },
     );
 
@@ -404,14 +405,34 @@ fn register_signal_control_snapshot_act_synonyms_guardrails_and_observe() {
             assert!(res[0].ok);
             assert_eq!(query.get_untracked(), "");
 
-            // 4. Closed invalid/disabled option + canceled on_before_set.
-            let res = registry.act(
+            // 4. Fail-fast default stops on step 0 (`InvalidOption`), while `continue_on_error: true` runs step 1 (`Canceled`).
+            let fail_fast = registry.act_batch(
                 &[
                     AgentStep::new(tab_handle.ref_id(), "select").with_arg("locked"),
                     AgentStep::new(tab_handle.ref_id(), "select").with_arg("members"),
                 ],
-                None,
+                nsh_ui_nsh::ActOptions::default(),
             );
+            assert!(!fail_fast.ok);
+            assert_eq!(fail_fast.stopped_at, Some(0));
+            assert_eq!(fail_fast.results.len(), 1);
+            assert_eq!(
+                fail_fast.results[0].error,
+                Some(AgentErrorCode::InvalidOption("locked".to_string()))
+            );
+
+            let res = registry
+                .act_batch(
+                    &[
+                        AgentStep::new(tab_handle.ref_id(), "select").with_arg("locked"),
+                        AgentStep::new(tab_handle.ref_id(), "select").with_arg("members"),
+                    ],
+                    nsh_ui_nsh::ActOptions {
+                        continue_on_error: true,
+                        ..Default::default()
+                    },
+                )
+                .results;
             assert!(!res[0].ok);
             assert_eq!(
                 res[0].error,
@@ -666,14 +687,30 @@ fn mapped_signal_control_wraps_non_serde_enum_with_custom_on_set_and_observe() {
             assert!(close_res[0].ok);
             assert!(collapsed.get_untracked());
 
-            // SignalControl with `.on_set`: negative cancels without event, positive transforms value (5 -> 50).
-            let cnt_res = registry.act(
+            // SignalControl with `.on_set`: negative cancels without event (fail-fast stops batch), continue_on_error runs positive transform (5 -> 50).
+            let cnt_ff = registry.act_batch(
                 &[
                     AgentStep::new(counter_handle.ref_id(), "setValue").with_arg(-1),
                     AgentStep::new(counter_handle.ref_id(), "setValue").with_arg(5),
                 ],
-                None,
+                nsh_ui_nsh::ActOptions::default(),
             );
+            assert_eq!(cnt_ff.stopped_at, Some(0));
+            assert_eq!(cnt_ff.results.len(), 1);
+            assert_eq!(cnt_ff.results[0].error, Some(AgentErrorCode::Canceled));
+
+            let cnt_res = registry
+                .act_batch(
+                    &[
+                        AgentStep::new(counter_handle.ref_id(), "setValue").with_arg(-1),
+                        AgentStep::new(counter_handle.ref_id(), "setValue").with_arg(5),
+                    ],
+                    nsh_ui_nsh::ActOptions {
+                        continue_on_error: true,
+                        ..Default::default()
+                    },
+                )
+                .results;
             assert!(!cnt_res[0].ok);
             assert_eq!(cnt_res[0].error, Some(AgentErrorCode::Canceled));
             assert!(cnt_res[1].ok);
@@ -709,4 +746,143 @@ fn mapped_signal_control_wraps_non_serde_enum_with_custom_on_set_and_observe() {
             assert_eq!(recorded[4].source, AgentChangeSource::Agent);
         },
     );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewDensity {
+    Compact,
+    Comfortable,
+}
+
+nsh_ui_nsh::agent_choice! {
+    ViewDensity {
+        Compact => ("compact", "Compact"),
+        Comfortable => ("comfortable", "Comfortable"),
+    }
+}
+
+#[test]
+fn view_local_hooks_agent_choice_and_observe_dedupe() {
+    with_runtime(|| {
+        let registry = AgentRegistry::new();
+        let recorded = Arc::new(Mutex::new(Vec::<nsh_ui_nsh::ObservedChange>::new()));
+        let rec = Arc::clone(&recorded);
+        let _obs = registry.observe(
+            move |ev| rec.lock().unwrap().push(ev.clone()),
+            ObserveOptions::default(),
+        );
+
+        provide_agent_registry(registry.clone());
+        let density = signal(ViewDensity::Compact);
+        let enabled = signal(false);
+        let text = signal("hello".to_string());
+        let clicks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let clicks_cb = Arc::clone(&clicks);
+
+        let _h_choice = nsh_ui_nsh::use_agent_choice("tabs", "Density", density).unwrap();
+        let _h_sw = nsh_ui_nsh::use_agent_switch("Auto Save", enabled).unwrap();
+        let _h_in = nsh_ui_nsh::use_agent_input("Workspace Name", text).unwrap();
+        let _h_btn = nsh_ui_nsh::use_agent_action("Apply Now", move || {
+            clicks_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ActionOutcome::Ok
+        })
+        .unwrap();
+
+        // Custom action on a signal-backed control that both mutates signal AND calls ctx.emit_change:
+        // reactive effect must deduplicate instead of emitting a second event.
+        let note = signal("draft".to_string());
+        let _h_note = register_signal_control(
+            SignalControl::new("input", "value", note)
+                .label("Notes")
+                .action_with_context("clear", move |ctx, _| {
+                    let prev = note.get_untracked();
+                    note.set(String::new());
+                    ctx.emit_change("value", json!(""), json!(prev), "clear-action");
+                    ActionOutcome::Ok
+                }),
+        )
+        .unwrap();
+
+        // Act through all four hooks + custom action clear.
+        let batch = registry.act_batch(
+            &[
+                AgentStep::new("Density", "select").with_arg("Comfortable"),
+                AgentStep::new("Auto Save", "toggle"),
+                AgentStep::new("Workspace Name", "setValue").with_arg("Core"),
+                AgentStep::new("Apply Now", "press"),
+                AgentStep::new("Notes", "clear"),
+            ],
+            nsh_ui_nsh::ActOptions::default(),
+        );
+        assert!(batch.ok, "batch failed: {batch:?}");
+        assert_eq!(density.get_untracked(), ViewDensity::Comfortable);
+        assert!(enabled.get_untracked());
+        assert_eq!(text.get_untracked(), "Core");
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Ensure Notes emitted exactly ONE ObservedChange (zero duplicate from reactive effect).
+        let note_events: Vec<_> = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.label.as_deref() == Some("Notes"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            note_events.len(),
+            1,
+            "expected 1 deduped note event, got {note_events:?}"
+        );
+        assert_eq!(note_events[0].reason, "clear-action");
+    });
+}
+
+#[cfg(all(feature = "ipc-unix", unix))]
+#[test]
+fn agent_ipc_queue_skips_timed_out_requests_before_mutating() {
+    let registry = AgentRegistry::new();
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count_w = Arc::clone(&count);
+    let _g = registry.register(
+        ComponentDescriptor::new("button")
+            .id("ipc-btn")
+            .label("Trigger")
+            .action("press", move |_| {
+                count_w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ActionOutcome::Ok
+            }),
+    );
+
+    let sock =
+        std::env::temp_dir().join(format!("nsh-ui-nsh-ipc-cancel-{}.sock", std::process::id()));
+    let (server, receiver) = nsh_ui_nsh::start_agent_ipc(
+        registry,
+        nsh_ui_nsh::AgentIpcOptions {
+            socket_path: Some(sock.clone()),
+            timeout: Some(std::time::Duration::from_millis(40)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Send IPC request while nobody is pumping `receiver` yet -> dispatcher hits 40ms timeout.
+    let err_resp = nsh_ui_nsh::nsh_ui_agent::ipc::send_request(
+        &sock,
+        &nsh_ui_nsh::nsh_ui_agent::ipc::IpcRequest::new(
+            "t1",
+            "act",
+            json!({ "steps": [{ "ref": "Trigger", "action": "press" }] }),
+        ),
+        std::time::Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(!err_resp.ok);
+    assert_eq!(err_resp.error.unwrap().code, "timeout");
+
+    // Now pump receiver on engine thread: cancelled item MUST be skipped without running `press`!
+    assert!(!receiver.pump_one(std::time::Duration::from_millis(10)));
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    receiver.close();
+    server.shutdown();
 }

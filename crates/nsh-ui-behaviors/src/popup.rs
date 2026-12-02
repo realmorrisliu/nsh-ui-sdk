@@ -238,6 +238,16 @@ pub struct PopupTransition {
     pub restore_focus: bool,
 }
 
+/// Mount / animation lifecycle phase for popup overlays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+pub enum PopupPresence {
+    Closed,
+    Open,
+    Exiting,
+}
+
 /// Pure popup state machine coordinated with a [`LayerStack`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PopupState {
@@ -246,6 +256,8 @@ pub struct PopupState {
     disabled: bool,
     dismissible: bool,
     restore_focus_on_close: bool,
+    animated_exit: bool,
+    exiting: bool,
 }
 
 impl PopupState {
@@ -258,6 +270,8 @@ impl PopupState {
             disabled: false,
             dismissible: true,
             restore_focus_on_close: true,
+            animated_exit: false,
+            exiting: false,
         }
     }
 
@@ -279,6 +293,33 @@ impl PopupState {
     pub fn with_restore_focus_on_close(mut self, restore_focus_on_close: bool) -> Self {
         self.restore_focus_on_close = restore_focus_on_close;
         self
+    }
+
+    /// When `true`, closing transitions enter [`PopupPresence::Exiting`] until [`Self::finish_exit`].
+    pub fn with_animated_exit(mut self, animated_exit: bool) -> Self {
+        self.animated_exit = animated_exit;
+        self
+    }
+
+    /// Returns the current lifecycle phase (`Closed`, `Open`, or `Exiting`).
+    pub const fn presence(&self) -> PopupPresence {
+        if self.open {
+            PopupPresence::Open
+        } else if self.exiting {
+            PopupPresence::Exiting
+        } else {
+            PopupPresence::Closed
+        }
+    }
+
+    /// Returns `true` while the overlay content should remain mounted (`Open` or `Exiting`).
+    pub const fn is_mounted(&self) -> bool {
+        self.open || self.exiting
+    }
+
+    /// Completes an animated exit, transitioning from `Exiting` to `Closed`.
+    pub fn finish_exit(&mut self) {
+        self.exiting = false;
     }
 
     pub fn id(&self) -> &str {
@@ -400,6 +441,7 @@ impl PopupState {
         }
 
         self.open = next;
+        self.exiting = !next && self.animated_exit;
         self.sync_stack(stack);
 
         let restore_focus = !next && self.should_restore_focus(*details.reason());
@@ -611,5 +653,33 @@ mod tests {
             ChangeOptions::with_reason(OpenChangeReason::Select)
         ));
         assert!(!popup.is_open());
+    }
+
+    #[test]
+    fn popup_animated_exit_presence_and_finish_exit() {
+        let mut stack = LayerStack::new();
+        let mut popup = PopupState::new("p-anim").with_animated_exit(true);
+        assert_eq!(popup.presence(), PopupPresence::Closed);
+        assert!(!popup.is_mounted());
+
+        assert!(popup.open(&mut stack, ChangeOptions::default()));
+        assert_eq!(popup.presence(), PopupPresence::Open);
+        assert!(popup.is_mounted());
+
+        assert!(popup.close(&mut stack, ChangeOptions::default()));
+        assert!(!popup.is_open());
+        assert_eq!(popup.presence(), PopupPresence::Exiting);
+        assert!(popup.is_mounted());
+
+        popup.finish_exit();
+        assert_eq!(popup.presence(), PopupPresence::Closed);
+        assert!(!popup.is_mounted());
+
+        // Re-opening cancels any active exit phase cleanly.
+        assert!(popup.open(&mut stack, ChangeOptions::default()));
+        assert!(popup.close(&mut stack, ChangeOptions::default()));
+        assert_eq!(popup.presence(), PopupPresence::Exiting);
+        assert!(popup.open(&mut stack, ChangeOptions::default()));
+        assert_eq!(popup.presence(), PopupPresence::Open);
     }
 }

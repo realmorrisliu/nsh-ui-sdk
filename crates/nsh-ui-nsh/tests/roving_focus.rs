@@ -389,3 +389,51 @@ fn roving_focus_disabled_skip_loop_rtl_activation_and_cleanup_fallback() {
     let t = TRACE.with(|t| t.borrow().clone());
     assert_eq!(t.activated, vec!["c", "a", "v2"]);
 }
+
+#[component]
+fn BindKeysEnabledDemo() -> impl IntoElement {
+    let group = RovingFocus::new(
+        RovingFocusOptions::new()
+            .orientation(RovingOrientation::Horizontal)
+            .looping(true)
+            .activation(RovingActivation::Automatic)
+            .respect_rtl(true)
+            .bind_keys(true),
+    );
+    let r1 = element_ref();
+    let r2 = element_ref();
+    let m1 = group.register(
+        "first",
+        r1,
+        RovingItemOptions::new()
+            .on_activate(|| TRACE.with(|t| t.borrow_mut().activated.push("first".into()))),
+    );
+    let m2 = group.register(
+        "second",
+        r2,
+        RovingItemOptions::new()
+            .on_activate(|| TRACE.with(|t| t.borrow_mut().activated.push("second".into()))),
+    );
+    let g_cmd = group.clone();
+    on_host_event("bk_step", move |data| {
+        if data.as_str() == Some("focus_first") {
+            g_cmd.move_focus(RovingStep::First);
+        }
+    });
+    view().child(m1.bind(view())).child(m2.bind(view()))
+}
+
+#[test]
+fn roving_focus_bind_keys_true_mounts_cleanly_and_handles_navigation() {
+    TRACE.with(|t| *t.borrow_mut() = BehaviorTrace::default());
+    let mut core = test_core();
+    core.mount_root(&Root::new::<BindKeysEnabledDemo>(|| ()));
+    core.commit()
+        .expect("commit with bind_keys(true) must succeed");
+
+    core.host_event("bk_step", &json!("focus_first"));
+    let batch = core.commit().expect("focus_first commit");
+    assert_eq!(focus_command_targets(&batch).len(), 1);
+    let t = TRACE.with(|t| t.borrow().clone());
+    assert_eq!(t.activated, vec!["first"]);
+}

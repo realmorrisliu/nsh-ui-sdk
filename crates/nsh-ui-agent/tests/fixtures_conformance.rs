@@ -674,6 +674,7 @@ fn conformance_ipc_wire_envelopes() {
     // Verify error code round-trips for all canonical codes.
     let canonical = [
         ("not-found", AgentErrorCode::NotFound),
+        ("ambiguous", AgentErrorCode::Ambiguous),
         ("disabled", AgentErrorCode::Disabled),
         ("unsupported-action", AgentErrorCode::UnsupportedAction),
         (
@@ -681,6 +682,11 @@ fn conformance_ipc_wire_envelopes() {
             AgentErrorCode::InvalidOption("cobol".to_string()),
         ),
         ("confirmation-denied", AgentErrorCode::ConfirmationDenied),
+        (
+            "confirmation-required",
+            AgentErrorCode::ConfirmationRequired,
+        ),
+        ("expectation-failed", AgentErrorCode::ExpectationFailed),
         ("denied", AgentErrorCode::Denied),
         ("canceled", AgentErrorCode::Canceled),
         ("did-not-take", AgentErrorCode::DidNotTake),
@@ -691,5 +697,137 @@ fn conformance_ipc_wire_envelopes() {
         assert_eq!(encoded["error"], json!(wire));
         let decoded: AgentStepResult = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded.error, Some(expected));
+    }
+}
+
+#[test]
+fn conformance_act_v03() {
+    let fixture = load_fixture("act-v03.json");
+    let cases = fixture["cases"].as_array().unwrap();
+
+    let registry = AgentRegistry::new();
+    let sync_checked = Arc::new(Mutex::new(false));
+    let sync_r = Arc::clone(&sync_checked);
+    let sync_w = Arc::clone(&sync_checked);
+    let _g1 = registry.register(
+        ComponentDescriptor::new("switch")
+            .id("sync-switch")
+            .label("Enable Sync")
+            .scope(AgentScopeMeta {
+                section: Some("Settings > General".to_string()),
+                ..Default::default()
+            })
+            .state_fn(move || map_of(&[("checked", json!(*sync_r.lock().unwrap()))]))
+            .action("setChecked", move |args| {
+                if let Some(b) = args.first().and_then(Value::as_bool) {
+                    *sync_w.lock().unwrap() = b;
+                }
+                ActionOutcome::Ok
+            }),
+    );
+    let _g2 = registry.register(
+        ComponentDescriptor::new("button")
+            .id("del-row-1")
+            .label("Delete")
+            .scope(AgentScopeMeta {
+                section: Some("Items".to_string()),
+                row: Some("item-1".to_string()),
+                ..Default::default()
+            })
+            .action("press", |_| ActionOutcome::Ok),
+    );
+    let _g3 = registry.register(
+        ComponentDescriptor::new("button")
+            .id("del-row-2")
+            .label("Delete")
+            .scope(AgentScopeMeta {
+                section: Some("Items".to_string()),
+                row: Some("item-2".to_string()),
+                ..Default::default()
+            })
+            .action("press", |_| ActionOutcome::Ok),
+    );
+    let reset_count = Arc::new(Mutex::new(0usize));
+    let reset_w = Arc::clone(&reset_count);
+    let _g4 = registry.register(
+        ComponentDescriptor::new("button")
+            .id("reset-acct")
+            .label("Reset Account")
+            .scope(AgentScopeMeta {
+                confirm: Some("Type RESET to confirm".to_string()),
+                ..Default::default()
+            })
+            .action("press", move |_| {
+                *reset_w.lock().unwrap() += 1;
+                ActionOutcome::Ok
+            }),
+    );
+
+    for case in cases {
+        let id = case["id"].as_str().unwrap();
+        match id {
+            "fail-fast-stops-at-first-failure" => {
+                let steps: Vec<AgentStep> = serde_json::from_value(case["steps"].clone()).unwrap();
+                let res = registry.act_batch(&steps, nsh_ui_agent::ActOptions::default());
+                assert_eq!(serde_json::to_value(&res).unwrap(), case["expected"]);
+                assert!(!*sync_checked.lock().unwrap());
+            }
+            "continue-on-error-runs-remaining-steps" => {
+                let steps: Vec<AgentStep> = serde_json::from_value(case["steps"].clone()).unwrap();
+                let res = registry.act_batch(
+                    &steps,
+                    nsh_ui_agent::ActOptions {
+                        continue_on_error: true,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(serde_json::to_value(&res).unwrap(), case["expected"]);
+                assert!(*sync_checked.lock().unwrap());
+            }
+            "ambiguous-label-and-row-disambiguation" => {
+                let amb: AgentStep = serde_json::from_value(case["ambiguousStep"].clone()).unwrap();
+                let r1 = registry.act(&[amb], None);
+                assert_eq!(r1[0].error, Some(AgentErrorCode::Ambiguous));
+                assert!(r1[0].detail.as_deref().unwrap().contains("row=item-1"));
+
+                let row_step: AgentStep = serde_json::from_value(case["rowStep"].clone()).unwrap();
+                let r2 = registry.act(&[row_step], None);
+                assert!(r2[0].ok);
+                assert_eq!(r2[0].r#ref, case["expectedRowRef"].as_str().unwrap());
+            }
+            "expect-pass-and-fail" => {
+                let pass: AgentStep = serde_json::from_value(case["passStep"].clone()).unwrap();
+                let r1 = registry.act(&[pass], None);
+                assert_eq!(serde_json::to_value(&r1[0]).unwrap(), case["expectedPass"]);
+
+                let fail: AgentStep = serde_json::from_value(case["failStep"].clone()).unwrap();
+                let r2 = registry.act(&[fail], None);
+                assert_eq!(r2[0].error, Some(AgentErrorCode::ExpectationFailed));
+                assert!(
+                    r2[0]
+                        .detail
+                        .as_deref()
+                        .unwrap()
+                        .contains("Expected checked=false")
+                );
+            }
+            "two-phase-confirm-token" => {
+                registry.set_two_phase_confirm(true, std::time::Duration::ZERO);
+                let step: AgentStep = serde_json::from_value(case["step"].clone()).unwrap();
+                let r1 = registry.act(std::slice::from_ref(&step), None);
+                assert_eq!(r1[0].error, Some(AgentErrorCode::ConfirmationRequired));
+                let token = r1[0].confirm_token.clone().expect("confirmToken expected");
+                assert_eq!(*reset_count.lock().unwrap(), 0);
+
+                let r2 = registry.act(&[step.with_confirm_token(token)], None);
+                assert_eq!(
+                    serde_json::to_value(&r2[0]).unwrap(),
+                    case["expectedRetryResult"]
+                );
+                assert_eq!(*reset_count.lock().unwrap(), 1);
+                registry.set_two_phase_confirm(false, std::time::Duration::ZERO);
+            }
+            other => panic!("unhandled act-v03 case: {other}"),
+        }
     }
 }

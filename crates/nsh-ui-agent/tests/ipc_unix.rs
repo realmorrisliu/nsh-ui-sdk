@@ -210,7 +210,12 @@ fn ipc_unix_round_trip_permissions_and_confirm_guardrails() {
     assert!(act_resp.ok);
     assert_eq!(
         act_resp.result.unwrap()["results"][0],
-        json!({ "ok": true, "ref": "c1", "action": "select" })
+        json!({
+            "ok": true,
+            "ref": "c1",
+            "action": "select",
+            "state": { "value": "security" }
+        })
     );
     assert_eq!(*active_tab.lock().unwrap(), "security");
 
@@ -305,7 +310,12 @@ fn ipc_unix_round_trip_permissions_and_confirm_guardrails() {
     assert!(approved.ok);
     assert_eq!(
         approved.result.unwrap()["results"][0],
-        json!({ "ok": true, "ref": "c2", "action": "setChecked" })
+        json!({
+            "ok": true,
+            "ref": "c2",
+            "action": "setChecked",
+            "state": { "checked": true }
+        })
     );
     assert!(*auto_renew.lock().unwrap());
     server_allow.shutdown();
@@ -649,4 +659,73 @@ fn ipc_unix_bind_refuses_active_socket_and_shutdown_closes_open_clients() {
     );
     assert!(!sock_path.exists());
     drop(open_client);
+}
+
+#[test]
+fn ipc_unix_rejects_null_id_invalid_utf8_and_snapshot_limit() {
+    let registry = AgentRegistry::new();
+    let mut guards = Vec::new();
+    for i in 0..105 {
+        guards.push(
+            registry.register(
+                ComponentDescriptor::new("button")
+                    .id(format!("btn-{i}"))
+                    .label(format!("Button {i}")),
+            ),
+        );
+    }
+
+    let sock_path = temp_socket_path("v03-wire");
+    let server = IpcServer::bind(&sock_path, registry.clone()).expect("bind v03 server");
+
+    // 1. Null request id is rejected with `invalid-request`.
+    let mut raw = UnixStream::connect(&sock_path).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    raw.write_all(br#"{"id":null,"method":"ping","params":{}}"#)
+        .unwrap();
+    raw.write_all(b"\n").unwrap();
+    raw.flush().unwrap();
+
+    let mut reader = BufReader::new(raw.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let null_resp: IpcResponse = serde_json::from_str(&line).unwrap();
+    assert!(!null_resp.ok);
+    assert_eq!(null_resp.error.unwrap().code, "invalid-request");
+
+    // 2. Invalid UTF-8 line returns `invalid-json` error response instead of silently dropping.
+    raw.write_all(&[0xff, 0xfe, b'\n']).unwrap();
+    raw.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let utf8_resp: IpcResponse = serde_json::from_str(&line).unwrap();
+    assert!(!utf8_resp.ok);
+    assert_eq!(utf8_resp.error.unwrap().code, "invalid-json");
+
+    drop(reader);
+    drop(raw);
+
+    // 3. Default snapshot caps at 100 and reports `more: 5`; limit=0 returns all 105.
+    let snap_capped = send_request(
+        &sock_path,
+        &IpcRequest::new("s-cap", "snapshot", json!({})),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let res_cap = snap_capped.result.unwrap();
+    assert_eq!(res_cap["components"].as_array().unwrap().len(), 100);
+    assert_eq!(res_cap["more"], json!(5));
+
+    let snap_all = send_request(
+        &sock_path,
+        &IpcRequest::new("s-all", "snapshot", json!({ "limit": 0 })),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let res_all = snap_all.result.unwrap();
+    assert_eq!(res_all["components"].as_array().unwrap().len(), 105);
+    assert!(res_all.get("more").is_none());
+
+    server.shutdown();
+    drop(guards);
 }

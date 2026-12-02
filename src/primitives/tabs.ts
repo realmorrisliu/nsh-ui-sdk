@@ -39,6 +39,7 @@ export interface TabsOptions<T extends string = string> {
     details: ChangeDetails<TabsValueChangeReason>
   ) => void;
   orientation?: RovingOrientation;
+  dir?: "ltr" | "rtl";
   activation?: "automatic" | "manual";
   loop?: boolean;
   accessibilityLabel?: string;
@@ -74,6 +75,7 @@ export const tabs = definePrimitive({
     defaultValue: "string",
     onValueChange: "callback",
     orientation: "string",
+    dir: "string",
     activation: "string",
     loop: "boolean",
     controller: "value",
@@ -125,6 +127,7 @@ export const tabs = definePrimitive({
     const roving = createRovingFocus<TabsState, TabSlotProps>(context, {
       key: "focused",
       orientation: () => context.options().orientation ?? "horizontal",
+      dir: () => context.options().dir ?? "ltr",
       loop: () => context.options().loop ?? true,
       onMove: (key, event) => {
         if ((context.options().activation ?? "automatic") === "automatic") {

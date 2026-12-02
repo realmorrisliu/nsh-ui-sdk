@@ -286,15 +286,13 @@ impl RovingFocus {
                 move |order| {
                     {
                         let mut list = sorted.borrow_mut();
-                        if order.len() == list.len() {
-                            let mut taken: Vec<Option<RovingItem>> =
-                                list.drain(..).map(Some).collect();
-                            list.extend(
-                                order
-                                    .iter()
-                                    .filter_map(|&idx| taken.get_mut(idx).and_then(Option::take)),
-                            );
-                        }
+                        let mut taken: Vec<Option<RovingItem>> = list.drain(..).map(Some).collect();
+                        list.extend(
+                            order
+                                .iter()
+                                .filter_map(|&idx| taken.get_mut(idx).and_then(Option::take)),
+                        );
+                        list.extend(taken.into_iter().flatten());
                     }
                     changed.update(|n| *n += 1);
                 },

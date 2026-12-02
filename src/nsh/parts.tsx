@@ -374,6 +374,13 @@ function createSlotRenderer<
     );
     const unsubSlots = instance.onSlotsChange((changedSlot) => {
       if (changedSlot === slotName) {
+        unsub();
+        unsub = subscribePart(
+          instance.store,
+          part,
+          activeSlotDef().selects,
+          refresh
+        );
         refresh();
       }
     });

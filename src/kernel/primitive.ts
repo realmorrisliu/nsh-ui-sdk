@@ -227,7 +227,12 @@ export function definePrimitive<
       const optionsListeners = new Set<(opts: Options) => void>();
       const destroyCallbacks = new Set<() => void>();
       const attachedFeatures = new Map<string, () => void>();
+      const deferredFeatures: Feature<Options, State, Api, Slots>[] = [];
       const featureNames = new Set<string>();
+      let asleep = Boolean(
+        (initialOptions as { asleep?: boolean }).asleep ?? definition.asleep
+      );
+      let watchAttached = false;
       let destroyed = false;
 
       const scheduleSweep = () => {
@@ -443,6 +448,9 @@ export function definePrimitive<
             notifyRefChange(part.slot, part.key);
             return () => {};
           }
+          if (asleep) {
+            instance.wake();
+          }
           const releaseRefLease = instance.lease(part);
           const slotDef = instanceSlots[part.slot];
           const clean = slotDef?.bind?.(ref, part);
@@ -462,9 +470,37 @@ export function definePrimitive<
           refChangeListeners.add(listener);
           return () => refChangeListeners.delete(listener);
         },
+        isAsleep() {
+          return asleep;
+        },
+        wake() {
+          if (!asleep || destroyed) return;
+          asleep = false;
+          const queued = deferredFeatures.splice(0, deferredFeatures.length);
+          for (const feature of queued) {
+            instance.use(feature);
+          }
+          if (!watchAttached) {
+            watchAttached = true;
+            const stopWatching = watchWhileKept(instance);
+            destroyCallbacks.add(stopWatching);
+          }
+        },
         use(feature) {
           if (destroyed) {
             return () => {};
+          }
+          if (asleep) {
+            if (!deferredFeatures.some((f) => f.name === feature.name)) {
+              deferredFeatures.push(feature);
+            }
+            return () => {
+              const idx = deferredFeatures.indexOf(feature);
+              if (idx >= 0) {
+                deferredFeatures.splice(idx, 1);
+              }
+              attachedFeatures.get(feature.name)?.();
+            };
           }
           const existingDispose = attachedFeatures.get(feature.name);
           if (existingDispose) {
@@ -539,6 +575,7 @@ export function definePrimitive<
             cb();
           }
           destroyCallbacks.clear();
+          deferredFeatures.length = 0;
           attachedFeatures.clear();
           featureNames.clear();
           optionsListeners.clear();
@@ -566,8 +603,11 @@ export function definePrimitive<
         );
       }
 
-      const stopWatching = watchWhileKept(instance);
-      destroyCallbacks.add(stopWatching);
+      if (!asleep) {
+        watchAttached = true;
+        const stopWatching = watchWhileKept(instance);
+        destroyCallbacks.add(stopWatching);
+      }
 
       return instance;
     },

@@ -20,6 +20,7 @@ fn map_of(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
 fn scope_meta_merge_joins_sections_and_chains_reveals() {
     let outer = AgentScopeMeta {
         section: Some("Settings".to_string()),
+        row: None,
         secret: Some(true),
         hidden: None,
         confirm: Some("Outer confirm".to_string()),
@@ -28,6 +29,7 @@ fn scope_meta_merge_joins_sections_and_chains_reveals() {
     };
     let inner = AgentScopeMeta {
         section: Some("Billing".to_string()),
+        row: Some("row-a".to_string()),
         secret: None,
         hidden: Some(false),
         confirm: None,
@@ -158,6 +160,7 @@ fn nested_revealers_expand_outermost_to_innermost_and_cascade_purge() {
     let live_only = registry.snapshot(&AgentSnapshotOptions {
         section: None,
         include_off_page: Some(false),
+        limit: None,
     });
     assert_eq!(live_only.len(), 1);
 
@@ -226,6 +229,7 @@ fn settle_hook_and_within_query_on_offpage_and_idempotent_clear() {
         ActOptions {
             allow: None,
             settle: Some(&settle_cb),
+            ..Default::default()
         },
     );
     assert!(clear_res[0].ok);
@@ -707,4 +711,187 @@ fn did_not_take_checks_exact_mutation_key_and_supports_action_pending() {
         async_res.ok,
         "ActionOutcome::Pending must succeed: {async_res:?}"
     );
+}
+
+#[test]
+fn two_phase_confirm_token_checks_tamper_expiry_mismatch_and_allow_decision() {
+    use nsh_ui_agent::{
+        AllowDecision, ConfirmTokenError, DEFAULT_CONFIRM_TOKEN_TTL, mint_confirm_token_at,
+        verify_confirm_token_at,
+    };
+    use std::time::Duration;
+
+    let registry = AgentRegistry::new();
+    let presses = Arc::new(Mutex::new(0usize));
+    let pw = Arc::clone(&presses);
+    let _btn = registry.register(
+        ComponentDescriptor::new("button")
+            .id("danger-btn")
+            .label("Delete Vault")
+            .scope(AgentScopeMeta {
+                confirm: Some("Delete vault permanently?".to_string()),
+                ..Default::default()
+            })
+            .action("press", move |_| {
+                *pw.lock().unwrap() += 1;
+                ActionOutcome::Ok
+            }),
+    );
+
+    let hook_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hc = Arc::clone(&hook_calls);
+    registry.set_confirm_request_hook(move |req, token| {
+        hc.lock()
+            .unwrap()
+            .push(format!("{}:{}:{token}", req.r#ref, req.action));
+    });
+
+    // 1. RequireConfirmation via allow_decision mints a token and fires hook.
+    let step = AgentStep::new("c1", "press");
+    let decider = |_: &nsh_ui_agent::AgentActionRequest| AllowDecision::RequireConfirmation;
+    let r1 = registry.act_batch(
+        std::slice::from_ref(&step),
+        ActOptions {
+            allow_decision: Some(&decider),
+            ..Default::default()
+        },
+    );
+    assert!(!r1.ok);
+    assert_eq!(r1.stopped_at, Some(0));
+    assert_eq!(
+        r1.results[0].error,
+        Some(AgentErrorCode::ConfirmationRequired)
+    );
+    assert_eq!(
+        r1.results[0].detail.as_deref(),
+        Some("Delete vault permanently?")
+    );
+    let token = r1.results[0].confirm_token.clone().unwrap();
+    assert_eq!(hook_calls.lock().unwrap().len(), 1);
+    assert_eq!(*presses.lock().unwrap(), 0);
+
+    // 2. Malformed or tampered token is rejected.
+    let bad = registry.act(
+        &[step.clone().with_confirm_token("not-a-valid-token")],
+        None,
+    );
+    assert_eq!(bad[0].error, Some(AgentErrorCode::ConfirmationDenied));
+    assert_eq!(
+        bad[0].detail.as_deref(),
+        Some("Malformed confirmation token")
+    );
+
+    let mut tampered = token.clone();
+    let last = tampered.pop().unwrap();
+    tampered.push(if last == '0' { '1' } else { '0' });
+    let bad_mac = registry.act(&[step.clone().with_confirm_token(tampered)], None);
+    assert_eq!(bad_mac[0].error, Some(AgentErrorCode::ConfirmationDenied));
+    assert!(
+        bad_mac[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("does not match")
+    );
+
+    // 3. Valid token under RequireConfirmation executes action; explicit Deny overrides even valid token.
+    let denied_decider = |_: &nsh_ui_agent::AgentActionRequest| AllowDecision::Deny;
+    let r_deny = registry.act_batch(
+        &[step.clone().with_confirm_token(token.clone())],
+        ActOptions {
+            allow_decision: Some(&denied_decider),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        r_deny.results[0].error,
+        Some(AgentErrorCode::ConfirmationDenied)
+    );
+    assert_eq!(*presses.lock().unwrap(), 0);
+
+    let r2 = registry.act_batch(
+        &[step.clone().with_confirm_token(token)],
+        ActOptions {
+            allow_decision: Some(&decider),
+            ..Default::default()
+        },
+    );
+    assert!(r2.ok);
+    assert_eq!(*presses.lock().unwrap(), 1);
+
+    // 4. Deterministic expiry check via mint_confirm_token_at / verify_confirm_token_at.
+    let req = nsh_ui_agent::AgentActionRequest {
+        r#ref: "c1".to_string(),
+        component: "button".to_string(),
+        label: Some("Delete Vault".to_string()),
+        section: None,
+        action: "press".to_string(),
+        args: vec![],
+        confirm: Some("Delete vault permanently?".to_string()),
+    };
+    let tok = mint_confirm_token_at(&req, 1000, Duration::from_secs(5), [1, 2]);
+    assert!(verify_confirm_token_at(&tok, &req, 1004, [1, 2]).is_ok());
+    assert_eq!(
+        verify_confirm_token_at(&tok, &req, 1006, [1, 2]),
+        Err(ConfirmTokenError::Expired)
+    );
+    assert_eq!(DEFAULT_CONFIRM_TOKEN_TTL, Duration::from_secs(60));
+}
+
+#[test]
+fn scale_500_components_snapshot_page_and_appeared_refs() {
+    let registry = AgentRegistry::new();
+    let guards: Vec<_> = (0..500)
+        .map(|i| {
+            registry.register(
+                ComponentDescriptor::new("switch")
+                    .id(format!("scale-sw-{i}"))
+                    .label(format!("Switch {i}"))
+                    .scope(AgentScopeMeta {
+                        section: Some(format!("Group {}", i / 50)),
+                        ..Default::default()
+                    })
+                    .state(map_of(&[("checked", json!(false))])),
+            )
+        })
+        .collect();
+
+    let default_page = registry.snapshot_page(&AgentSnapshotOptions::default());
+    assert_eq!(default_page.components.len(), 100);
+    assert_eq!(default_page.more, Some(400));
+
+    let unlimited = registry.snapshot_page(&AgentSnapshotOptions {
+        limit: Some(0),
+        ..Default::default()
+    });
+    assert_eq!(unlimited.components.len(), 500);
+    assert_eq!(unlimited.more, None);
+
+    // Triggering action that mounts a new control reports `appeared`.
+    let dynamic_guard: Arc<Mutex<Option<nsh_ui_agent::RegistrationGuard>>> =
+        Arc::new(Mutex::new(None));
+    let dg = Arc::clone(&dynamic_guard);
+    let reg_clone = registry.clone();
+    let _launcher = registry.register(
+        ComponentDescriptor::new("button")
+            .id("mount-dynamic")
+            .label("Mount Extra")
+            .action("press", move |_| {
+                let g = reg_clone.register(
+                    ComponentDescriptor::new("button")
+                        .id("dynamic-child")
+                        .label("Dynamic Child"),
+                );
+                *dg.lock().unwrap() = Some(g);
+                ActionOutcome::Ok
+            }),
+    );
+
+    let batch = registry.act_batch(
+        &[AgentStep::new("Mount Extra", "press")],
+        ActOptions::default(),
+    );
+    assert!(batch.ok);
+    assert_eq!(batch.appeared, vec!["c502".to_string()]);
+    drop(guards);
 }

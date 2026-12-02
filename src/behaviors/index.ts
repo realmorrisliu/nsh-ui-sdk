@@ -6,12 +6,14 @@ export {
 } from "./selection";
 export {
   createRovingFocus,
+  type RovingDir,
   type RovingFocus,
   type RovingFocusOptions,
   type RovingOrientation,
 } from "./roving-focus";
 export {
   createTypeahead,
+  isComposingKeyEvent,
   isTypeaheadKey,
   type Typeahead,
   type TypeaheadItem,
@@ -32,12 +34,14 @@ export {
   type PopupBehavior,
   type PopupOpenChangeReason,
   type PopupOptions,
+  type PopupPresence,
   type PopupState,
 } from "./popup";
 export {
   arrayMove,
   computeDragDelta,
   createReorder,
+  dropIndex,
   type DragDeltaOptions,
   type Reorder,
   type ReorderAxis,

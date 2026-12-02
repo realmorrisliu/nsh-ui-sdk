@@ -1,8 +1,10 @@
 import type { KeyEvent, ViewRef } from "nsh";
 import type { BaseSlotProps, Part, PrimitiveContext } from "../kernel/types";
 import { createOrder } from "../nsh/order";
+import { isComposingKeyEvent } from "./typeahead";
 
 export type RovingOrientation = "horizontal" | "vertical" | "both";
+export type RovingDir = "ltr" | "rtl";
 
 export interface RovingFocusOptions<
   State extends object,
@@ -12,6 +14,8 @@ export interface RovingFocusOptions<
   key: keyof State & string;
   /** Which arrow keys navigate between items (default: `"horizontal"`). */
   orientation?: () => RovingOrientation;
+  /** Reading direction (`"ltr"` or `"rtl"`, swaps Left/Right in horizontal orientation). */
+  dir?: () => RovingDir;
   /** Whether arrow navigation wraps from last to first (default: `true`). */
   loop?: () => boolean;
   /** Whether an item is disabled and skipped during navigation. */
@@ -53,6 +57,7 @@ export function createRovingFocus<
   }>();
 
   const orientation = options.orientation ?? (() => "horizontal");
+  const readingDir = options.dir ?? (() => "ltr");
   const loop = options.loop ?? (() => true);
   const isItemDisabled =
     options.disabled ?? ((item) => Boolean(item.props?.disabled));
@@ -130,7 +135,9 @@ export function createRovingFocus<
   };
 
   const onKeyDown = (part: Part<any, any, Props>, event: KeyEvent) => {
+    if (isComposingKeyEvent(event)) return;
     const dir = orientation();
+    const isRtl = readingDir() === "rtl";
     const key = event.key;
     if (key === "Home") {
       move("first", event);
@@ -143,12 +150,12 @@ export function createRovingFocus<
     if (dir === "horizontal" || dir === "both") {
       if (key === "ArrowLeft") {
         setStop(part.key);
-        move("previous", event);
+        move(isRtl ? "next" : "previous", event);
         return;
       }
       if (key === "ArrowRight") {
         setStop(part.key);
-        move("next", event);
+        move(isRtl ? "previous" : "next", event);
         return;
       }
     }

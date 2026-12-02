@@ -1,4 +1,4 @@
-import type { PanActivation, PanEvent } from "nsh";
+import type { Bounds, PanActivation, PanEvent } from "nsh";
 import type { ChangeSource } from "../kernel/details";
 
 /**
@@ -52,6 +52,40 @@ export function computeDragDelta(
   return offset > 0 ? steps : -steps;
 }
 
+/**
+ * Computes the destination slot index for variable-size items along the drag axis
+ * using the pointer offset against each item's current center midpoint.
+ */
+export function dropIndex(
+  pointerOffset: number,
+  itemMidpoints: readonly number[],
+  fromIndex: number
+): number {
+  const n = itemMidpoints.length;
+  if (n === 0 || !Number.isFinite(pointerOffset)) return Math.max(0, fromIndex);
+  const from = Math.max(0, Math.min(n - 1, fromIndex));
+  if (pointerOffset >= itemMidpoints[from]) {
+    let target = from;
+    for (let i = from + 1; i < n; i++) {
+      if (pointerOffset >= itemMidpoints[i]) {
+        target = i;
+      } else {
+        break;
+      }
+    }
+    return target;
+  }
+  let target = from;
+  for (let i = from - 1; i >= 0; i--) {
+    if (pointerOffset <= itemMidpoints[i]) {
+      target = i;
+    } else {
+      break;
+    }
+  }
+  return target;
+}
+
 export interface ReorderDraft {
   activeKey: string;
   fromIndex: number;
@@ -66,6 +100,8 @@ export interface ReorderOptions {
   axis?: ReorderAxis;
   /** Item extent (height for vertical, width for horizontal) in points (default: `44`). */
   itemExtent?: number | (() => number);
+  /** Optional live layout bounds per key for variable-height/width midpoint targeting. */
+  itemBounds?: () => ReadonlyMap<string, Bounds>;
   /** Drag distance threshold in points before moving an item (default: `itemExtent * 0.5`). */
   threshold?: number;
   /** Called during live preview / drafting (or on immediate step). */
@@ -118,6 +154,41 @@ export function createReorder(options: ReorderOptions): Reorder {
   const setDraft = (next: ReorderDraft | null) => {
     currentDraft = next;
     options.onDraft?.(next);
+  };
+
+  const resolveDraftTarget = (translation: { x: number; y: number }): number | null => {
+    if (!currentDraft) return null;
+    const boundsMap = options.itemBounds?.();
+    if (boundsMap && boundsMap.size > 0) {
+      const midpoints: number[] = [];
+      let allPresent = true;
+      for (const k of currentDraft.order) {
+        const b = boundsMap.get(k);
+        if (!b) {
+          allPresent = false;
+          break;
+        }
+        const mid =
+          axis === "horizontal"
+            ? b.origin.x + b.size.width * 0.5
+            : b.origin.y + b.size.height * 0.5;
+        midpoints.push(mid);
+      }
+      if (allPresent && midpoints.length === currentDraft.order.length) {
+        const activeIdx = currentDraft.order.indexOf(currentDraft.activeKey);
+        if (activeIdx >= 0) {
+          const offset = axis === "horizontal" ? translation.x : translation.y;
+          const activeMid = midpoints[activeIdx];
+          return dropIndex(activeMid + offset, midpoints, activeIdx);
+        }
+      }
+    }
+    const delta = computeDragDelta(translation, {
+      axis,
+      itemExtent: readItemExtent(),
+      threshold: options.threshold,
+    });
+    return delta === 0 && !currentDraft ? null : currentDraft.fromIndex + delta;
   };
 
   const reorder: Reorder = {
@@ -231,12 +302,8 @@ export function createReorder(options: ReorderOptions): Reorder {
 
     onPanMove(event) {
       if (!currentDraft) return null;
-      const delta = computeDragDelta(event.translation, {
-        axis,
-        itemExtent: readItemExtent(),
-        threshold: options.threshold,
-      });
-      return reorder.moveTo(currentDraft.fromIndex + delta);
+      const target = resolveDraftTarget(event.translation);
+      return target === null ? currentDraft : reorder.moveTo(target);
     },
 
     onPanEnd(event) {
@@ -245,16 +312,12 @@ export function createReorder(options: ReorderOptions): Reorder {
         reorder.cancel();
         return false;
       }
-      const delta = computeDragDelta(event.translation, {
-        axis,
-        itemExtent: readItemExtent(),
-        threshold: options.threshold,
-      });
-      if (delta === 0) {
+      const target = resolveDraftTarget(event.translation);
+      if (target === null || target === currentDraft.fromIndex) {
         reorder.cancel();
         return false;
       }
-      reorder.moveTo(currentDraft.fromIndex + delta);
+      reorder.moveTo(target);
       return reorder.commit("drag");
     },
 

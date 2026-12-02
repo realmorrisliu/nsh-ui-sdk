@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::guard::AgentActionRequest;
-use crate::registry::{AgentRegistry, ObserveGuard};
+use crate::registry::{ActOptions, AgentRegistry, ObserveGuard};
 use crate::types::{AgentQueryOptions, AgentSnapshotOptions, ObserveOptions};
 pub use crate::wire::{
     ActParams, ActResult, IpcError, IpcEvent, IpcId, IpcRequest, IpcResponse, ObserveResult,
@@ -180,8 +180,8 @@ pub fn dispatch_request(
                     );
                 }
             };
-            let components = registry.snapshot(&params);
-            match serde_json::to_value(SnapshotResult { components }) {
+            let result = registry.snapshot_page(&params);
+            match serde_json::to_value(result) {
                 Ok(val) => IpcResponse::ok(req.id.clone(), val),
                 Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),
             }
@@ -214,8 +214,15 @@ pub fn dispatch_request(
                     );
                 }
             };
-            let results = registry.act(&params.steps, allow);
-            match serde_json::to_value(ActResult { results }) {
+            let act_result = registry.act_batch(
+                &params.steps,
+                ActOptions {
+                    allow,
+                    continue_on_error: params.continue_on_error,
+                    ..Default::default()
+                },
+            );
+            match serde_json::to_value(act_result) {
                 Ok(val) => IpcResponse::ok(req.id.clone(), val),
                 Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),
             }
@@ -811,13 +818,21 @@ impl<W: Write + Send + 'static> IpcSession<W> {
             .and_then(|v| serde_json::from_value::<IpcId>(v.clone()).ok())
             .unwrap_or(IpcId::Null);
 
-        let response = match serde_json::from_value::<IpcRequest>(raw_val) {
-            Ok(req) => self.handle_request(req),
-            Err(err) => IpcResponse::err(
-                req_id,
+        let response = if matches!(req_id, IpcId::Null) {
+            IpcResponse::err(
+                IpcId::Null,
                 "invalid-request",
-                format!("Invalid request envelope: {err}"),
-            ),
+                "Request `id` must be a string or number",
+            )
+        } else {
+            match serde_json::from_value::<IpcRequest>(raw_val) {
+                Ok(req) => self.handle_request(req),
+                Err(err) => IpcResponse::err(
+                    req_id,
+                    "invalid-request",
+                    format!("Invalid request envelope: {err}"),
+                ),
+            }
         };
         self.send_response(&response)?;
         Ok(response)
@@ -911,6 +926,15 @@ impl<W: Write + Send + 'static> IpcSession<W> {
                     {
                         continue;
                     }
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                    let resp = IpcResponse::err(
+                        IpcId::Null,
+                        "invalid-json",
+                        format!("Invalid UTF-8 frame: {err}"),
+                    );
+                    let _ = self.send_response(&resp);
                     break;
                 }
                 Err(err) => return Err(err),
@@ -1009,6 +1033,15 @@ impl IpcClient {
                     }
                     let resp: IpcResponse = serde_json::from_value(val)
                         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                    if resp.id != req.id {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "IPC response id mismatch: expected {:?}, got {:?}",
+                                req.id, resp.id
+                            ),
+                        ));
+                    }
                     return Ok(resp);
                 }
             }
@@ -1029,8 +1062,18 @@ impl IpcClient {
                 io::ErrorKind::InvalidData,
                 "IPC event line exceeded maximum size",
             )),
-            LineRead::Line(line) => serde_json::from_str(&line)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
+            LineRead::Line(line) => {
+                let val: Value = serde_json::from_str(&line)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                if val.get("event").is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Received unexpected non-event frame while reading observe stream",
+                    ));
+                }
+                serde_json::from_value(val)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+            }
         }
     }
 }

@@ -1,0 +1,354 @@
+//! Non-blocking Unix Domain Socket IPC bridge marshaling incoming `nsh-agent/0.3`
+//! requests onto the caller's `nsh-core` reactive runtime thread with timeout cancellation.
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::io;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use nsh_core::prelude::{cleanup, spawn};
+use nsh_ui_agent::ipc::{
+    ActParams, AllowPolicy, IpcRequest, IpcResponse, IpcServer, default_socket_path,
+    dispatch_request,
+};
+use nsh_ui_agent::{ActOptions, AgentActionRequest, AgentRegistry, AllowDecision};
+
+/// Default timeout for waiting on the NSH engine thread to handle a single IPC request.
+pub const DEFAULT_DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Optional granular decision policy for IPC `act` calls (`allow` / `deny` / `require-confirmation`).
+pub type AllowDecisionPolicy = Arc<dyn Fn(&AgentActionRequest) -> AllowDecision + Send + Sync>;
+
+/// Notification hook invoked when a stateless two-phase `confirmToken` is minted over IPC.
+pub type ConfirmRequestHook = Arc<dyn Fn(&AgentActionRequest, &str) + Send + Sync>;
+
+/// Options for binding an [`AgentIpcReceiver`] / [`spawn_agent_ipc`] server.
+#[derive(Default)]
+pub struct AgentIpcOptions {
+    /// Custom Unix socket path (defaults to [`default_socket_path()`]).
+    pub socket_path: Option<PathBuf>,
+    /// Legacy boolean authorization callback (ignored when `allow_decision` is set).
+    pub allow: Option<AllowPolicy>,
+    /// Granular authorization callback supporting `AllowDecision::RequireConfirmation`.
+    pub allow_decision: Option<AllowDecisionPolicy>,
+    /// Request dispatch timeout waiting on the engine thread (defaults to 5s).
+    pub timeout: Option<Duration>,
+    /// Enables stateless two-phase `confirmToken` minting on `confirm`-gated actions.
+    pub two_phase_confirm: bool,
+    /// Optional confirmation token TTL override when `two_phase_confirm` is enabled.
+    pub confirm_token_ttl: Option<Duration>,
+    /// Optional hook invoked whenever a two-phase `confirmToken` is minted.
+    pub confirm_request_hook: Option<ConfirmRequestHook>,
+}
+
+/// Queued IPC request handed from a background socket thread to the NSH engine thread.
+pub struct PendingIpcRequest {
+    request: IpcRequest,
+    reply: mpsc::SyncSender<IpcResponse>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl PendingIpcRequest {
+    /// Returns the underlying JSON-RPC style IPC request.
+    pub fn request(&self) -> &IpcRequest {
+        &self.request
+    }
+
+    /// Returns `true` if the caller timed out or the IPC bridge shut down.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Explicitly marks this pending request as cancelled without executing it.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+struct QueueState {
+    pending: VecDeque<PendingIpcRequest>,
+    waker: Option<Waker>,
+    closed: bool,
+}
+
+/// Thread-safe bridge queue between [`IpcServer`] socket worker threads and the
+/// `nsh-core` reactive runtime thread.
+#[derive(Clone)]
+pub struct AgentIpcQueue {
+    inner: Arc<(Mutex<QueueState>, Condvar)>,
+}
+
+impl Default for AgentIpcQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AgentIpcQueue {
+    /// Creates an empty, open request queue.
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(QueueState {
+                    pending: VecDeque::new(),
+                    waker: None,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    /// Enqueues `request` and waits up to `timeout` for the engine thread to reply.
+    ///
+    /// If `timeout` elapses or the receiver disconnects before processing begins, the
+    /// shared `cancelled` flag on the queued item is set to `true` so timed-out mutations
+    /// are never executed late on the UI thread.
+    pub fn dispatch_blocking(&self, request: IpcRequest, timeout: Duration) -> IpcResponse {
+        let req_id = request.id.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        {
+            let mut state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                return IpcResponse::err(req_id, "closed", "Agent IPC dispatcher closed");
+            }
+            state.pending.push_back(PendingIpcRequest {
+                request,
+                reply: tx,
+                cancelled: Arc::clone(&cancelled),
+            });
+            if let Some(waker) = state.waker.take() {
+                waker.wake();
+            }
+            self.inner.1.notify_one();
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(response) => response,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                cancelled.store(true, Ordering::Release);
+                IpcResponse::err(req_id, "timeout", "Timed out waiting for engine thread")
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                cancelled.store(true, Ordering::Release);
+                IpcResponse::err(req_id, "closed", "Agent IPC dispatcher stopped")
+            }
+        }
+    }
+
+    /// Closes the queue, cancels any queued requests that have not yet run, and wakes waiters.
+    pub fn close(&self) {
+        let mut state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        while let Some(item) = state.pending.pop_front() {
+            item.cancelled.store(true, Ordering::Release);
+        }
+        if let Some(waker) = state.waker.take() {
+            waker.wake();
+        }
+        self.inner.1.notify_all();
+    }
+}
+
+/// Engine-thread receiver paired with an [`IpcServer`] bound via [`start_agent_ipc`].
+pub struct AgentIpcReceiver {
+    queue: AgentIpcQueue,
+    registry: AgentRegistry,
+    allow: Option<AllowPolicy>,
+    allow_decision: Option<AllowDecisionPolicy>,
+}
+
+impl AgentIpcReceiver {
+    /// Async future yielding the next non-cancelled queued request on the engine thread.
+    pub fn next_request(&self) -> impl Future<Output = Option<PendingIpcRequest>> + use<> {
+        NextIpcRequest {
+            queue: self.queue.clone(),
+        }
+    }
+
+    /// Synchronously waits up to `timeout` for one queued request and processes it on the
+    /// current thread (skipping requests already marked `cancelled` due to caller timeout).
+    ///
+    /// Returns `true` if a non-cancelled request was processed.
+    pub fn pump_one(&self, timeout: Duration) -> bool {
+        let pending = {
+            let guard = self.queue.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+            let result = self
+                .queue
+                .inner
+                .1
+                .wait_timeout_while(guard, timeout, |state| {
+                    state.pending.is_empty() && !state.closed
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            let mut state = result.0;
+            loop {
+                let Some(item) = state.pending.pop_front() else {
+                    break None;
+                };
+                if !item.is_cancelled() {
+                    break Some(item);
+                }
+            }
+        };
+        let Some(item) = pending else {
+            return false;
+        };
+        self.handle_pending(item)
+    }
+
+    /// Executes `item` against the [`AgentRegistry`] unless `item.is_cancelled()` is already `true`.
+    ///
+    /// Returns `true` if the request executed, or `false` if skipped because it was cancelled.
+    pub fn handle_pending(&self, item: PendingIpcRequest) -> bool {
+        if item.is_cancelled() {
+            return false;
+        }
+        let response = if item.request.method == "act" && self.allow_decision.is_some() {
+            match serde_json::from_value::<ActParams>(item.request.params.clone()) {
+                Ok(params) => {
+                    let decider_ref = self
+                        .allow_decision
+                        .as_ref()
+                        .map(|cb| cb.as_ref() as &dyn Fn(&AgentActionRequest) -> AllowDecision);
+                    let act_res = self.registry.act_batch(
+                        &params.steps,
+                        ActOptions {
+                            allow_decision: decider_ref,
+                            continue_on_error: params.continue_on_error,
+                            ..Default::default()
+                        },
+                    );
+                    match serde_json::to_value(act_res) {
+                        Ok(val) => IpcResponse::ok(item.request.id.clone(), val),
+                        Err(err) => IpcResponse::err(
+                            item.request.id.clone(),
+                            "internal-error",
+                            err.to_string(),
+                        ),
+                    }
+                }
+                Err(err) => IpcResponse::err(
+                    item.request.id.clone(),
+                    "invalid-request",
+                    format!("Invalid act params: {err}"),
+                ),
+            }
+        } else {
+            let allow_ref = self
+                .allow
+                .as_ref()
+                .map(|cb| cb.as_ref() as &dyn Fn(&AgentActionRequest) -> bool);
+            dispatch_request(&self.registry, &item.request, allow_ref)
+        };
+        let _ = item.reply.send(response);
+        true
+    }
+
+    /// Closes the underlying queue so all waiters unblock and pending timed-out requests abort.
+    pub fn close(&self) {
+        self.queue.close();
+    }
+
+    /// Returns a clone of the shared [`AgentIpcQueue`].
+    pub fn queue(&self) -> AgentIpcQueue {
+        self.queue.clone()
+    }
+}
+
+struct NextIpcRequest {
+    queue: AgentIpcQueue,
+}
+
+impl Future for NextIpcRequest {
+    type Output = Option<PendingIpcRequest>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut state = self.queue.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(item) = state.pending.pop_front() {
+            if !item.is_cancelled() {
+                return Poll::Ready(Some(item));
+            }
+        }
+        if state.closed {
+            return Poll::Ready(None);
+        }
+        state.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+/// Binds a `0o600` Unix domain socket IPC server backed by `registry`,
+/// returning both the [`IpcServer`] and an [`AgentIpcReceiver`] for manual or async pumping.
+pub fn start_agent_ipc(
+    registry: AgentRegistry,
+    options: AgentIpcOptions,
+) -> io::Result<(IpcServer, AgentIpcReceiver)> {
+    let AgentIpcOptions {
+        socket_path,
+        allow,
+        allow_decision,
+        timeout,
+        two_phase_confirm,
+        confirm_token_ttl,
+        confirm_request_hook,
+    } = options;
+
+    if two_phase_confirm || confirm_token_ttl.is_some() {
+        registry.set_two_phase_confirm(two_phase_confirm, confirm_token_ttl.unwrap_or_default());
+    }
+    if let Some(hook) = confirm_request_hook {
+        registry.set_confirm_request_hook(move |req, token| hook(req, token));
+    }
+
+    let path = socket_path.unwrap_or_else(default_socket_path);
+    let wait_timeout = timeout.unwrap_or(DEFAULT_DISPATCH_TIMEOUT);
+    let queue = AgentIpcQueue::new();
+    let dispatch_queue = queue.clone();
+    let server =
+        IpcServer::bind_with_registry_and_dispatcher(path, registry.clone(), move |req| {
+            dispatch_queue.dispatch_blocking(req, wait_timeout)
+        })?;
+    let receiver = AgentIpcReceiver {
+        queue,
+        registry,
+        allow,
+        allow_decision,
+    };
+    Ok((server, receiver))
+}
+
+/// Starts a `0o600` Unix domain socket IPC server on the active NSH `Owner`.
+///
+/// Requests are drained asynchronously on the NSH engine thread via
+/// `nsh_core::prelude::spawn`, and both the server and pending queue are cleanly
+/// torn down when the `Owner` disposes.
+pub fn spawn_agent_ipc(registry: AgentRegistry, options: AgentIpcOptions) -> io::Result<PathBuf> {
+    let resolved_path = options
+        .socket_path
+        .clone()
+        .unwrap_or_else(default_socket_path);
+    let (server, receiver) = start_agent_ipc(
+        registry,
+        AgentIpcOptions {
+            socket_path: Some(resolved_path.clone()),
+            ..options
+        },
+    )?;
+    let close_queue = receiver.queue();
+    spawn(async move {
+        while let Some(item) = receiver.next_request().await {
+            receiver.handle_pending(item);
+        }
+    });
+    cleanup(move || {
+        close_queue.close();
+        drop(server);
+    });
+    Ok(resolved_path)
+}

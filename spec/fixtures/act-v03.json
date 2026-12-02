@@ -1,0 +1,57 @@
+{
+  "schemaVersion": "0.3.0",
+  "name": "act-v03",
+  "description": "nsh-agent/0.3 conformance cases: fail-fast batches, continueOnError, appeared refs, expect assertions, Section > Label + row + ambiguous targeting, and stateless two-phase confirmToken.",
+  "cases": [
+    {
+      "id": "fail-fast-stops-at-first-failure",
+      "continueOnError": false,
+      "steps": [
+        { "ref": "Missing Control", "action": "toggle" },
+        { "ref": "General > Enable Sync", "action": "setChecked", "args": [true] }
+      ],
+      "expected": {
+        "ok": false,
+        "stoppedAt": 0,
+        "results": [
+          { "ok": false, "ref": "Missing Control", "action": "toggle", "error": "not-found" }
+        ]
+      }
+    },
+    {
+      "id": "continue-on-error-runs-remaining-steps",
+      "continueOnError": true,
+      "steps": [
+        { "ref": "Missing Control", "action": "toggle" },
+        { "ref": "General > Enable Sync", "action": "setChecked", "args": [true] }
+      ],
+      "expected": {
+        "ok": false,
+        "results": [
+          { "ok": false, "ref": "Missing Control", "action": "toggle", "error": "not-found" },
+          { "ok": true, "ref": "c1", "action": "setChecked", "state": { "checked": true } }
+        ]
+      }
+    },
+    {
+      "id": "ambiguous-label-and-row-disambiguation",
+      "ambiguousStep": { "ref": "Delete", "action": "press" },
+      "expectedAmbiguousError": "ambiguous",
+      "rowStep": { "ref": "Delete", "row": "item-2", "action": "press" },
+      "expectedRowRef": "c3"
+    },
+    {
+      "id": "expect-pass-and-fail",
+      "passStep": { "ref": "General > Enable Sync", "action": "expect", "args": [{ "checked": true }] },
+      "expectedPass": { "ok": true, "ref": "c1", "action": "expect" },
+      "failStep": { "ref": "General > Enable Sync", "action": "expect", "args": ["checked", false] },
+      "expectedFailError": "expectation-failed"
+    },
+    {
+      "id": "two-phase-confirm-token",
+      "step": { "ref": "Reset Account", "action": "press" },
+      "expectedFirstError": "confirmation-required",
+      "expectedRetryResult": { "ok": true, "ref": "c4", "action": "press" }
+    }
+  ]
+}

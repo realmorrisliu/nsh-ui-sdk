@@ -39,6 +39,9 @@ export interface SearchFieldOptions {
 
 export interface SearchFieldState {
   value: string;
+  placeholder?: string;
+  disabled?: boolean;
+  readonly?: boolean;
 }
 
 /**
@@ -60,10 +63,19 @@ export const searchField = definePrimitive({
   },
   state: (options: SearchFieldOptions): SearchFieldState => ({
     value: options.value ?? options.defaultValue ?? "",
+    placeholder: options.placeholder,
+    disabled: options.disabled,
+    readonly: options.readonly,
   }),
   controlled: ["value"],
-  sync: (options) =>
-    options.value === undefined ? {} : { value: options.value },
+  sync: (options) => {
+    const patch: Partial<SearchFieldState> = {};
+    if (options.value !== undefined) patch.value = options.value;
+    if (options.placeholder !== undefined) patch.placeholder = options.placeholder;
+    if (options.disabled !== undefined) patch.disabled = options.disabled;
+    if (options.readonly !== undefined) patch.readonly = options.readonly;
+    return patch;
+  },
   api: (context) => {
     const change = createChange<
       SearchFieldOptions,
@@ -86,26 +98,36 @@ export const searchField = definePrimitive({
       clear: (opts: ChangeOptions<SearchFieldValueChangeReason> = {}) =>
         setValue("", { reason: opts.reason ?? "clear", ...opts }),
       focus: () => context.ref("input")?.focus(),
-      internal: { recovery },
+      internal: {
+        recovery,
+        options: () => context.options(),
+      },
     };
   },
   slots: (slot) => ({
     root: slot({
       bindings: (_, part) => ({
         role: "search",
-        accessibilityLabel: part.api ? undefined : undefined,
+        accessibilityLabel: part.api.internal.options().accessibilityLabel,
       }),
     }),
     input: slot({
       bindings: (state, part) => ({
         role: "search",
         value: state.value,
-        placeholder: undefined,
+        placeholder: state.placeholder,
+        disabled: state.disabled,
+        readonly: state.readonly,
         onChange: ({ value }) => {
+          if (state.disabled || state.readonly) return;
           part.api.setValue(value, { reason: "input-change" });
         },
         onSubmit: ({ text }) => {
-          part.api.setValue(text, { reason: "input-change" });
+          if (state.disabled) return;
+          if (!state.readonly) {
+            part.api.setValue(text, { reason: "input-change" });
+          }
+          part.api.internal.options().onSubmit?.(text);
         },
       }),
     }),
@@ -113,12 +135,13 @@ export const searchField = definePrimitive({
       present: (state) => state.value !== "",
       state: (state) => ({
         value: state.value,
-        canClear: state.value !== "",
+        canClear: state.value !== "" && !state.disabled && !state.readonly,
       }),
-      bindings: (_, part) => ({
+      bindings: (state, part) => ({
         role: "button",
         accessibilityLabel: "Clear search",
-        focusable: true,
+        focusable: !(state.disabled || state.readonly),
+        disabled: Boolean(state.disabled || state.readonly),
         ...part.api.internal.recovery.bindings(part),
       }),
       press: ({ api }, event) => {
