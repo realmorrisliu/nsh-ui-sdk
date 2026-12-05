@@ -24,6 +24,8 @@ pub mod inline;
 #[cfg(all(feature = "ipc-unix", unix))]
 pub mod ipc;
 pub mod parts;
+pub mod parts_store;
+pub mod revealed;
 pub mod roving;
 pub mod testing;
 pub mod view_ext;
@@ -34,7 +36,7 @@ pub use agent::{
     provide_agent_registry, provide_agent_scope, register_control, register_control_in,
     register_mapped_signal_control, register_mapped_signal_control_in, register_signal_control,
     register_signal_control_in, setter_name_for_key, use_agent_action, use_agent_choice,
-    use_agent_input, use_agent_input_secret, use_agent_registry, use_agent_switch,
+    use_agent_input, use_agent_input_secret, use_agent_registry, use_agent_root, use_agent_switch,
     with_agent_scope,
 };
 #[cfg(feature = "base")]
@@ -63,13 +65,18 @@ pub use inline::{
 pub use ipc::{
     AgentIpcOptions, AgentIpcQueue, AgentIpcReceiver, AllowDecisionPolicy,
     ConfirmRequestHook as IpcConfirmRequestHook, DEFAULT_DISPATCH_TIMEOUT, PendingIpcRequest,
-    spawn_agent_ipc, start_agent_ipc,
+    dispatch_ipc_request, fail_closed_confirm_policy, spawn_agent_ipc, start_agent_ipc,
 };
 pub use parts::{
-    DialogParts, DialogPartsConfig, ListParts, ListPartsConfig, SelectParts, SelectPartsConfig,
-    SwitchParts, SwitchPartsConfig, TabsParts, TabsPartsConfig, use_dialog_parts, use_list_parts,
-    use_select_parts, use_switch_parts, use_tabs_parts,
+    ButtonParts, ButtonPartsConfig, ComboboxParts, ComboboxPartsConfig, DialogParts,
+    DialogPartsConfig, DisclosureParts, DisclosurePartsConfig, InputParts, InputPartsConfig,
+    ListParts, ListPartsConfig, SelectParts, SelectPartsConfig, SwitchParts, SwitchPartsConfig,
+    TabsParts, TabsPartsConfig, use_button_parts, use_combobox_parts, use_dialog_parts,
+    use_disclosure_parts, use_input_parts, use_list_parts, use_select_parts, use_switch_parts,
+    use_tabs_parts,
 };
+pub use parts_store::{use_part, use_part_in};
+pub use revealed::{RevealedScope, use_revealed_scope, use_revealed_scope_unit};
 pub use roving::{
     RovingActivation, RovingFocus, RovingFocusOptions, RovingItemOptions, RovingMember,
     RovingOrientation, RovingStep, provide_roving_focus, use_roving_focus,
@@ -97,9 +104,9 @@ pub use nsh_ui_agent::{
     AllowDecision, ChangeSource as AgentChangeSource, ComponentDescriptor, ConfirmRequestHook,
     ConfirmTokenError, ContextActionHandler, DEFAULT_CONFIRM_TOKEN_TTL, MAX_SNAPSHOT_COMPONENTS,
     ObserveGuard, ObserveOptions, ObservedChange, OffPageDescriptor, PROTOCOL_VERSION, REDACTED,
-    RegistrationGuard, SPEC_VERSION, SnapshotResult, agent_choice, current_change_source,
-    mint_confirm_token, mint_confirm_token_at, resolve_action_synonym, verify_confirm_token,
-    verify_confirm_token_at, with_source as with_agent_source,
+    RegistrationGuard, SPEC_VERSION, SettleGuard, SnapshotResult, agent_choice,
+    current_change_source, mint_confirm_token, mint_confirm_token_at, resolve_action_synonym,
+    verify_confirm_token, verify_confirm_token_at, with_source as with_agent_source,
 };
 pub use nsh_ui_behaviors::{
     ChangeDetails, ChangeOptions, ChangeSource, DismissedLayer, DragDeltaOptions, ExtendOptions,

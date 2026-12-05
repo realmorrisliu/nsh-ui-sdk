@@ -1,7 +1,10 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
 
 use serde_json::Value;
 
@@ -628,10 +631,12 @@ struct ObserveSubscription {
 }
 
 struct RegistryInner {
+    instance_id: u64,
     next_ref_num: u64,
     next_auto_id: u64,
     next_token: u64,
     next_sub_id: u64,
+    next_settle_id: u64,
     commit_seq: u64,
     change_seq: u64,
     live_order: Vec<String>,
@@ -643,6 +648,7 @@ struct RegistryInner {
     last_commit_by_id: HashMap<String, u64>,
     last_change_by_id: HashMap<String, u64>,
     settle_hook: Option<SettleHook>,
+    settle_listeners: Vec<(u64, SettleHook)>,
     two_phase_confirm: bool,
     confirm_token_ttl: Duration,
     confirm_request_hook: Option<ConfirmRequestHook>,
@@ -651,10 +657,12 @@ struct RegistryInner {
 impl RegistryInner {
     fn new() -> Self {
         Self {
+            instance_id: NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
             next_ref_num: 1,
             next_auto_id: 1,
             next_token: 1,
             next_sub_id: 1,
+            next_settle_id: 1,
             commit_seq: 0,
             change_seq: 0,
             live_order: Vec::new(),
@@ -666,6 +674,7 @@ impl RegistryInner {
             last_commit_by_id: HashMap::new(),
             last_change_by_id: HashMap::new(),
             settle_hook: None,
+            settle_listeners: Vec::new(),
             two_phase_confirm: false,
             confirm_token_ttl: DEFAULT_CONFIRM_TOKEN_TTL,
             confirm_request_hook: None,
@@ -874,12 +883,70 @@ impl Drop for ObserveGuard {
     }
 }
 
+/// RAII guard returned by [`AgentRegistry::on_settle`].
+pub struct SettleGuard {
+    registry: AgentRegistry,
+    id: u64,
+    active: bool,
+}
+
+impl SettleGuard {
+    /// Explicitly removes this settle listener immediately.
+    pub fn unsubscribe(mut self) {
+        if self.active {
+            self.active = false;
+            self.registry.remove_settle_listener(self.id);
+        }
+    }
+}
+
+impl Drop for SettleGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.registry.remove_settle_listener(self.id);
+        }
+    }
+}
+
 impl AgentRegistry {
     /// Creates an empty `AgentRegistry`.
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(RegistryInner::new())),
         }
+    }
+
+    /// Returns the process-unique identifier for this registry instance.
+    pub fn instance_id(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .instance_id
+    }
+
+    /// Registers an RAII settle listener invoked after revealer expansion and after
+    /// each action step inside `act()` / `act_batch()`.
+    pub fn on_settle<F>(&self, hook: F) -> SettleGuard
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let id = inner.next_settle_id;
+        inner.next_settle_id += 1;
+        inner.settle_listeners.push((id, Arc::new(hook)));
+        SettleGuard {
+            registry: self.clone(),
+            id,
+            active: true,
+        }
+    }
+
+    fn remove_settle_listener(&self, id: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .settle_listeners
+            .retain(|(entry_id, _)| *entry_id != id);
     }
 
     /// Configures a registry-wide settle hook invoked after revealer expansion and after
@@ -1662,12 +1729,22 @@ impl AgentRegistry {
         if let Some(settle) = options.settle {
             settle();
         }
-        let registry_hook = {
+        let (registry_hook, listeners): (Option<SettleHook>, Vec<SettleHook>) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.settle_hook.clone()
+            (
+                inner.settle_hook.clone(),
+                inner
+                    .settle_listeners
+                    .iter()
+                    .map(|(_, hook)| Arc::clone(hook))
+                    .collect(),
+            )
         };
         if let Some(hook) = registry_hook {
             hook();
+        }
+        for listener in listeners {
+            listener();
         }
     }
 

@@ -20,14 +20,15 @@ use nsh_core::prelude::{
     Signal, element_ref, untracked,
 };
 use nsh_ui_agent::{
-    ActionOutcome, AgentChoice, AgentItem, ChangeSource as AgentChangeSource, ComponentDescriptor,
-    OffPageDescriptor, with_source as with_agent_source,
+    ActionContext, ActionOutcome, AgentChoice, AgentItem, ChangeSource as AgentChangeSource,
+    ComponentDescriptor, OffPageDescriptor, REDACTED, with_source as with_agent_source,
 };
 use serde_json::Value;
 
 use crate::agent::{AgentControlHandle, AgentScope, register_control, with_agent_scope};
 use crate::focus::{FocusScopeHandle, FocusScopeOptions, provide_focus_scope, use_focus_scope};
 use crate::inline::{AgentDisclosureLayerOptions, use_agent_disclosure_layer};
+use crate::parts_store::register_part_handle;
 use crate::roving::{
     RovingActivation, RovingFocus, RovingFocusOptions, RovingItemOptions, RovingOrientation,
     provide_roving_focus,
@@ -45,6 +46,7 @@ type BoolGetter = Arc<dyn Fn() -> bool + Send + Sync>;
 type BoolSetter = Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
 type BoolBeforeHook = Arc<dyn Fn(bool) -> bool + Send + Sync>;
 type ActionRunner = Arc<dyn Fn(&[Value]) -> ActionOutcome + Send + Sync>;
+type ContextActionRunner = Arc<dyn Fn(&ActionContext, &[Value]) -> ActionOutcome + Send + Sync>;
 
 fn outcome_from_result(res: Result<(), String>) -> ActionOutcome {
     match res {
@@ -373,6 +375,7 @@ impl TabsParts {
 
 /// Mounts a [`TabsParts`] controller on the ambient [`AgentRegistry`] and active `Owner`.
 pub fn use_tabs_parts(config: TabsPartsConfig) -> TabsParts {
+    let part_id = config.id.clone();
     let revealer_id = config.id.clone();
     let scope = scope_for(config.section.as_deref(), config.reveal_by.as_ref());
     let items_state = Arc::clone(&config.items);
@@ -439,13 +442,15 @@ pub fn use_tabs_parts(config: TabsPartsConfig) -> TabsParts {
     let roving = RovingFocus::new(config.roving_options);
     provide_roving_focus(roving.clone());
 
-    TabsParts {
+    let parts = TabsParts {
         handle,
         roving,
         orientation: config.roving_options.orientation,
         get: get_val,
         on_select: set_ui,
-    }
+    };
+    register_part_handle(&part_id, parts.clone());
+    parts
 }
 
 // ============================================================================
@@ -464,6 +469,7 @@ pub struct SelectPartsConfig {
     items: ItemsProvider,
     get: StringOptGetter,
     on_select: StringSetter,
+    on_select_args: Option<ContextActionRunner>,
     on_before_set: Option<StringBeforeHook>,
     extra_state_fn: Option<ExtraStateProvider>,
     disabled_fn: Option<BoolPredicate>,
@@ -495,6 +501,7 @@ impl SelectPartsConfig {
             items: Arc::new(move || (*items).clone()),
             get: Arc::new(get),
             on_select: Arc::new(on_select),
+            on_select_args: None,
             on_before_set: None,
             extra_state_fn: None,
             disabled_fn: None,
@@ -596,6 +603,18 @@ impl SelectPartsConfig {
         F: Fn(&str) -> bool + Send + Sync + 'static,
     {
         self.on_before_set = Some(Arc::new(f));
+        self
+    }
+
+    /// Overrides the Agent `setValue` action handler with access to full
+    /// [`ActionContext`] and positional arguments (e.g. extra row/target args
+    /// or `ctx.emit_commit()`), while UI option clicks continue using `on_select`.
+    pub fn on_select_args<F, O>(mut self, f: F) -> Self
+    where
+        F: Fn(&ActionContext, &[Value]) -> O + Send + Sync + 'static,
+        O: Into<ActionOutcome>,
+    {
+        self.on_select_args = Some(Arc::new(move |ctx, args| f(ctx, args).into()));
         self
     }
 
@@ -713,6 +732,7 @@ impl SelectParts {
 
 /// Mounts a [`SelectParts`] controller on the ambient [`AgentRegistry`] and active `Owner`.
 pub fn use_select_parts(config: SelectPartsConfig) -> SelectParts {
+    let part_id = config.id.clone();
     let revealer_id = config.id.clone();
     let scope = scope_for(config.section.as_deref(), config.reveal_by.as_ref());
     let items_state = Arc::clone(&config.items);
@@ -720,6 +740,7 @@ pub fn use_select_parts(config: SelectPartsConfig) -> SelectParts {
     let get_state = Arc::clone(&config.get);
     let get_val = Arc::clone(&config.get);
     let set_act = Arc::clone(&config.on_select);
+    let set_args_act = config.on_select_args.clone();
     let set_ui = Arc::clone(&config.on_select);
     let before_act = config.on_before_set.clone();
     let before_ui = config.on_before_set.clone();
@@ -739,8 +760,34 @@ pub fn use_select_parts(config: SelectPartsConfig) -> SelectParts {
                 let val = get_state().map_or(Value::Null, Value::String);
                 map.insert("value".to_string(), val);
                 map
+            });
+
+        desc = if let Some(args_handler) = set_args_act {
+            desc.action_with_context("setValue", move |ctx, args| {
+                let Some(raw) = args.first().and_then(Value::as_str) else {
+                    return ActionOutcome::Error("expected string option value".to_string());
+                };
+                let resolved = if closed {
+                    let live = items_act();
+                    match validate_closed_item(&live, raw) {
+                        Ok(canonical) => canonical,
+                        Err(err) => return err,
+                    }
+                } else {
+                    raw.to_string()
+                };
+                if let Some(ref hook) = before_act
+                    && !hook(&resolved)
+                {
+                    return ActionOutcome::Canceled;
+                }
+                let mut normalized = Vec::with_capacity(args.len());
+                normalized.push(Value::String(resolved));
+                normalized.extend(args.iter().skip(1).cloned());
+                args_handler(ctx, &normalized)
             })
-            .action("setValue", move |args| {
+        } else {
+            desc.action("setValue", move |args| {
                 let Some(raw) = args.first().and_then(Value::as_str) else {
                     return ActionOutcome::Error("expected string option value".to_string());
                 };
@@ -759,7 +806,8 @@ pub fn use_select_parts(config: SelectPartsConfig) -> SelectParts {
                     return ActionOutcome::Canceled;
                 }
                 outcome_from_result(set_act(&resolved))
-            });
+            })
+        };
 
         if let Some(prompt) = config.confirm {
             desc = desc.confirm(prompt);
@@ -786,14 +834,16 @@ pub fn use_select_parts(config: SelectPartsConfig) -> SelectParts {
     let roving = RovingFocus::new(config.roving_options);
     provide_roving_focus(roving.clone());
 
-    SelectParts {
+    let parts = SelectParts {
         handle,
         roving,
         orientation: config.roving_options.orientation,
         get: get_val,
         on_select: set_ui,
         on_before_set: before_ui,
-    }
+    };
+    register_part_handle(&part_id, parts.clone());
+    parts
 }
 
 // ============================================================================
@@ -965,6 +1015,7 @@ impl SwitchParts {
 
 /// Mounts a [`SwitchParts`] controller on the ambient [`AgentRegistry`] and active `Owner`.
 pub fn use_switch_parts(config: SwitchPartsConfig) -> SwitchParts {
+    let part_id = config.id.clone();
     let scope = scope_for(config.section.as_deref(), config.reveal_by.as_ref());
     let get_state = Arc::clone(&config.get);
     let get_toggle = Arc::clone(&config.get);
@@ -1018,14 +1069,16 @@ pub fn use_switch_parts(config: SwitchPartsConfig) -> SwitchParts {
         register_control(desc)
     });
 
-    SwitchParts {
+    let parts = SwitchParts {
         handle,
         label,
         get: get_ui,
         on_set: set_ui,
         on_before_set: before_ui,
         disabled_fn: disabled_ui,
-    }
+    };
+    register_part_handle(&part_id, parts.clone());
+    parts
 }
 
 // ============================================================================
@@ -1301,8 +1354,8 @@ pub fn use_dialog_parts(config: DialogPartsConfig) -> DialogParts {
         )
     };
 
-    DialogParts {
-        id: config.id,
+    let parts = DialogParts {
+        id: config.id.clone(),
         handle,
         open: config.open,
         on_set_open: config.on_set_open,
@@ -1311,7 +1364,9 @@ pub fn use_dialog_parts(config: DialogPartsConfig) -> DialogParts {
         trap_focus: config.trap_focus,
         restore_focus: config.restore_focus,
         close_on_backdrop: config.close_on_backdrop,
-    }
+    };
+    register_part_handle(&config.id, parts.clone());
+    parts
 }
 
 // ============================================================================
@@ -1541,6 +1596,7 @@ impl ListParts {
 
 /// Mounts a [`ListParts`] controller on the ambient [`AgentRegistry`] and active `Owner`.
 pub fn use_list_parts(config: ListPartsConfig) -> ListParts {
+    let part_id = config.id.clone();
     let scope = scope_for(config.section.as_deref(), config.reveal_by.as_ref());
     let items_state = Arc::clone(&config.items);
     let items_act = Arc::clone(&config.items);
@@ -1621,12 +1677,1411 @@ pub fn use_list_parts(config: ListPartsConfig) -> ListParts {
     let roving = RovingFocus::new(config.roving_options);
     provide_roving_focus(roving.clone());
 
-    ListParts {
+    let parts = ListParts {
         handle,
         roving,
         orientation: config.roving_options.orientation,
         selected_fn: sel_ui,
         on_select: select_ui,
         on_open: on_open_ui,
+    };
+    register_part_handle(&part_id, parts.clone());
+    parts
+}
+
+// ============================================================================
+// 6. InputParts (`use_input_parts`)
+// ============================================================================
+
+/// Configuration for [`use_input_parts`].
+#[derive(Clone)]
+pub struct InputPartsConfig {
+    pub id: String,
+    pub label: String,
+    pub component: String,
+    pub state_key: String,
+    pub secret: bool,
+    pub include_set_value: bool,
+    section: Option<String>,
+    reveal_by: Option<(String, Value)>,
+    get: StringGetter,
+    on_change: StringSetter,
+    on_clear: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+    on_before_set: Option<StringBeforeHook>,
+    extra_state_fn: Option<ExtraStateProvider>,
+    disabled_fn: Option<BoolPredicate>,
+    hidden_fn: Option<BoolPredicate>,
+    actions: Vec<(String, ActionRunner)>,
+}
+
+impl InputPartsConfig {
+    /// Creates an input parts config (`component: "input"`, key `"value"`, `setValue` + `clear`).
+    pub fn new<G, S>(id: impl Into<String>, label: impl Into<String>, get: G, on_change: S) -> Self
+    where
+        G: Fn() -> String + Send + Sync + 'static,
+        S: Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+    {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            component: "input".to_string(),
+            state_key: "value".to_string(),
+            secret: false,
+            include_set_value: true,
+            section: None,
+            reveal_by: None,
+            get: Arc::new(get),
+            on_change: Arc::new(on_change),
+            on_clear: None,
+            on_before_set: None,
+            extra_state_fn: None,
+            disabled_fn: None,
+            hidden_fn: None,
+            actions: Vec::new(),
+        }
     }
+
+    /// Creates a search input parts config (`component: "search-field"`, key `"query"`,
+    /// `setQuery` + `setValue` + `clear`).
+    pub fn search<G, S>(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        get: G,
+        on_change: S,
+    ) -> Self
+    where
+        G: Fn() -> String + Send + Sync + 'static,
+        S: Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+    {
+        Self::new(id, label, get, on_change)
+            .component("search-field")
+            .state_key("query")
+    }
+
+    /// Creates an input parts config backed directly by a reactive `Signal<String>`.
+    pub fn from_signal(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        signal: Signal<String>,
+    ) -> Self {
+        Self::new(
+            id,
+            label,
+            move || untracked(|| signal.try_get()).unwrap_or_default(),
+            move |next| {
+                if signal.try_set(next.to_string()) {
+                    Ok(())
+                } else {
+                    Err("input signal disposed".to_string())
+                }
+            },
+        )
+    }
+
+    pub fn component(mut self, component: impl Into<String>) -> Self {
+        self.component = component.into();
+        self
+    }
+
+    pub fn state_key(mut self, key: impl Into<String>) -> Self {
+        self.state_key = key.into();
+        self
+    }
+
+    pub fn include_set_value(mut self, include: bool) -> Self {
+        self.include_set_value = include;
+        self
+    }
+
+    pub fn secret(mut self, secret: bool) -> Self {
+        self.secret = secret;
+        self
+    }
+
+    pub fn section(mut self, section: impl Into<String>) -> Self {
+        self.section = Some(section.into());
+        self
+    }
+
+    pub fn reveal_by(mut self, revealer: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.reveal_by = Some((revealer.into(), value.into()));
+        self
+    }
+
+    pub fn on_clear<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.on_clear = Some(Arc::new(f));
+        self
+    }
+
+    pub fn on_before_set<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
+        self.on_before_set = Some(Arc::new(f));
+        self
+    }
+
+    pub fn extra_state_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> BTreeMap<String, Value> + Send + Sync + 'static,
+    {
+        self.extra_state_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn disabled_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.disabled_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn hidden_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.hidden_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn action<F, O>(mut self, name: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(&[Value]) -> O + Send + Sync + 'static,
+        O: Into<ActionOutcome>,
+    {
+        self.actions
+            .push((name.into(), Arc::new(move |args| handler(args).into())));
+        self
+    }
+}
+
+/// Composed headless input / search-field controller connecting rendered text
+/// inputs to accessibility props, focus management, and `AgentRegistry`.
+#[derive(Clone)]
+pub struct InputParts {
+    id: String,
+    handle: Option<AgentControlHandle>,
+    state_key: String,
+    secret: bool,
+    label: String,
+    get: StringGetter,
+    on_change: StringSetter,
+    on_clear: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+    on_before_set: Option<StringBeforeHook>,
+    disabled_fn: Option<BoolPredicate>,
+    input_ref: Arc<Mutex<Option<ElementRef>>>,
+}
+
+impl InputParts {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn handle(&self) -> Option<&AgentControlHandle> {
+        self.handle.as_ref()
+    }
+
+    pub fn value(&self) -> String {
+        (self.get)()
+    }
+
+    /// Updates the input value from UI interaction under `ChangeSource::Pointer`.
+    pub fn set_value(&self, next: &str) -> Result<(), String> {
+        if let Some(ref hook) = self.on_before_set
+            && !hook(next)
+        {
+            return Ok(());
+        }
+        let prev = untracked(|| (self.get)());
+        with_agent_source(AgentChangeSource::Pointer, || (self.on_change)(next))?;
+        let after = untracked(|| (self.get)());
+        let (prev_val, next_val) = if self.secret {
+            (
+                Value::String(if prev.is_empty() {
+                    String::new()
+                } else {
+                    REDACTED.to_string()
+                }),
+                Value::String(if after.is_empty() {
+                    String::new()
+                } else {
+                    REDACTED.to_string()
+                }),
+            )
+        } else {
+            (Value::String(prev), Value::String(after))
+        };
+        emit_user_diff(&self.handle, &self.state_key, prev_val, next_val);
+        Ok(())
+    }
+
+    /// Clears the input value from UI interaction under `ChangeSource::Pointer`.
+    pub fn clear(&self) -> Result<(), String> {
+        if let Some(ref clear_fn) = self.on_clear {
+            let prev = untracked(|| (self.get)());
+            with_agent_source(AgentChangeSource::Pointer, || clear_fn())?;
+            let after = untracked(|| (self.get)());
+            let (prev_val, next_val) = if self.secret {
+                (
+                    Value::String(if prev.is_empty() {
+                        String::new()
+                    } else {
+                        REDACTED.to_string()
+                    }),
+                    Value::String(if after.is_empty() {
+                        String::new()
+                    } else {
+                        REDACTED.to_string()
+                    }),
+                )
+            } else {
+                (Value::String(prev), Value::String(after))
+            };
+            emit_user_diff(&self.handle, &self.state_key, prev_val, next_val);
+            Ok(())
+        } else {
+            self.set_value("")
+        }
+    }
+
+    /// Returns the attached [`ElementRef`] for focusing the rendered input.
+    pub fn input_ref(&self) -> ElementRef {
+        lazy_element_ref(&self.input_ref)
+    }
+
+    /// Focuses the bound input element if mounted.
+    pub fn focus(&self) {
+        self.input_ref().focus();
+    }
+
+    /// Attaches accessibility role, label, disabled state, and `element_ref` to an input view.
+    pub fn bind_input<V: Accessible>(&self, view: V) -> V {
+        let disabled_fn = self.disabled_fn.clone();
+        let role = if self.state_key == "query" {
+            AccessibilityRole::Search
+        } else {
+            AccessibilityRole::Textbox
+        };
+        let input_ref = self.input_ref();
+        view.accessible(true)
+            .role(role)
+            .label(SharedString::from(self.label.clone()))
+            .element_ref(&input_ref)
+            .accessibility_state(move || AccessibilityState {
+                disabled: disabled_fn.as_ref().is_some_and(|f| f()),
+                ..Default::default()
+            })
+    }
+
+    /// Attaches a clear trigger button (`Button` role + `on_press` -> `clear()`).
+    pub fn bind_clear_button<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        label: impl Into<SharedString>,
+    ) -> V {
+        let this = self.clone();
+        view.accessible(true)
+            .role(AccessibilityRole::Button)
+            .label(label.into())
+            .on_press(move || {
+                let _ = this.clear();
+            })
+    }
+}
+
+/// Mounts an [`InputParts`] controller on the ambient [`AgentRegistry`] and active `Owner`.
+pub fn use_input_parts(config: InputPartsConfig) -> InputParts {
+    let part_id = config.id.clone();
+    let scope = scope_for(config.section.as_deref(), config.reveal_by.as_ref());
+    let key = config.state_key.clone();
+    let is_query = key == "query";
+    let key_state = key.clone();
+    let get_state = Arc::clone(&config.get);
+    let get_ui = Arc::clone(&config.get);
+    let set_primary = Arc::clone(&config.on_change);
+    let set_secondary = Arc::clone(&config.on_change);
+    let set_ui = Arc::clone(&config.on_change);
+    let clear_cb = config.on_clear.clone();
+    let clear_set = Arc::clone(&config.on_change);
+    let clear_ui = config.on_clear.clone();
+    let before_primary = config.on_before_set.clone();
+    let before_secondary = config.on_before_set.clone();
+    let before_ui = config.on_before_set.clone();
+    let extra_state = config.extra_state_fn.clone();
+    let disabled_ui = config.disabled_fn.clone();
+    let label = config.label.clone();
+    let secret = config.secret;
+
+    let handle = with_agent_scope(scope, || {
+        let mut desc = ComponentDescriptor::new(config.component)
+            .id(config.id)
+            .label(config.label)
+            .secret(secret)
+            .auto_observe(true)
+            .controlled_keys([key.as_str()])
+            .state_fn(move || {
+                let mut map = extra_state.as_ref().map_or_else(BTreeMap::new, |f| f());
+                let raw = get_state();
+                let val = if secret && !raw.is_empty() {
+                    Value::String(REDACTED.to_string())
+                } else {
+                    Value::String(raw)
+                };
+                map.insert(key_state.clone(), val);
+                map
+            });
+
+        let apply_text = move |args: &[Value],
+                               before: &Option<StringBeforeHook>,
+                               setter: &StringSetter|
+              -> ActionOutcome {
+            let Some(next) = args.first().and_then(Value::as_str) else {
+                return ActionOutcome::Error("expected string value".to_string());
+            };
+            if let Some(hook) = before
+                && !hook(next)
+            {
+                return ActionOutcome::Canceled;
+            }
+            outcome_from_result(setter(next))
+        };
+
+        if is_query {
+            desc = desc
+                .action("setQuery", move |args| {
+                    apply_text(args, &before_primary, &set_primary)
+                })
+                .action("clear", move |_| {
+                    if let Some(ref clear_fn) = clear_cb {
+                        outcome_from_result(clear_fn())
+                    } else {
+                        outcome_from_result(clear_set(""))
+                    }
+                });
+            if config.include_set_value {
+                desc = desc.action("setValue", move |args| {
+                    apply_text(args, &before_secondary, &set_secondary)
+                });
+            }
+        } else {
+            desc = desc
+                .action("setValue", move |args| {
+                    apply_text(args, &before_primary, &set_primary)
+                })
+                .action("clear", move |_| {
+                    if let Some(ref clear_fn) = clear_cb {
+                        outcome_from_result(clear_fn())
+                    } else {
+                        outcome_from_result(clear_set(""))
+                    }
+                });
+        }
+
+        if let Some(df) = config.disabled_fn {
+            desc = desc.disabled_fn(move || df());
+        }
+        if let Some(hf) = config.hidden_fn {
+            desc = desc.hidden_fn(move || hf());
+        }
+        for (name, runner) in config.actions {
+            desc = desc.action(name, move |args| runner(args));
+        }
+
+        register_control(desc)
+    });
+
+    let parts = InputParts {
+        id: part_id.clone(),
+        handle,
+        state_key: key,
+        secret,
+        label,
+        get: get_ui,
+        on_change: set_ui,
+        on_clear: clear_ui,
+        on_before_set: before_ui,
+        disabled_fn: disabled_ui,
+        input_ref: Arc::new(Mutex::new(None)),
+    };
+    register_part_handle(&part_id, parts.clone());
+    parts
+}
+
+// ============================================================================
+// 7. ButtonParts (`use_button_parts`)
+// ============================================================================
+
+/// Configuration for [`use_button_parts`].
+#[derive(Clone)]
+pub struct ButtonPartsConfig {
+    pub id: String,
+    pub label: String,
+    pub component: String,
+    pub confirm: Option<String>,
+    pub auto_observe: bool,
+    section: Option<String>,
+    reveal_by: Option<(String, Value)>,
+    on_press: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+    on_press_args: Option<ContextActionRunner>,
+    extra_state_fn: Option<ExtraStateProvider>,
+    disabled_fn: Option<BoolPredicate>,
+    hidden_fn: Option<BoolPredicate>,
+}
+
+impl ButtonPartsConfig {
+    /// Creates a button parts config from an infallible/fallible press closure.
+    pub fn new<F>(id: impl Into<String>, label: impl Into<String>, on_press: F) -> Self
+    where
+        F: Fn() -> Result<(), String> + Send + Sync + 'static,
+    {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            component: "button".to_string(),
+            confirm: None,
+            auto_observe: true,
+            section: None,
+            reveal_by: None,
+            on_press: Some(Arc::new(on_press)),
+            on_press_args: None,
+            extra_state_fn: None,
+            disabled_fn: None,
+            hidden_fn: None,
+        }
+    }
+
+    /// Creates a button parts config whose Agent `"press"` action accepts optional
+    /// arguments and full [`ActionContext`] (e.g. confirm-gated governance actions).
+    pub fn with_args<F, O>(id: impl Into<String>, label: impl Into<String>, on_press: F) -> Self
+    where
+        F: Fn(&ActionContext, &[Value]) -> O + Send + Sync + 'static,
+        O: Into<ActionOutcome>,
+    {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            component: "button".to_string(),
+            confirm: None,
+            auto_observe: true,
+            section: None,
+            reveal_by: None,
+            on_press: None,
+            on_press_args: Some(Arc::new(move |ctx, args| on_press(ctx, args).into())),
+            extra_state_fn: None,
+            disabled_fn: None,
+            hidden_fn: None,
+        }
+    }
+
+    pub fn component(mut self, component: impl Into<String>) -> Self {
+        self.component = component.into();
+        self
+    }
+
+    pub fn confirm(mut self, prompt: impl Into<String>) -> Self {
+        self.confirm = Some(prompt.into());
+        self
+    }
+
+    pub fn auto_observe(mut self, auto_observe: bool) -> Self {
+        self.auto_observe = auto_observe;
+        self
+    }
+
+    pub fn section(mut self, section: impl Into<String>) -> Self {
+        self.section = Some(section.into());
+        self
+    }
+
+    pub fn reveal_by(mut self, revealer: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.reveal_by = Some((revealer.into(), value.into()));
+        self
+    }
+
+    pub fn on_ui_press<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.on_press = Some(Arc::new(f));
+        self
+    }
+
+    pub fn extra_state_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> BTreeMap<String, Value> + Send + Sync + 'static,
+    {
+        self.extra_state_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn disabled_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.disabled_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn hidden_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.hidden_fn = Some(Arc::new(f));
+        self
+    }
+}
+
+/// Composed headless button controller uniting `AccessibilityRole::Button`,
+/// `on_press`, confirmation guardrails, and `AgentRegistry` execution.
+#[derive(Clone)]
+pub struct ButtonParts {
+    id: String,
+    handle: Option<AgentControlHandle>,
+    label: String,
+    on_press: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+    disabled_fn: Option<BoolPredicate>,
+}
+
+impl ButtonParts {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn handle(&self) -> Option<&AgentControlHandle> {
+        self.handle.as_ref()
+    }
+
+    /// Invokes the button from UI interaction under `ChangeSource::Pointer`.
+    pub fn press(&self) -> Result<(), String> {
+        with_agent_source(AgentChangeSource::Pointer, || {
+            if let Some(ref cb) = self.on_press {
+                cb()?;
+            }
+            if let Some(ref h) = self.handle {
+                h.emit_commit();
+            }
+            Ok(())
+        })
+    }
+
+    /// Attaches `Button` role, label, disabled state, and `on_press` onto `view`.
+    pub fn bind_trigger<V: Accessible + Interactive>(&self, view: V) -> V {
+        let disabled_fn = self.disabled_fn.clone();
+        let this = self.clone();
+        view.accessible(true)
+            .role(AccessibilityRole::Button)
+            .label(SharedString::from(self.label.clone()))
+            .accessibility_state(move || AccessibilityState {
+                disabled: disabled_fn.as_ref().is_some_and(|f| f()),
+                ..Default::default()
+            })
+            .on_press(move || {
+                let _ = this.press();
+            })
+    }
+}
+
+/// Mounts a [`ButtonParts`] controller on the ambient [`AgentRegistry`] and active `Owner`.
+pub fn use_button_parts(config: ButtonPartsConfig) -> ButtonParts {
+    let part_id = config.id.clone();
+    let scope = scope_for(config.section.as_deref(), config.reveal_by.as_ref());
+    let extra_state = config.extra_state_fn.clone();
+    let on_press_agent = config.on_press.clone();
+    let on_press_args = config.on_press_args.clone();
+    let on_press_ui = config.on_press;
+    let disabled_ui = config.disabled_fn.clone();
+    let label = config.label.clone();
+
+    let handle = with_agent_scope(scope, || {
+        let mut desc = ComponentDescriptor::new(config.component)
+            .id(config.id)
+            .label(config.label)
+            .auto_observe(config.auto_observe);
+
+        if let Some(es) = extra_state {
+            desc = desc.state_fn(move || es());
+        }
+        desc = if let Some(args_cb) = on_press_args {
+            desc.action_with_context("press", move |ctx, args| args_cb(ctx, args))
+        } else if let Some(press_cb) = on_press_agent {
+            desc.action_with_context("press", move |ctx, _| {
+                let outcome = outcome_from_result(press_cb());
+                if matches!(outcome, ActionOutcome::Ok) {
+                    ctx.emit_commit();
+                }
+                outcome
+            })
+        } else {
+            desc.action_with_context("press", |ctx, _| {
+                ctx.emit_commit();
+                ActionOutcome::Ok
+            })
+        };
+
+        if let Some(prompt) = config.confirm {
+            desc = desc.confirm(prompt);
+        }
+        if let Some(df) = config.disabled_fn {
+            desc = desc.disabled_fn(move || df());
+        }
+        if let Some(hf) = config.hidden_fn {
+            desc = desc.hidden_fn(move || hf());
+        }
+        register_control(desc)
+    });
+
+    let parts = ButtonParts {
+        id: part_id.clone(),
+        handle,
+        label,
+        on_press: on_press_ui,
+        disabled_fn: disabled_ui,
+    };
+    register_part_handle(&part_id, parts.clone());
+    parts
+}
+
+// ============================================================================
+// 8. DisclosureParts (`use_disclosure_parts`)
+// ============================================================================
+
+/// Configuration for [`use_disclosure_parts`].
+#[derive(Clone)]
+pub struct DisclosurePartsConfig {
+    pub id: String,
+    pub label: String,
+    pub component: String,
+    pub reveals: bool,
+    pub controlled: bool,
+    section: Option<String>,
+    reveal_by: Option<(String, Value)>,
+    get: BoolGetter,
+    on_set_open: BoolSetter,
+    on_before_set: Option<BoolBeforeHook>,
+    extra_state_fn: Option<ExtraStateProvider>,
+    disabled_fn: Option<BoolPredicate>,
+    hidden_fn: Option<BoolPredicate>,
+    off_page: Vec<OffPageDescriptor>,
+}
+
+impl DisclosurePartsConfig {
+    /// Creates a disclosure parts config from open getter/setter closures.
+    pub fn new<G, S>(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        get: G,
+        on_open_change: S,
+    ) -> Self
+    where
+        G: Fn() -> bool + Send + Sync + 'static,
+        S: Fn(bool) -> Result<(), String> + Send + Sync + 'static,
+    {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            component: "disclosure".to_string(),
+            reveals: false,
+            controlled: true,
+            section: None,
+            reveal_by: None,
+            get: Arc::new(get),
+            on_set_open: Arc::new(on_open_change),
+            on_before_set: None,
+            extra_state_fn: None,
+            disabled_fn: None,
+            hidden_fn: None,
+            off_page: Vec::new(),
+        }
+    }
+
+    /// Creates a disclosure parts config bound directly to a `Signal<bool>`.
+    pub fn from_signal(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        signal: Signal<bool>,
+    ) -> Self {
+        Self::new(
+            id,
+            label,
+            move || untracked(|| signal.try_get()).unwrap_or(false),
+            move |open| {
+                if signal.try_set(open) {
+                    Ok(())
+                } else {
+                    Err("disclosure signal disposed".to_string())
+                }
+            },
+        )
+    }
+
+    pub fn component(mut self, component: impl Into<String>) -> Self {
+        self.component = component.into();
+        self
+    }
+
+    pub fn reveals(mut self, reveals: bool) -> Self {
+        self.reveals = reveals;
+        self
+    }
+
+    pub fn controlled(mut self, controlled: bool) -> Self {
+        self.controlled = controlled;
+        self
+    }
+
+    pub fn section(mut self, section: impl Into<String>) -> Self {
+        self.section = Some(section.into());
+        self
+    }
+
+    pub fn reveal_by(mut self, revealer: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.reveal_by = Some((revealer.into(), value.into()));
+        self
+    }
+
+    pub fn on_before_set<F>(mut self, f: F) -> Self
+    where
+        F: Fn(bool) -> bool + Send + Sync + 'static,
+    {
+        self.on_before_set = Some(Arc::new(f));
+        self
+    }
+
+    pub fn extra_state_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> BTreeMap<String, Value> + Send + Sync + 'static,
+    {
+        self.extra_state_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn disabled_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.disabled_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn hidden_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.hidden_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn off_page(mut self, off_page: Vec<OffPageDescriptor>) -> Self {
+        self.off_page = off_page;
+        self
+    }
+}
+
+/// Composed headless collapsible/disclosure controller unifying trigger ARIA
+/// (`expanded`), content region linking, `offPage` child declarations, and Agent `setOpen`.
+#[derive(Clone)]
+pub struct DisclosureParts {
+    id: String,
+    handle: Option<AgentControlHandle>,
+    get: BoolGetter,
+    on_set_open: BoolSetter,
+    on_before_set: Option<BoolBeforeHook>,
+    disabled_fn: Option<BoolPredicate>,
+    trigger_ref: Arc<Mutex<Option<ElementRef>>>,
+    content_ref: Arc<Mutex<Option<ElementRef>>>,
+}
+
+impl DisclosureParts {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn handle(&self) -> Option<&AgentControlHandle> {
+        self.handle.as_ref()
+    }
+
+    pub fn is_open(&self) -> bool {
+        (self.get)()
+    }
+
+    /// Sets open state from UI interaction under `ChangeSource::Pointer`.
+    pub fn set_open(&self, next: bool) -> Result<(), String> {
+        if let Some(ref hook) = self.on_before_set
+            && !hook(next)
+        {
+            return Ok(());
+        }
+        let prev = untracked(|| (self.get)());
+        with_agent_source(AgentChangeSource::Pointer, || (self.on_set_open)(next))?;
+        let after = untracked(|| (self.get)());
+        emit_user_diff(&self.handle, "open", Value::Bool(prev), Value::Bool(after));
+        Ok(())
+    }
+
+    pub fn open(&self) -> Result<(), String> {
+        self.set_open(true)
+    }
+
+    pub fn close(&self) -> Result<(), String> {
+        self.set_open(false)
+    }
+
+    pub fn toggle(&self) -> Result<(), String> {
+        self.set_open(!self.is_open())
+    }
+
+    pub fn trigger_ref(&self) -> ElementRef {
+        lazy_element_ref(&self.trigger_ref)
+    }
+
+    pub fn content_ref(&self) -> ElementRef {
+        lazy_element_ref(&self.content_ref)
+    }
+
+    /// Binds a toggle trigger button with `expanded` ARIA state and `accessibility_controls`.
+    pub fn bind_trigger<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        label: impl Into<SharedString>,
+    ) -> V {
+        let get_state = Arc::clone(&self.get);
+        let disabled_fn = self.disabled_fn.clone();
+        let trigger_ref = self.trigger_ref();
+        let content_ref = self.content_ref();
+        let this = self.clone();
+        view.accessible(true)
+            .role(AccessibilityRole::Button)
+            .label(label.into())
+            .element_ref(&trigger_ref)
+            .accessibility_controls(Some(content_ref))
+            .accessibility_state(move || AccessibilityState {
+                disabled: disabled_fn.as_ref().is_some_and(|f| f()),
+                expanded: Some(get_state()),
+                ..Default::default()
+            })
+            .on_press(move || {
+                let _ = this.toggle();
+            })
+    }
+
+    /// Binds the collapsible content region and attaches `content_ref`.
+    pub fn bind_content<V: Accessible>(&self, view: V) -> V {
+        let content_ref = self.content_ref();
+        view.accessible(true)
+            .role(AccessibilityRole::Region)
+            .element_ref(&content_ref)
+    }
+}
+
+/// Mounts a [`DisclosureParts`] controller on the ambient [`AgentRegistry`] and active `Owner`.
+pub fn use_disclosure_parts(config: DisclosurePartsConfig) -> DisclosureParts {
+    let part_id = config.id.clone();
+    let revealer_id = config.id.clone();
+    let scope = scope_for(config.section.as_deref(), config.reveal_by.as_ref());
+    let get_state = Arc::clone(&config.get);
+    let get_ui = Arc::clone(&config.get);
+    let set_act = Arc::clone(&config.on_set_open);
+    let set_ui = Arc::clone(&config.on_set_open);
+    let before_act = config.on_before_set.clone();
+    let before_ui = config.on_before_set.clone();
+    let extra_state = config.extra_state_fn.clone();
+    let disabled_ui = config.disabled_fn.clone();
+    let reveals = config.reveals || !config.off_page.is_empty();
+
+    let handle = with_agent_scope(scope, || {
+        let mut desc = ComponentDescriptor::new(config.component)
+            .id(config.id)
+            .label(config.label)
+            .reveals(reveals)
+            .auto_observe(true)
+            .state_fn(move || {
+                let mut map = extra_state.as_ref().map_or_else(BTreeMap::new, |f| f());
+                map.insert("open".to_string(), Value::Bool(get_state()));
+                map
+            })
+            .action("setOpen", move |args| {
+                let Some(open) = args.first().and_then(Value::as_bool) else {
+                    return ActionOutcome::Error("expected boolean open state".to_string());
+                };
+                if let Some(ref hook) = before_act
+                    && !hook(open)
+                {
+                    return ActionOutcome::Canceled;
+                }
+                outcome_from_result(set_act(open))
+            });
+
+        if config.controlled {
+            desc = desc.controlled_keys(["open"]);
+        }
+        if let Some(df) = config.disabled_fn {
+            desc = desc.disabled_fn(move || df());
+        }
+        if let Some(hf) = config.hidden_fn {
+            desc = desc.hidden_fn(move || hf());
+        }
+
+        let h = register_control(desc);
+        for mut stub in config.off_page {
+            if stub.scope.reveal.is_none() {
+                stub = stub.reveal_by(revealer_id.clone(), true);
+            }
+            let _ = crate::agent::declare_agent_off_page(stub);
+        }
+        h
+    });
+
+    let parts = DisclosureParts {
+        id: part_id.clone(),
+        handle,
+        get: get_ui,
+        on_set_open: set_ui,
+        on_before_set: before_ui,
+        disabled_fn: disabled_ui,
+        trigger_ref: Arc::new(Mutex::new(None)),
+        content_ref: Arc::new(Mutex::new(None)),
+    };
+    register_part_handle(&part_id, parts.clone());
+    parts
+}
+
+// ============================================================================
+// 9. ComboboxParts (`use_combobox_parts`)
+// ============================================================================
+
+/// Configuration for [`use_combobox_parts`].
+#[derive(Clone)]
+pub struct ComboboxPartsConfig {
+    pub id: String,
+    pub label: String,
+    pub closed: bool,
+    pub reveals: bool,
+    pub confirm: Option<String>,
+    section: Option<String>,
+    reveal_by: Option<(String, Value)>,
+    items: ItemsProvider,
+    get: StringOptGetter,
+    on_select: StringSetter,
+    open_fn: Option<BoolGetter>,
+    on_open_change: Option<BoolSetter>,
+    query_fn: Option<StringGetter>,
+    on_query_change: Option<StringSetter>,
+    extra_state_fn: Option<ExtraStateProvider>,
+    disabled_fn: Option<BoolPredicate>,
+    hidden_fn: Option<BoolPredicate>,
+    off_page: Vec<(Value, OffPageDescriptor)>,
+    pub roving_options: RovingFocusOptions,
+}
+
+impl ComboboxPartsConfig {
+    /// Creates a combobox parts config (default `closed: false`).
+    pub fn new<G, S>(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        items: Vec<AgentItem>,
+        get: G,
+        on_select: S,
+    ) -> Self
+    where
+        G: Fn() -> Option<String> + Send + Sync + 'static,
+        S: Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+    {
+        let items = Arc::new(items);
+        Self {
+            id: id.into(),
+            label: label.into(),
+            closed: false,
+            reveals: false,
+            confirm: None,
+            section: None,
+            reveal_by: None,
+            items: Arc::new(move || (*items).clone()),
+            get: Arc::new(get),
+            on_select: Arc::new(on_select),
+            open_fn: None,
+            on_open_change: None,
+            query_fn: None,
+            on_query_change: None,
+            extra_state_fn: None,
+            disabled_fn: None,
+            hidden_fn: None,
+            off_page: Vec::new(),
+            roving_options: RovingFocusOptions::new()
+                .orientation(RovingOrientation::Vertical)
+                .looping(true)
+                .activation(RovingActivation::Manual),
+        }
+    }
+
+    pub fn section(mut self, section: impl Into<String>) -> Self {
+        self.section = Some(section.into());
+        self
+    }
+
+    pub fn reveal_by(mut self, revealer: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.reveal_by = Some((revealer.into(), value.into()));
+        self
+    }
+
+    pub fn closed(mut self, closed: bool) -> Self {
+        self.closed = closed;
+        self
+    }
+
+    pub fn reveals(mut self, reveals: bool) -> Self {
+        self.reveals = reveals;
+        self
+    }
+
+    pub fn confirm(mut self, prompt: impl Into<String>) -> Self {
+        self.confirm = Some(prompt.into());
+        self
+    }
+
+    pub fn items_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Vec<AgentItem> + Send + Sync + 'static,
+    {
+        self.items = Arc::new(f);
+        self
+    }
+
+    pub fn open_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.open_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn on_open_change<F>(mut self, f: F) -> Self
+    where
+        F: Fn(bool) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.on_open_change = Some(Arc::new(f));
+        self
+    }
+
+    pub fn query_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> String + Send + Sync + 'static,
+    {
+        self.query_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn on_query_change<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.on_query_change = Some(Arc::new(f));
+        self
+    }
+
+    pub fn extra_state_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> BTreeMap<String, Value> + Send + Sync + 'static,
+    {
+        self.extra_state_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn disabled_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.disabled_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn hidden_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.hidden_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn off_page_for(mut self, value: impl Into<Value>, desc: OffPageDescriptor) -> Self {
+        self.off_page.push((value.into(), desc));
+        self
+    }
+
+    pub fn orientation(mut self, orientation: RovingOrientation) -> Self {
+        self.roving_options = self.roving_options.orientation(orientation);
+        self
+    }
+}
+
+/// Composed headless combobox controller binding trigger, listbox, and options to
+/// `RovingFocus`, accessibility props, optional `open`/`query` states, and `AgentRegistry`.
+#[derive(Clone)]
+pub struct ComboboxParts {
+    id: String,
+    handle: Option<AgentControlHandle>,
+    roving: RovingFocus,
+    orientation: RovingOrientation,
+    label: String,
+    get: StringOptGetter,
+    on_select: StringSetter,
+    open_fn: Option<BoolGetter>,
+    on_open_change: Option<BoolSetter>,
+    trigger_ref: Arc<Mutex<Option<ElementRef>>>,
+    list_ref: Arc<Mutex<Option<ElementRef>>>,
+}
+
+impl ComboboxParts {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn handle(&self) -> Option<&AgentControlHandle> {
+        self.handle.as_ref()
+    }
+
+    pub fn roving(&self) -> &RovingFocus {
+        &self.roving
+    }
+
+    pub fn value(&self) -> Option<String> {
+        (self.get)()
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open_fn.as_ref().is_some_and(|f| f())
+    }
+
+    /// Selects a combobox item from UI interaction under `ChangeSource::Pointer`.
+    pub fn select(&self, key: &str) -> Result<(), String> {
+        let prev = untracked(|| (self.get)()).map_or(Value::Null, Value::String);
+        with_agent_source(AgentChangeSource::Pointer, || (self.on_select)(key))?;
+        let next = untracked(|| (self.get)()).map_or(Value::Null, Value::String);
+        emit_user_diff(&self.handle, "value", prev, next);
+        Ok(())
+    }
+
+    /// Opens or closes the combobox popup from UI interaction under `ChangeSource::Pointer`.
+    pub fn set_open(&self, open: bool) -> Result<(), String> {
+        let Some(ref on_open) = self.on_open_change else {
+            return Ok(());
+        };
+        let prev = self.open_fn.as_ref().is_some_and(|f| f());
+        with_agent_source(AgentChangeSource::Pointer, || on_open(open))?;
+        let next = self.open_fn.as_ref().is_some_and(|f| f());
+        emit_user_diff(&self.handle, "open", Value::Bool(prev), Value::Bool(next));
+        Ok(())
+    }
+
+    pub fn toggle_open(&self) -> Result<(), String> {
+        self.set_open(!self.is_open())
+    }
+
+    pub fn trigger_ref(&self) -> ElementRef {
+        lazy_element_ref(&self.trigger_ref)
+    }
+
+    pub fn list_ref(&self) -> ElementRef {
+        lazy_element_ref(&self.list_ref)
+    }
+
+    /// Binds the combobox trigger (`Combobox` role, `has_popup`, `expanded`, `controls`).
+    pub fn bind_trigger<V: Accessible + Interactive>(&self, view: V) -> V {
+        let open_fn = self.open_fn.clone();
+        let trigger_ref = self.trigger_ref();
+        let list_ref = self.list_ref();
+        let this = self.clone();
+        view.accessible(true)
+            .role(AccessibilityRole::Combobox)
+            .label(SharedString::from(self.label.clone()))
+            .element_ref(&trigger_ref)
+            .accessibility_controls(Some(list_ref))
+            .accessibility_state(move || AccessibilityState {
+                has_popup: true,
+                expanded: open_fn.as_ref().map(|f| f()),
+                ..Default::default()
+            })
+            .on_press(move || {
+                let _ = this.toggle_open();
+            })
+    }
+
+    /// Binds the listbox container (`Listbox` role, orientation, `list_ref`).
+    pub fn bind_list<V: Accessible>(&self, view: V) -> V {
+        let list_ref = self.list_ref();
+        view.accessible(true)
+            .role(AccessibilityRole::Listbox)
+            .element_ref(&list_ref)
+            .accessibility_orientation(axis_for_orientation(self.orientation))
+    }
+
+    /// Binds an option item inside the combobox listbox.
+    pub fn bind_option<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        key: impl Into<String>,
+        label: impl Into<SharedString>,
+    ) -> V {
+        let key = key.into();
+        let label = label.into();
+        let node = element_ref();
+        let get_state = Arc::clone(&self.get);
+        let key_state = key.clone();
+        let get_current = Arc::clone(&self.get);
+        let key_current = key.clone();
+        let this_press = self.clone();
+        let key_press = key.clone();
+
+        let member = self.roving.register(
+            key,
+            node,
+            RovingItemOptions::new()
+                .current(move || get_current().as_deref() == Some(&key_current)),
+        );
+
+        let bound = view
+            .accessible(true)
+            .role(AccessibilityRole::Option)
+            .label(label)
+            .accessibility_state(move || AccessibilityState {
+                selected: get_state().as_deref() == Some(&key_state),
+                ..Default::default()
+            })
+            .on_press(move || {
+                let _ = this_press.select(&key_press);
+            });
+
+        member.bind(bound)
+    }
+}
+
+/// Mounts a [`ComboboxParts`] controller on the ambient [`AgentRegistry`] and active `Owner`.
+pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
+    let part_id = config.id.clone();
+    let revealer_id = config.id.clone();
+    let scope = scope_for(config.section.as_deref(), config.reveal_by.as_ref());
+    let items_state = Arc::clone(&config.items);
+    let items_act = Arc::clone(&config.items);
+    let get_state = Arc::clone(&config.get);
+    let get_ui = Arc::clone(&config.get);
+    let select_act = Arc::clone(&config.on_select);
+    let select_ui = Arc::clone(&config.on_select);
+    let open_state = config.open_fn.clone();
+    let open_ui = config.open_fn.clone();
+    let open_cb_act = config.on_open_change.clone();
+    let open_cb_ui = config.on_open_change.clone();
+    let query_state = config.query_fn.clone();
+    let query_act = config.on_query_change.clone();
+    let extra_state = config.extra_state_fn.clone();
+    let closed = config.closed;
+    let label = config.label.clone();
+
+    let handle = with_agent_scope(scope, || {
+        let mut controlled = vec!["value"];
+        if open_state.is_some() {
+            controlled.push("open");
+        }
+        if query_state.is_some() {
+            controlled.push("query");
+        }
+
+        let mut desc = ComponentDescriptor::new("combobox")
+            .id(config.id)
+            .label(config.label)
+            .closed(closed)
+            .reveals(config.reveals)
+            .auto_observe(true)
+            .controlled_keys(controlled)
+            .items_fn(move || items_state())
+            .state_fn(move || {
+                let mut map = extra_state.as_ref().map_or_else(BTreeMap::new, |f| f());
+                let val = get_state().map_or_else(|| Value::String(String::new()), Value::String);
+                map.insert("value".to_string(), val);
+                if let Some(ref of) = open_state {
+                    map.insert("open".to_string(), Value::Bool(of()));
+                }
+                if let Some(ref qf) = query_state {
+                    map.insert("query".to_string(), Value::String(qf()));
+                }
+                map
+            })
+            .action("setValue", move |args| {
+                let Some(raw) = args.first().and_then(Value::as_str) else {
+                    return ActionOutcome::Error("expected string combobox value".to_string());
+                };
+                let resolved = if closed {
+                    let live = items_act();
+                    match validate_closed_item(&live, raw) {
+                        Ok(canonical) => canonical,
+                        Err(err) => return err,
+                    }
+                } else {
+                    raw.to_string()
+                };
+                outcome_from_result(select_act(&resolved))
+            });
+
+        if let Some(open_cb) = open_cb_act {
+            desc = desc.action("setOpen", move |args| {
+                let Some(open) = args.first().and_then(Value::as_bool) else {
+                    return ActionOutcome::Error("expected boolean open state".to_string());
+                };
+                outcome_from_result(open_cb(open))
+            });
+        }
+        if let Some(q_cb) = query_act {
+            let q_clear = Arc::clone(&q_cb);
+            desc = desc
+                .action("setQuery", move |args| {
+                    let Some(q) = args.first().and_then(Value::as_str) else {
+                        return ActionOutcome::Error("expected string query".to_string());
+                    };
+                    outcome_from_result(q_cb(q))
+                })
+                .action("clear", move |_| outcome_from_result(q_clear("")));
+        }
+
+        if let Some(prompt) = config.confirm {
+            desc = desc.confirm(prompt);
+        }
+        if let Some(df) = config.disabled_fn {
+            desc = desc.disabled_fn(move || df());
+        }
+        if let Some(hf) = config.hidden_fn {
+            desc = desc.hidden_fn(move || hf());
+        }
+
+        let h = register_control(desc);
+        for (value, stub) in config.off_page {
+            with_agent_scope(
+                AgentScope::new().reveal_by(revealer_id.clone(), value),
+                || {
+                    let _ = crate::agent::declare_agent_off_page(stub);
+                },
+            );
+        }
+        h
+    });
+
+    let roving = RovingFocus::new(config.roving_options);
+    provide_roving_focus(roving.clone());
+
+    let parts = ComboboxParts {
+        id: part_id.clone(),
+        handle,
+        roving,
+        orientation: config.roving_options.orientation,
+        label,
+        get: get_ui,
+        on_select: select_ui,
+        open_fn: open_ui,
+        on_open_change: open_cb_ui,
+        trigger_ref: Arc::new(Mutex::new(None)),
+        list_ref: Arc::new(Mutex::new(None)),
+    };
+    register_part_handle(&part_id, parts.clone());
+    parts
 }

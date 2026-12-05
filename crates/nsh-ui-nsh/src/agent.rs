@@ -114,6 +114,20 @@ pub fn use_agent_registry() -> Option<AgentRegistry> {
     use_context::<AgentRegistry>()
 }
 
+/// Ensures an ambient [`AgentRegistry`] and [`crate::AgentLayerStack`] exist on
+/// the current root owner, reusing an already-provided registry (e.g. inside
+/// [`AgentCoreHarness`](crate::AgentCoreHarness)) or creating and providing a
+/// fresh [`AgentRegistry::new()`].
+pub fn use_agent_root() -> AgentRegistry {
+    let registry = use_agent_registry().unwrap_or_else(|| {
+        let fresh = AgentRegistry::new();
+        provide_agent_registry(fresh.clone());
+        fresh
+    });
+    let _ = crate::behaviors::provide_layer_stack();
+    registry
+}
+
 /// Returns the effective [`AgentScopeMeta`] inherited at the current owner.
 pub fn current_agent_scope() -> AgentScopeMeta {
     use_context::<AgentScopeMeta>().unwrap_or_default()

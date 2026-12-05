@@ -5,6 +5,13 @@
 //! disclosure, cold-start `offPage` stubs, LIFO Escape/backdrop layer stack
 //! coordination, and declarative [`FocusScopeHandle`](crate::FocusScopeHandle)
 //! focus trapping in a single call.
+//!
+//! For new code, prefer the composable headless parts in [`crate::parts`]
+//! (`use_tabs_parts`, `use_select_parts`, `use_switch_parts`, `use_dialog_parts`,
+//! `use_list_parts`, `use_input_parts`, `use_button_parts`, `use_disclosure_parts`,
+//! `use_combobox_parts`) paired with [`crate::use_part`] and
+//! [`crate::use_revealed_scope`], which bind UI events and Agent semantics from a
+//! single controller.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

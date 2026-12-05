@@ -2403,3 +2403,247 @@ fn testing_harness_with_setup_flushes_effects_synchronously_for_parts_reveal() {
         },
     );
 }
+
+#[test]
+fn v08_new_parts_core_harness_covers_input_button_disclosure_combobox_with_parity() {
+    use nsh_core::prelude::{Interactive, ParentElement, untracked, view};
+    use nsh_ui_nsh::{
+        AgentCoreHarness, AgentItem, AgentStep, ButtonParts, ButtonPartsConfig, ComboboxParts,
+        ComboboxPartsConfig, DisclosureParts, DisclosurePartsConfig, InputParts, InputPartsConfig,
+        assert_confirm_token_guardrail, assert_parts_parity, use_button_parts, use_combobox_parts,
+        use_disclosure_parts, use_input_parts, use_part, use_part_in,
+    };
+
+    struct V08PartsState {
+        input: InputParts,
+        query_sig: nsh_core::prelude::Signal<String>,
+        button: ButtonParts,
+        presses: Arc<std::sync::atomic::AtomicUsize>,
+        disclosure: DisclosureParts,
+        disclosure_sig: nsh_core::prelude::Signal<bool>,
+        combobox: ComboboxParts,
+        combo_sig: nsh_core::prelude::Signal<String>,
+    }
+
+    let (mut harness, state) = AgentCoreHarness::mount_with(|| {
+        let query_sig = signal(String::new());
+        let input = use_input_parts(
+            InputPartsConfig::search(
+                "v08.search",
+                "Universe Search",
+                move || untracked(|| query_sig.try_get()).unwrap_or_default(),
+                move |next| {
+                    query_sig.set(next.to_string());
+                    Ok(())
+                },
+            )
+            .section("Workspace"),
+        );
+
+        let presses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let presses_w = Arc::clone(&presses);
+        let button = use_button_parts(
+            ButtonPartsConfig::new("v08.action", "Apply Reset", move || {
+                presses_w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .confirm("Confirm reset?")
+            .section("Settings"),
+        );
+
+        let disclosure_sig = signal(false);
+        let disclosure = use_disclosure_parts(
+            DisclosurePartsConfig::from_signal("v08.sidebar", "Sidebar", disclosure_sig)
+                .section("Workspace"),
+        );
+
+        let combo_sig = signal("portfolio".to_string());
+        let combo_open = signal(false);
+        let combobox = use_combobox_parts(
+            ComboboxPartsConfig::new(
+                "v08.scope",
+                "Context Scope",
+                vec![
+                    AgentItem::new("portfolio", "Portfolio"),
+                    AgentItem::new("briefing", "Briefing"),
+                ],
+                move || Some(untracked(|| combo_sig.try_get()).unwrap_or_default()),
+                move |next| {
+                    combo_sig.set(next.to_string());
+                    Ok(())
+                },
+            )
+            .open_fn(move || untracked(|| combo_open.try_get()).unwrap_or(false))
+            .on_open_change(move |next| {
+                combo_open.set(next);
+                Ok(())
+            })
+            .section("Alan"),
+        );
+
+        // Ambient `use_part` lookup resolves the live Parts controllers without a custom context.
+        assert!(use_part::<InputParts>("v08.search").is_some());
+        assert!(use_part::<ButtonParts>("v08.action").is_some());
+        assert!(use_part::<DisclosureParts>("v08.sidebar").is_some());
+        assert!(use_part::<ComboboxParts>("v08.scope").is_some());
+
+        let root = view()
+            .child(input.bind_input(view()))
+            .child(input.bind_clear_button(view(), "Clear"))
+            .child(button.bind_trigger(view().on_press(|| {})))
+            .child(disclosure.bind_trigger(view(), "Toggle Sidebar"))
+            .child(disclosure.bind_content(view()))
+            .child(combobox.bind_trigger(view()))
+            .child(
+                combobox
+                    .bind_list(view())
+                    .child(combobox.bind_option(view(), "portfolio", "Portfolio"))
+                    .child(combobox.bind_option(view(), "briefing", "Briefing")),
+            );
+
+        (
+            root,
+            V08PartsState {
+                input,
+                query_sig,
+                button,
+                presses,
+                disclosure,
+                disclosure_sig,
+                combobox,
+                combo_sig,
+            },
+        )
+    });
+
+    assert!(use_part_in::<InputParts>(harness.registry(), "v08.search").is_some());
+    assert!(use_part_in::<ComboboxParts>(harness.registry(), "v08.scope").is_some());
+
+    harness.with_agent(move |registry| {
+        assert_parts_parity(
+            registry,
+            "v08.search",
+            "query",
+            || {
+                state.input.set_value("berkshire").expect("ui set_value");
+            },
+            json!("berkshire"),
+            AgentStep::new("v08.search", "setQuery").with_arg(json!("costco")),
+            json!("costco"),
+        );
+        assert_eq!(state.query_sig.get_untracked(), "costco");
+
+        state.input.clear().expect("ui clear");
+        assert_eq!(state.query_sig.get_untracked(), "");
+
+        assert_parts_parity(
+            registry,
+            "v08.sidebar",
+            "open",
+            || {
+                state.disclosure.toggle().expect("ui disclosure toggle");
+            },
+            json!(true),
+            AgentStep::new("v08.sidebar", "close"),
+            json!(false),
+        );
+        assert!(!state.disclosure_sig.get_untracked());
+
+        assert_parts_parity(
+            registry,
+            "v08.scope",
+            "value",
+            || {
+                state
+                    .combobox
+                    .select("briefing")
+                    .expect("ui combobox select");
+            },
+            json!("briefing"),
+            AgentStep::new("v08.scope", "setValue").with_arg(json!("company:AAPL")),
+            json!("company:AAPL"),
+        );
+        assert_eq!(state.combo_sig.get_untracked(), "company:AAPL");
+
+        state.button.press().expect("ui press");
+        assert_eq!(state.presses.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        assert_confirm_token_guardrail(registry, "v08.action", "press", &[]);
+        assert_eq!(state.presses.load(std::sync::atomic::Ordering::SeqCst), 2);
+    });
+}
+
+#[test]
+fn v08_revealed_scope_auto_syncs_off_page_on_agent_act_without_manual_sync_fn() {
+    use nsh_core::prelude::view;
+    use nsh_ui_nsh::{
+        AgentCoreHarness, AgentScope, AgentSnapshotOptions, AgentStep, DialogPartsConfig,
+        OffPageDescriptor, SwitchParts, SwitchPartsConfig, assert_off_page_auto_reveal,
+        use_dialog_parts, use_part_in, use_revealed_scope_unit, use_switch_parts, with_agent_scope,
+    };
+
+    let (mut harness, (open_sig, flag_sig)) = AgentCoreHarness::mount_with(|| {
+        let open_sig = signal(false);
+        let flag_sig = signal(false);
+
+        with_agent_scope(AgentScope::section("Preferences"), move || {
+            let _dialog = use_dialog_parts(
+                DialogPartsConfig::new("v08.modal", "Settings Modal", open_sig, move |next| {
+                    open_sig.set(next)
+                })
+                .off_page(vec![
+                    OffPageDescriptor::new("switch")
+                        .id("v08.modal.flag")
+                        .label("Bold Word Starts")
+                        .closed(false),
+                ]),
+            );
+
+            // ZERO manual SyncFn in `on_set_open`! `use_revealed_scope_unit` auto-mounts on act settle.
+            let _revealed = use_revealed_scope_unit(
+                move || open_sig.get(),
+                move || {
+                    with_agent_scope(AgentScope::new().reveal_by("v08.modal", true), move || {
+                        let _ = use_switch_parts(SwitchPartsConfig::new(
+                            "v08.modal.flag",
+                            "Bold Word Starts",
+                            move || {
+                                nsh_core::prelude::untracked(|| flag_sig.try_get()).unwrap_or(false)
+                            },
+                            move |next| {
+                                flag_sig.set(next);
+                                Ok(())
+                            },
+                        ));
+                    });
+                },
+            );
+        });
+
+        (view(), (open_sig, flag_sig))
+    });
+
+    harness.with_agent(move |registry| {
+        assert!(use_part_in::<SwitchParts>(registry, "v08.modal.flag").is_none());
+
+        assert_off_page_auto_reveal(registry, "v08.modal.flag", "toggle", &[]);
+        assert!(open_sig.get_untracked());
+        assert!(flag_sig.get_untracked());
+        assert!(use_part_in::<SwitchParts>(registry, "v08.modal.flag").is_some());
+
+        // Closing the dialog unmounts the revealed scope on settle and returns switch to offPage: true.
+        let close_res = registry.act(&[AgentStep::new("v08.modal", "close")], None);
+        assert!(close_res[0].ok, "close failed: {close_res:?}");
+        assert!(use_part_in::<SwitchParts>(registry, "v08.modal.flag").is_none());
+
+        let snap = registry.snapshot(&AgentSnapshotOptions {
+            include_off_page: Some(true),
+            ..Default::default()
+        });
+        let flag_entry = snap
+            .iter()
+            .find(|c| c.label.as_deref() == Some("Bold Word Starts"))
+            .expect("retained offPage entry after close");
+        assert_eq!(flag_entry.off_page, Some(true));
+    });
+}

@@ -1,6 +1,6 @@
 [package]
 name = "nsh-ui-nsh"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Native Shell (nsh-core 0.8.0) integration for nsh-ui-sdk: ambient AgentRegistry/AgentScope, Owner-bound control registration, and watch_order RovingFocus."

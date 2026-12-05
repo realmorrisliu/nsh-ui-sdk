@@ -1,6 +1,6 @@
 [package]
 name = "nsh-agent-mcp"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Universal MCP stdio-to-Unix-socket bridge for nsh-agent/0.3 desktop and mobile apps."

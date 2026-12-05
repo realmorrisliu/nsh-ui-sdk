@@ -32,7 +32,7 @@ pub use mcp::mcp_tool_definitions;
 pub use registry::{
     ActOptions, ActionContext, ActionHandler, ActionOutcome, AgentRegistry, ComponentDescriptor,
     ConfirmRequestHook, ContextActionHandler, ObserveGuard, OffPageDescriptor, RegistrationGuard,
-    current_change_source, with_source,
+    SettleGuard, current_change_source, with_source,
 };
 pub use types::{
     AgentComponent, AgentErrorCode, AgentItem, AgentQueryOptions, AgentQueryResult,

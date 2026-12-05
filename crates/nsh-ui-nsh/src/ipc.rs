@@ -21,6 +21,58 @@ use nsh_ui_agent::{ActOptions, AgentActionRequest, AgentRegistry, AllowDecision}
 /// Default timeout for waiting on the NSH engine thread to handle a single IPC request.
 pub const DEFAULT_DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Builds a standard fail-closed [`AllowDecisionPolicy`] for IPC `act` dispatch:
+/// any control carrying a `confirm` prompt requires a signed two-phase
+/// `confirmToken` (`AllowDecision::RequireConfirmation`), while non-confirm
+/// controls are permitted (`AllowDecision::Allow`).
+pub fn fail_closed_confirm_policy() -> AllowDecisionPolicy {
+    Arc::new(|req: &AgentActionRequest| {
+        if req.confirm.is_some() {
+            AllowDecision::RequireConfirmation
+        } else {
+            AllowDecision::Allow
+        }
+    })
+}
+
+/// Dispatches an IPC request against `registry`, honoring `allow_decision` on
+/// `"act"` requests (including two-phase `confirmToken` verification and minting)
+/// and delegating other methods to `nsh_ui_agent::ipc::dispatch_request`.
+pub fn dispatch_ipc_request(
+    registry: &AgentRegistry,
+    req: &IpcRequest,
+    allow_decision: Option<&AllowDecisionPolicy>,
+) -> IpcResponse {
+    if req.method == "act"
+        && let Some(decision) = allow_decision
+    {
+        return match serde_json::from_value::<ActParams>(req.params.clone()) {
+            Ok(params) => {
+                let decider_ref =
+                    decision.as_ref() as &dyn Fn(&AgentActionRequest) -> AllowDecision;
+                let act_res = registry.act_batch(
+                    &params.steps,
+                    ActOptions {
+                        allow_decision: Some(decider_ref),
+                        continue_on_error: params.continue_on_error,
+                        ..Default::default()
+                    },
+                );
+                match serde_json::to_value(act_res) {
+                    Ok(val) => IpcResponse::ok(req.id.clone(), val),
+                    Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),
+                }
+            }
+            Err(err) => IpcResponse::err(
+                req.id.clone(),
+                "invalid-request",
+                format!("Invalid act params: {err}"),
+            ),
+        };
+    }
+    dispatch_request(registry, req, None)
+}
+
 /// Optional granular decision policy for IPC `act` calls (`allow` / `deny` / `require-confirmation`).
 pub type AllowDecisionPolicy = Arc<dyn Fn(&AgentActionRequest) -> AllowDecision + Send + Sync>;
 
@@ -210,35 +262,7 @@ impl AgentIpcReceiver {
             return false;
         }
         let response = if item.request.method == "act" && self.allow_decision.is_some() {
-            match serde_json::from_value::<ActParams>(item.request.params.clone()) {
-                Ok(params) => {
-                    let decider_ref = self
-                        .allow_decision
-                        .as_ref()
-                        .map(|cb| cb.as_ref() as &dyn Fn(&AgentActionRequest) -> AllowDecision);
-                    let act_res = self.registry.act_batch(
-                        &params.steps,
-                        ActOptions {
-                            allow_decision: decider_ref,
-                            continue_on_error: params.continue_on_error,
-                            ..Default::default()
-                        },
-                    );
-                    match serde_json::to_value(act_res) {
-                        Ok(val) => IpcResponse::ok(item.request.id.clone(), val),
-                        Err(err) => IpcResponse::err(
-                            item.request.id.clone(),
-                            "internal-error",
-                            err.to_string(),
-                        ),
-                    }
-                }
-                Err(err) => IpcResponse::err(
-                    item.request.id.clone(),
-                    "invalid-request",
-                    format!("Invalid act params: {err}"),
-                ),
-            }
+            dispatch_ipc_request(&self.registry, &item.request, self.allow_decision.as_ref())
         } else {
             let allow_ref = self
                 .allow

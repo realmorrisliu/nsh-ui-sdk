@@ -1102,3 +1102,103 @@ fn auto_observe_diffs_state_and_skips_duplicates_when_handler_emits_manually() {
     assert_eq!(events[1].id, "manual.flag");
     assert_eq!(events[1].reason, "custom");
 }
+
+#[test]
+fn multi_listener_on_settle_runs_reentrantly_on_reveal_and_cleans_up_on_drop() {
+    use nsh_ui_agent::OffPageDescriptor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let reg_a = AgentRegistry::new();
+    let reg_b = AgentRegistry::new();
+    assert_ne!(reg_a.instance_id(), reg_b.instance_id());
+
+    let modal_open = Arc::new(Mutex::new(false));
+    let modal_r = Arc::clone(&modal_open);
+    let modal_w = Arc::clone(&modal_open);
+
+    let _modal = reg_a.register(
+        ComponentDescriptor::new("dialog")
+            .id("app.modal")
+            .label("Modal")
+            .reveals(true)
+            .state_fn(move || map_of(&[("open", json!(*modal_r.lock().unwrap()))]))
+            .action("setOpen", move |args| {
+                *modal_w.lock().unwrap() = args.first().and_then(Value::as_bool).unwrap_or(false);
+                ActionOutcome::Ok
+            }),
+    );
+
+    let _declared_save = reg_a.declare_off_page(
+        OffPageDescriptor::new("button")
+            .id("app.modal.save")
+            .label("Save Draft")
+            .reveal_by("app.modal", true),
+    );
+
+    let child_guard: Arc<Mutex<Option<RegistrationGuard>>> = Arc::new(Mutex::new(None));
+    let save_clicks = Arc::new(AtomicUsize::new(0));
+    let listener1_calls = Arc::new(AtomicUsize::new(0));
+    let listener2_calls = Arc::new(AtomicUsize::new(0));
+
+    let g1 = reg_a.on_settle({
+        let reg = reg_a.clone();
+        let modal_open = Arc::clone(&modal_open);
+        let child_guard = Arc::clone(&child_guard);
+        let save_clicks = Arc::clone(&save_clicks);
+        let listener1_calls = Arc::clone(&listener1_calls);
+        move || {
+            listener1_calls.fetch_add(1, Ordering::SeqCst);
+            let open = *modal_open.lock().unwrap();
+            let mut slot = child_guard.lock().unwrap();
+            if open && slot.is_none() {
+                let clicks = Arc::clone(&save_clicks);
+                *slot = Some(
+                    reg.register(
+                        ComponentDescriptor::new("button")
+                            .id("app.modal.save")
+                            .label("Save Draft")
+                            .reveal_by("app.modal", true)
+                            .action("press", move |_| {
+                                clicks.fetch_add(1, Ordering::SeqCst);
+                                ActionOutcome::Ok
+                            }),
+                    ),
+                );
+            } else if !open && slot.is_some() {
+                slot.take();
+            }
+        }
+    });
+
+    let g2 = reg_a.on_settle({
+        let listener2_calls = Arc::clone(&listener2_calls);
+        move || {
+            listener2_calls.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    // Cold-start `act` targets offPage button: `expand_reveal_chain` fires `on_settle`,
+    // listener 1 re-entrantly registers `app.modal.save`, and `act` presses it in the same batch!
+    let res = reg_a.act(&[AgentStep::new("app.modal.save", "press")], None);
+    assert!(
+        res[0].ok,
+        "expected auto-revealed save press to pass: {res:?}"
+    );
+    assert_eq!(save_clicks.load(Ordering::SeqCst), 1);
+    assert!(listener1_calls.load(Ordering::SeqCst) >= 2);
+    assert_eq!(
+        listener1_calls.load(Ordering::SeqCst),
+        listener2_calls.load(Ordering::SeqCst)
+    );
+
+    // Dropping g2 unsubscribes listener 2 while listener 1 stays active.
+    drop(g2);
+    let l2_before = listener2_calls.load(Ordering::SeqCst);
+    let close_res = reg_a.act(&[AgentStep::new("app.modal", "close")], None);
+    assert!(close_res[0].ok);
+    assert_eq!(listener2_calls.load(Ordering::SeqCst), l2_before);
+    assert!(child_guard.lock().unwrap().is_none());
+
+    g1.unsubscribe();
+    drop(child_guard);
+}
