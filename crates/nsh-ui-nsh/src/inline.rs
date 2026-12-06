@@ -112,15 +112,7 @@ impl AgentDisclosureLayerOptions {
     }
 }
 
-/// Registers a unified disclosure layer for custom-rendered modals, palettes,
-/// sheets, or drawers:
-/// 1. Registers a `reveals: true` semantic control (`setOpen` / `open` / `close` / `toggle`).
-/// 2. Declares cold-start `offPage: true` stubs under `AgentScope::reveal_by(id, true)`.
-/// 3. Registers the overlay on the ambient [`AgentLayerStack`](crate::AgentLayerStack)
-///    for LIFO Escape / backdrop dismissal.
-/// 4. Optionally attaches [`use_focus_scope`] (and provides [`FocusScopeHandle`](crate::FocusScopeHandle)
-///    in context) when `options.focus_container` is set and a GUI/OS runtime is active.
-pub fn use_agent_disclosure_layer<F>(
+pub(crate) fn mount_disclosure_layer<F>(
     id: impl Into<String>,
     label: impl Into<String>,
     open: Signal<bool>,
@@ -228,6 +220,32 @@ where
     }
 
     handle
+}
+
+/// Registers a unified disclosure layer for custom-rendered modals, palettes,
+/// sheets, or drawers:
+/// 1. Registers a `reveals: true` semantic control (`setOpen` / `open` / `close` / `toggle`).
+/// 2. Declares cold-start `offPage: true` stubs under `AgentScope::reveal_by(id, true)`.
+/// 3. Registers the overlay on the ambient [`AgentLayerStack`](crate::AgentLayerStack)
+///    for LIFO Escape / backdrop dismissal.
+/// 4. Optionally attaches [`use_focus_scope`] (and provides [`FocusScopeHandle`](crate::FocusScopeHandle)
+///    in context) when `options.focus_container` is set and a GUI/OS runtime is active.
+#[deprecated(
+    since = "0.9.0",
+    note = "Use `use_dialog_parts` / `use_*_parts` from `nsh_ui_nsh` instead"
+)]
+pub fn use_agent_disclosure_layer<F>(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    open: Signal<bool>,
+    on_set_open: F,
+    off_page: Vec<OffPageDescriptor>,
+    options: AgentDisclosureLayerOptions,
+) -> Option<AgentControlHandle>
+where
+    F: Fn(bool) + Send + Sync + 'static,
+{
+    mount_disclosure_layer(id, label, open, on_set_open, off_page, options)
 }
 
 type BoolPredicate = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -437,6 +455,10 @@ impl AgentSelectBinding {
 
 /// Registers an [`AgentSelectBinding`] (with automatic `ObservedChange` diffing,
 /// closed-option validation, and optional cold-start `offPage` declarations).
+#[deprecated(
+    since = "0.9.0",
+    note = "Use `use_select_parts` from `nsh_ui_nsh` instead"
+)]
 pub fn use_agent_select(binding: AgentSelectBinding) -> Option<AgentControlHandle> {
     let items_state = Arc::clone(&binding.items);
     let items_act = Arc::clone(&binding.items);
@@ -495,6 +517,11 @@ pub fn use_agent_select(binding: AgentSelectBinding) -> Option<AgentControlHandl
 }
 
 /// Registers an [`AgentSelectBinding`] (alias matching tab semantics cleanly).
+#[deprecated(
+    since = "0.9.0",
+    note = "Use `use_tabs_parts` from `nsh_ui_nsh` instead"
+)]
+#[allow(deprecated)]
 pub fn use_agent_tabs(binding: AgentSelectBinding) -> Option<AgentControlHandle> {
     use_agent_select(binding.component("tabs").reveals(true))
 }
@@ -563,6 +590,10 @@ impl AgentToggleBinding {
 }
 
 /// Registers an [`AgentToggleBinding`] with `setChecked`, `toggle`, and `auto_observe`.
+#[deprecated(
+    since = "0.9.0",
+    note = "Use `use_switch_parts` from `nsh_ui_nsh` instead"
+)]
 pub fn use_agent_toggle(binding: AgentToggleBinding) -> Option<AgentControlHandle> {
     let get_state = Arc::clone(&binding.get);
     let get_toggle = Arc::clone(&binding.get);
@@ -703,6 +734,10 @@ impl AgentTextBinding {
 
 /// Registers an [`AgentTextBinding`] with `setValue` (plus `setQuery` when
 /// `state_key == "query"` and `clear` when `clearable`) and `auto_observe`.
+#[deprecated(
+    since = "0.9.0",
+    note = "Use `use_input_parts` from `nsh_ui_nsh` instead"
+)]
 pub fn use_agent_text(binding: AgentTextBinding) -> Option<AgentControlHandle> {
     let get = Arc::clone(&binding.get);
     let set_val = Arc::clone(&binding.set);
@@ -822,6 +857,10 @@ impl AgentActionBinding {
 }
 
 /// Registers an [`AgentActionBinding`] (`"press"` + synonyms + `auto_observe`).
+#[deprecated(
+    since = "0.9.0",
+    note = "Use `use_button_parts` from `nsh_ui_nsh` instead"
+)]
 pub fn use_agent_action_ctl(binding: AgentActionBinding) -> Option<AgentControlHandle> {
     let on_press = Arc::clone(&binding.on_press);
     let mut desc = apply_common_descriptor_meta(
@@ -934,6 +973,10 @@ impl AgentComboboxBinding {
 
 /// Registers an [`AgentComboboxBinding`] (`setQuery`, `select`, `setValue`, optional
 /// `clear`, and `auto_observe`).
+#[deprecated(
+    since = "0.9.0",
+    note = "Use `use_combobox_parts` from `nsh_ui_nsh` instead"
+)]
 pub fn use_agent_combobox_ctl(binding: AgentComboboxBinding) -> Option<AgentControlHandle> {
     let q_get = Arc::clone(&binding.query_get);
     let q_set = Arc::clone(&binding.query_set);
@@ -1103,6 +1146,10 @@ impl AgentListBinding {
 }
 
 /// Registers an [`AgentListBinding`] (`select`, optional `open`, `items_fn`, `auto_observe`).
+#[deprecated(
+    since = "0.9.0",
+    note = "Use `use_list_parts` from `nsh_ui_nsh` instead"
+)]
 pub fn use_agent_list(binding: AgentListBinding) -> Option<AgentControlHandle> {
     let items_snap = Arc::clone(&binding.items);
     let items_sel = Arc::clone(&binding.items);
@@ -1265,6 +1312,10 @@ impl AgentStatusBinding {
 }
 
 /// Registers an [`AgentStatusBinding`] (`auto_observe` enabled).
+#[deprecated(
+    since = "0.9.0",
+    note = "Use `use_status_parts` from `nsh_ui_nsh` instead"
+)]
 pub fn use_agent_status(binding: AgentStatusBinding) -> Option<AgentControlHandle> {
     let state_fn = Arc::clone(&binding.state_fn);
     let mut desc = apply_common_descriptor_meta(
@@ -1401,6 +1452,11 @@ impl AgentCommandPaletteOptions {
 /// live `"search"` and `"list"` controls mount automatically inside the reveal
 /// scope, reclaiming those stubs so agent auto-reveal calls (`nsh_act` targeting
 /// `query_id` or `results_id`) open the palette and apply the action in one turn.
+#[deprecated(
+    since = "0.9.0",
+    note = "Use `use_dialog_parts` + `use_input_parts` + `use_list_parts` + `use_revealed_scope` instead"
+)]
+#[allow(deprecated)]
 pub fn use_agent_command_palette<FO, FQ, FI, FS>(
     open: Signal<bool>,
     on_set_open: FO,
@@ -1569,6 +1625,11 @@ where
 ///
 /// Provide the returned `RovingFocus` alongside [`AgentViewExt::agent_roving_item`]
 /// on each tab trigger view.
+#[deprecated(
+    since = "0.9.0",
+    note = "Use `use_tabs_parts` from `nsh_ui_nsh` instead"
+)]
+#[allow(deprecated)]
 pub fn use_agent_tabs_group(
     binding: AgentSelectBinding,
     roving_options: crate::RovingFocusOptions,

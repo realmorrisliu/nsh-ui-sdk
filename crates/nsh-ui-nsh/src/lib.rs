@@ -1,19 +1,24 @@
-//! Native Shell (`nsh-core 0.8.0`) integration for `nsh-ui-sdk`.
+//! Native Shell (`nsh-core 0.8.0`) integration for `nsh-ui-sdk v0.9.0`.
 //!
 //! This crate connects the UI-agnostic [`nsh_ui_agent`] semantic Agent Bridge
-//! and [`nsh_ui_behaviors`] state machines to `nsh-core`'s reactive runtime:
+//! (`nsh-agent/0.3`) and [`nsh_ui_behaviors`] state machines to `nsh-core`'s
+//! reactive runtime:
 //!
-//! - **Ambient [`AgentRegistry`] & [`AgentScope`]** via `nsh-core` context
-//!   ([`provide_agent_registry`], [`use_agent_registry`], [`provide_agent_scope`],
-//!   [`with_agent_scope`]).
-//! - **Owner-bound control registration** ([`register_control`],
-//!   [`register_control_in`], [`register_signal_control`],
-//!   [`register_signal_control_in`]) that binds [`RegistrationGuard`] to
-//!   `nsh_core::element::cleanup` so controls unregister (or transition to
-//!   `offPage: true`) automatically when their owner unmounts.
-//! - **Native [`RovingFocus`]** built on `nsh_core::element::watch_order` and
-//!   `ElementRef::focus()`, keeping items sorted in real shadow-tree order even
-//!   across nested groups and dynamic keyed reorders.
+//! - **Root bootstrap & fail-closed IPC**: [`use_agent_root`],
+//!   [`dispatch_ipc_request`], and [`fail_closed_confirm_policy`].
+//! - **10 Composable Headless Parts** ([`parts`]): `use_tabs_parts`,
+//!   `use_select_parts`, `use_switch_parts`, `use_dialog_parts`,
+//!   `use_list_parts`, `use_input_parts`, `use_button_parts`,
+//!   `use_disclosure_parts`, `use_combobox_parts`, and `use_status_parts` — each
+//!   uniting accessibility props, native [`RovingFocus`]/[`FocusScopeHandle`],
+//!   `ChangeSource::Pointer` auto-observation, and ambient lookup via
+//!   [`use_part`] / [`use_part_in`].
+//! - **Declarative `offPage` scoping**: [`use_revealed_scope`] and
+//!   [`use_revealed_scope_unit`] keep dynamic overlays/subtrees synchronized with
+//!   reactive signals, `AgentRegistry::on_settle`, and lazy first-read flushes in
+//!   [`use_part_in`].
+//! - **Bespoke domain escape hatch**: [`register_control`] /
+//!   [`register_control_in`] paired with [`AgentScope`] (`with_agent_scope`).
 
 pub mod agent;
 #[cfg(feature = "base")]
@@ -54,6 +59,7 @@ pub use focus::{
     FocusScopeHandle, FocusScopeOptions, provide_focus_scope, use_focus_scope,
     use_focus_scope_context,
 };
+#[allow(deprecated)]
 pub use inline::{
     AgentActionBinding, AgentComboboxBinding, AgentCommandPaletteOptions,
     AgentDisclosureLayerOptions, AgentListBinding, AgentSelectBinding, AgentStatusBinding,
@@ -70,10 +76,10 @@ pub use ipc::{
 pub use parts::{
     ButtonParts, ButtonPartsConfig, ComboboxParts, ComboboxPartsConfig, DialogParts,
     DialogPartsConfig, DisclosureParts, DisclosurePartsConfig, InputParts, InputPartsConfig,
-    ListParts, ListPartsConfig, SelectParts, SelectPartsConfig, SwitchParts, SwitchPartsConfig,
-    TabsParts, TabsPartsConfig, use_button_parts, use_combobox_parts, use_dialog_parts,
-    use_disclosure_parts, use_input_parts, use_list_parts, use_select_parts, use_switch_parts,
-    use_tabs_parts,
+    ListParts, ListPartsConfig, SelectParts, SelectPartsConfig, StatusParts, StatusPartsConfig,
+    SwitchParts, SwitchPartsConfig, TabsParts, TabsPartsConfig, use_button_parts,
+    use_combobox_parts, use_dialog_parts, use_disclosure_parts, use_input_parts, use_list_parts,
+    use_select_parts, use_status_parts, use_switch_parts, use_tabs_parts,
 };
 pub use parts_store::{use_part, use_part_in};
 pub use revealed::{RevealedScope, use_revealed_scope, use_revealed_scope_unit};

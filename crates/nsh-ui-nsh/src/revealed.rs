@@ -19,15 +19,39 @@ use crate::agent::{current_agent_scope, provide_agent_registry, use_agent_regist
 
 static NEXT_SETTLE_SLOT: AtomicU64 = AtomicU64::new(1);
 
+type SettleCallbackEntry = (u64, Rc<dyn Fn()>);
+
 thread_local! {
-    static LOCAL_SETTLE_CALLBACKS: RefCell<HashMap<u64, Rc<dyn Fn()>>> =
+    static LOCAL_SETTLE_CALLBACKS: RefCell<HashMap<u64, SettleCallbackEntry>> =
         RefCell::new(HashMap::new());
 }
 
 fn invoke_local_settle(slot_id: u64) {
-    let cb = LOCAL_SETTLE_CALLBACKS
-        .with(|map| map.try_borrow().ok().and_then(|m| m.get(&slot_id).cloned()));
+    let cb = LOCAL_SETTLE_CALLBACKS.with(|map| {
+        map.try_borrow()
+            .ok()
+            .and_then(|m| m.get(&slot_id).map(|(_, cb)| Rc::clone(cb)))
+    });
     if let Some(callback) = cb {
+        callback();
+    }
+}
+
+/// Flushes all revealed child scopes belonging to `registry_instance_id` without
+/// creating reactive subscriptions in the caller's tracking scope.
+pub(crate) fn flush_scopes_for_registry(registry_instance_id: u64) {
+    let callbacks: Vec<Rc<dyn Fn()>> = LOCAL_SETTLE_CALLBACKS.with(|map| {
+        map.try_borrow()
+            .ok()
+            .map(|m| {
+                m.values()
+                    .filter(|(reg_id, _)| *reg_id == registry_instance_id)
+                    .map(|(_, cb)| Rc::clone(cb))
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    for callback in callbacks {
         callback();
     }
 }
@@ -151,6 +175,7 @@ where
     let mut settle_slot_id: Option<u64> = None;
     let mut settle_guard = None;
     if let Some(reg) = registry {
+        let reg_instance_id = reg.instance_id();
         let slot_id = NEXT_SETTLE_SLOT.fetch_add(1, Ordering::Relaxed);
         let is_open_settle = Rc::clone(&is_open_rc);
         let sync_settle = Rc::clone(&sync_fn);
@@ -158,10 +183,13 @@ where
             if let Ok(mut m) = map.try_borrow_mut() {
                 m.insert(
                     slot_id,
-                    Rc::new(move || {
-                        let active = untracked(|| is_open_settle());
-                        sync_settle(active);
-                    }),
+                    (
+                        reg_instance_id,
+                        Rc::new(move || {
+                            let active = untracked(|| is_open_settle());
+                            sync_settle(active);
+                        }),
+                    ),
                 );
             }
         });

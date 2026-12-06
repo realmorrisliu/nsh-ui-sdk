@@ -72,11 +72,19 @@ pub fn use_part<T: Clone + 'static>(id: &str) -> Option<T> {
 
 /// Looks up a live headless parts controller by semantic `id` inside a specific [`AgentRegistry`].
 pub fn use_part_in<T: Clone + 'static>(registry: &AgentRegistry, id: &str) -> Option<T> {
-    let key: PartKey = (registry.instance_id(), TypeId::of::<T>(), id.to_string());
-    PARTS_STORE.with(|store| {
-        store.try_borrow().ok().and_then(|map| {
-            map.get(&key)
-                .and_then(|entry| entry.value.downcast_ref::<T>().cloned())
+    let instance_id = registry.instance_id();
+    let key: PartKey = (instance_id, TypeId::of::<T>(), id.to_string());
+    let lookup = || {
+        PARTS_STORE.with(|store| {
+            store.try_borrow().ok().and_then(|map| {
+                map.get(&key)
+                    .and_then(|entry| entry.value.downcast_ref::<T>().cloned())
+            })
         })
-    })
+    };
+    if let Some(found) = lookup() {
+        return Some(found);
+    }
+    crate::revealed::flush_scopes_for_registry(instance_id);
+    lookup()
 }

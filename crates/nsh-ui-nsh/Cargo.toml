@@ -1,9 +1,9 @@
 [package]
 name = "nsh-ui-nsh"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Native Shell (nsh-core 0.8.0) integration for nsh-ui-sdk: ambient AgentRegistry/AgentScope, Owner-bound control registration, and watch_order RovingFocus."
+description = "Native Shell (nsh-core 0.8.0) integration for nsh-ui-sdk v0.9.0: 10 composable Headless Parts, ambient PartsStore/AgentRegistry, lazy use_revealed_scope, and fail-closed confirmToken IPC."
 repository = "https://github.com/realmorrisliu/nsh-ui-sdk"
 
 [features]

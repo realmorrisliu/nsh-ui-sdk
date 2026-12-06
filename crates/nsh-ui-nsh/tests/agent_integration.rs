@@ -1154,6 +1154,7 @@ fn v04_base_zero_bridge_primitives_register_and_drive_signals() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn inline_disclosure_layer_handles_off_page_reveal_and_layer_dismiss() {
     use nsh_core::prelude::*;
     use nsh_ui_nsh::{
@@ -1487,6 +1488,7 @@ fn base_extended_primitives_cover_form_and_disclosure_controls() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn tier_b_getter_setter_hooks_drive_domain_state_and_auto_observe_without_emit_glue() {
     use nsh_ui_nsh::{
         AgentActionBinding, AgentComboboxBinding, AgentListBinding, AgentSelectBinding,
@@ -1797,6 +1799,7 @@ fn tier_b_getter_setter_hooks_drive_domain_state_and_auto_observe_without_emit_g
 }
 
 #[test]
+#[allow(deprecated)]
 fn view_ext_binds_agent_controls_focus_and_roving_items_on_core_view() {
     use std::cell::RefCell;
 
@@ -2020,6 +2023,7 @@ fn view_ext_binds_agent_controls_focus_and_roving_items_on_core_view() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn testing_harness_covers_off_page_confirm_and_ipc_contract() {
     use nsh_core::prelude::*;
     use nsh_ui_nsh::testing::{
@@ -2645,5 +2649,135 @@ fn v08_revealed_scope_auto_syncs_off_page_on_agent_act_without_manual_sync_fn() 
             .find(|c| c.label.as_deref() == Some("Bold Word Starts"))
             .expect("retained offPage entry after close");
         assert_eq!(flag_entry.off_page, Some(true));
+    });
+}
+
+#[test]
+fn v09_use_part_lazy_flushes_revealed_scope_without_explicit_sync_call() {
+    use nsh_core::prelude::view;
+    use nsh_ui_nsh::{
+        AgentCoreHarness, AgentItem, AgentScope, TabsParts, TabsPartsConfig, use_part_in,
+        use_revealed_scope_unit, use_tabs_parts, with_agent_scope,
+    };
+
+    let (mut harness, open_sig) = AgentCoreHarness::mount_with(|| {
+        let open_sig = signal(false);
+        let tab_sig = signal("general".to_string());
+
+        with_agent_scope(AgentScope::section("Preferences"), move || {
+            let _revealed = use_revealed_scope_unit(
+                move || open_sig.get(),
+                move || {
+                    let _ = use_tabs_parts(TabsPartsConfig::new(
+                        "v09.lazy.tabs",
+                        "Lazy Modal Tabs",
+                        vec![
+                            AgentItem::new("general", "General"),
+                            AgentItem::new("ai", "AI"),
+                        ],
+                        move || {
+                            nsh_core::prelude::untracked(|| tab_sig.try_get()).unwrap_or_default()
+                        },
+                        move |raw| {
+                            tab_sig.set(raw.to_string());
+                            Ok(())
+                        },
+                    ));
+                },
+            );
+        });
+
+        (view(), open_sig)
+    });
+
+    harness.with_agent(move |registry| {
+        // Still closed -> use_part_in flushes, confirms inactive, returns None without mounting.
+        assert!(use_part_in::<TabsParts>(registry, "v09.lazy.tabs").is_none());
+
+        // Flip signal directly on UI thread BEFORE Core::commit() and WITHOUT calling revealed.sync().
+        open_sig.set(true);
+        let found = use_part_in::<TabsParts>(registry, "v09.lazy.tabs")
+            .expect("use_part_in should lazily flush active revealed scope");
+        assert_eq!(found.value(), "general");
+
+        // Flip closed directly without Core::commit(); snapshot/next settle cleans up cleanly.
+        open_sig.set(false);
+        assert!(found.select("ai").is_ok());
+        assert_eq!(found.value(), "ai");
+    });
+}
+
+#[test]
+fn v09_status_parts_and_bind_text_input_integrate_with_parts_store() {
+    use std::collections::BTreeMap;
+
+    use nsh_core::element::{ParentElement, input};
+    use nsh_core::prelude::view;
+    use nsh_ui_nsh::{
+        AgentCoreHarness, AgentQueryOptions, InputParts, InputPartsConfig, StatusParts,
+        StatusPartsConfig, use_input_parts, use_part_in, use_status_parts,
+    };
+    use serde_json::json;
+
+    let (mut harness, (count_sig, query_sig)) = AgentCoreHarness::mount_with(|| {
+        let count_sig = signal(3usize);
+        let query_sig = signal("initial".to_string());
+
+        let status = use_status_parts(
+            StatusPartsConfig::new("v09.status", "Library Summary", move || {
+                let count = nsh_core::prelude::untracked(|| count_sig.try_get()).unwrap_or(0);
+                BTreeMap::from([("count".to_string(), json!(count))])
+            })
+            .text_fn(move || vec!["summary-line".to_string()])
+            .action("bump", move |_| {
+                count_sig.update(|c| *c += 1);
+                nsh_ui_nsh::ActionOutcome::Ok
+            }),
+        );
+
+        let search_input = use_input_parts(InputPartsConfig::search(
+            "v09.search",
+            "Search Books",
+            move || nsh_core::prelude::untracked(|| query_sig.try_get()).unwrap_or_default(),
+            move |next| {
+                query_sig.set(next.to_string());
+                Ok(())
+            },
+        ));
+
+        let summary_view = status.bind_status(view());
+        let bound_input = search_input.bind_text_input(input().value(move || query_sig.get()));
+        let root = summary_view.child(bound_input);
+        (root, (count_sig, query_sig))
+    });
+
+    harness.with_agent(move |registry| {
+        let status =
+            use_part_in::<StatusParts>(registry, "v09.status").expect("status in parts store");
+        assert_eq!(status.id(), "v09.status");
+        assert!(status.handle().is_some());
+
+        let q = registry.query(&AgentQueryOptions {
+            component: Some("status".to_string()),
+            ..Default::default()
+        });
+        let matched = q
+            .components
+            .iter()
+            .find(|c| c.label.as_deref() == Some("Library Summary"))
+            .expect("status component present");
+        assert_eq!(matched.state.get("count"), Some(&json!(3)));
+        assert_eq!(
+            matched.text.as_deref(),
+            Some(&["summary-line".to_string()][..])
+        );
+
+        let res = registry.act(&[nsh_ui_nsh::AgentStep::new("v09.status", "bump")], None);
+        assert!(res[0].ok);
+        assert_eq!(count_sig.get_untracked(), 4);
+
+        let ip = use_part_in::<InputParts>(registry, "v09.search").expect("input in parts store");
+        ip.set_value("updated").expect("set_value via InputParts");
+        assert_eq!(query_sig.get_untracked(), "updated");
     });
 }
