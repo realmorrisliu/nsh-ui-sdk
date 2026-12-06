@@ -1,59 +1,61 @@
-# Dogfooding Report — Project M3 (`apps/m3-nsh`) Integration
+# Dogfooding Report — `nsh-ui-sdk v0.9.0` on Production macOS Apps
 
-This report captures concrete findings from dogfooding `nsh-ui-agent` and `nsh-ui-nsh` (`v0.2.0`) inside a production Rust `nsh-core 0.7.2` desktop application (Project M3, `apps/m3-nsh`, local commit `c58c57a`) and documents the ergonomics folded back into `nsh-ui-sdk`.
-
----
-
-## 1. Integration Scope & Results
-
-- **Target app:** `apps/m3-nsh` (`nsh-core 0.7.2` desktop app with an existing `0o600` local control Unix domain socket).
-- **Zero core impact:** `m3-core` remained untouched; all integration lived in `apps/m3-nsh/src/agent_bridge.rs` and `apps/m3-nsh/src/control_ipc.rs`.
-- **Semantic surface:** **22 interactive controls** registered across **5 `AgentScope` sections**:
-  - `Workspace` (7 controls: primary tabs with `reveals: true`, navigation sidebar disclosure, command palette query, universe query/preset, inbox/basket filters)
-  - `Company` (3 controls: company view tabs, active ticker, accounting basis)
-  - `Alan` (5 controls: stage mode, canvas tab, scope, pin toggle, prompt)
-  - `Preferences` (4 controls: settings drawer, settings tab, language, `.secret(true)` API key)
-  - `Governance` (3 controls: `Move Company Circle Tier`, `Confirm Direct WATCH -> IN Graduation`, `Remove Company From Circle`)
-- **Lifecycle:** All registrations were bound to `nsh-core`'s reactive `Owner` cleanup via `provide_agent_registry`, `with_agent_scope`, `register_control`, and `register_signal_control`.
-- **Safety & Four Iron Rules verification:**
-  - Human Sovereignty governance transitions (`Governance` section) were `confirm`-gated and remained **fail-closed** over IPC (`allow = None`), rejecting unauthorized IPC writes with `"confirmation-denied"` before touching store state.
-  - `Alan Provider API Key` was marked `.secret(true)`, redacting both `snapshot()` values and streaming `observe()` `value`/`previous` payloads to `"[redacted]"`.
-  - **Multiplexed Unix socket:** `control_ipc.rs` preserved 100% backward compatibility with legacy externally tagged `AppControlRequest` / `AppControlResponse` payloads alongside `nsh-agent/0.2` NDJSON frames (identified by `"method"`) on the same `0o600` Unix socket, marshaled onto the NSH engine thread.
-- **Verification:** `cargo test -p m3-nsh` passed **59/59** tests (including end-to-end Unix socket `ping`, `snapshot`, `query`, `act`, `observe` → `act` → `read_event` → `unobserve`), `cargo clippy --all-targets -- -D warnings` passed with zero warnings, and `nsh check` passed in 660 ms.
+This report captures concrete results and architectural lessons from dogfooding `nsh-ui-sdk` (`nsh-agent/0.3`, `nsh-core 0.8.0`) across two production macOS desktop applications — **Project M3** (`thinksmart-systems/m3`) and **Slowpage** (`thinksmart-systems/slowpage`) — alongside live end-to-end verification through `nsh-agent-mcp 0.9.0`.
 
 ---
 
-## 2. Friction Points Discovered & Improvements Folded Back
+## 1. Production Adoption Summary (`nsh-core 0.8.0` on macOS)
 
-Dogfooding exposed four concrete ergonomic gaps in the initial v0.2.0 Rust API. All four have been folded back into `nsh-ui-sdk` while keeping 100% backward compatibility with existing call sites:
+| App | Repo & Verified Commit | Integration Footprint | Semantic Coverage | Verification |
+| --- | --- | --- | --- | --- |
+| **Project M3** (`m3-nsh`) | `thinksmart-systems/m3` (`main` `a622dc6`) | `agent_bridge.rs` shrunk from **~1,000+ lines → 59 lines** | **22/22 controls** using Headless Parts + `use_part` + `use_revealed_scope_unit`; zero `revealed.sync()`, zero custom `PartsContext` / `SyncFn`, zero legacy `inline.rs` calls | **61/61** `m3-nsh` tests + live `nsh-agent-mcp 0.9.0` E2E passed |
+| **Slowpage** | `thinksmart-systems/slowpage` (`main` `8e3e638`) | `agent_bridge.rs`: **220 production lines** | **15 snapshot components** using Parts (`TabsParts`, `SelectParts`, `SwitchParts`, `InputParts::bind_text_input`, `ButtonParts`, `StatusParts`) + **3 domain-specific reader controls** (`reader-navigation`, `reader-notes`, `library-books`) via `register_control`; zero legacy `inline.rs` calls | **9/9** CI tests + live `nsh-agent-mcp 0.9.0` E2E passed |
 
-### Lesson 1: Non-serde Domain Enums & Side-Effecting Store Setters
+---
 
-- **What happened in M3:** Real NSH store signals frequently hold domain enums (`WorkspaceTab`, `CompanyViewTab`, `AlanStageMode`, `InboxFilter`, `UniversePreset`, `SettingsTab`) that intentionally skip `serde::Serialize` / `Deserialize`, and mutations must go through domain methods with side effects (e.g., `store.open_tab(tab)` + `animate_shell_spring()`) rather than raw `signal.set(next)`. Because `SignalControl<T>` required `T: Serialize + DeserializeOwned` and always wrote directly to `signal.try_set`, M3 had to hand-write `ComponentDescriptor` + manual `state_fn` + manual `emit_change` boilerplate for most controls.
-- **Folded back (`crates/nsh-ui-nsh`):**
-  - Added `MappedSignalControl<T>` (`register_mapped_signal_control` / `register_mapped_signal_control_in`) requiring only `T: Clone + 'static` with explicit `to_json` / `from_json` mappers and an optional `.on_set(...)` domain callback.
-  - Added additive `.on_set(...)` and `.action_with_context(...)` hooks to existing `SignalControl<T>` as well.
-  - Preserved exact single-emission `observe()` deduplication across both `act()` (`ChangeSource::Agent`) and reactive programmatic writes (`ChangeSource::Programmatic`).
+## 2. Project M3 (`thinksmart-systems/m3`, `main` `a622dc6`)
 
-### Lesson 2: Repetitive `id` Pinning & `AgentRegistry` Cloning Inside Action Closures
+### Before (`v0.2.0` shadow-RPC integration) vs. After (`v0.9.0` Headless Parts)
 
-- **What happened in M3:** Every manual `ComponentDescriptor::action` closure that wanted to emit `ObservedChange` or `emit_commit` had to pin an explicit `.id(ids::...)`, clone `AgentRegistry` into the closure, and manually pass `id` + `current_change_source()`.
-- **Folded back (`crates/nsh-ui-agent`):**
-  - Added `ActionContext` (`id()`, `ref_id()`, `registry()`, `emit_change(...)`, `emit_change_with_source(...)`, `emit_commit()`) and `ComponentDescriptor::action_with_context(name, handler)` (also wired through `offPage` revealer expansion), while keeping existing `ComponentDescriptor::action(...)` 100% unchanged.
+- **Boilerplate reduction:** During the initial `v0.2.0` (`c58c57a`) integration on `nsh-core 0.7.2`, M3 carried a ~1,000+ line `agent_bridge.rs` duplicating control registration, manual `state_fn` / `emit_change` closures, custom `PartsContext` / `SyncFn` plumbing, and manual `revealed.sync()` calls alongside the real UI views.
+- **After upgrading to `v0.9.0` (`a622dc6` on `nsh-core 0.8.0`):**
+  - `agent_bridge.rs` shrunk to **59 lines**.
+  - **22/22 controls** across M3's sections (`Workspace`, `Company`, `Alan`, `Preferences`, `Governance`) bind directly via `use_*_parts` controllers, ambient `use_part` lookup, and `use_revealed_scope_unit` for conditional/overlay subtrees.
+  - Zero `revealed.sync()`, zero custom `PartsContext` / `SyncFn`, and zero legacy `inline.rs` calls remain.
+  - **Safety & Four Iron Rules:** Governance transitions remain `confirm`-gated and fail-closed over IPC (`fail_closed_confirm_policy` + two-phase HMAC `confirmToken`), and `.secret(true)` redacts credentials to `"[redacted]"` in both `snapshot()` and `observe()` streams.
+  - **Verification:** **61/61** `m3-nsh` tests and live `nsh-agent-mcp 0.9.0` E2E passed on macOS.
 
-### Lesson 3: Streaming `observe` & Read-Timeout Pitfalls on Multiplexed Unix Sockets
+---
 
-- **What happened in M3:** `dispatch_request` handled `ping`/`snapshot`/`query`/`act`, but `observe`/`unobserve` subscription bookkeeping lived privately inside `IpcServer`. When M3 multiplexed `nsh-agent/0.2` onto its existing control socket, it had to reimplement subscription tracking — and initially hit a subtle bug where the socket's 10-second idle `read_timeout` closed active `observe` connections (`WouldBlock`/`TimedOut`) instead of staying open while subscriptions were active.
-- **Folded back (`crates/nsh-ui-agent::ipc`):**
-  - Extracted and exported `ipc::IpcSession` (`new`, `with_allow`, `with_dispatcher`, `with_registry_and_dispatcher`, `handle_request`, `handle_value`, `handle_line`, `run_connection`, `has_subscriptions`, `subscription_count`, `should_continue_on_read_error`).
-  - `IpcServer` now delegates its own connection loop to `IpcSession`, and multiplexed sockets can reuse `handle_value` / `handle_line` / `should_continue_on_read_error` directly without duplicating subscription maps or read-timeout logic.
+## 3. Slowpage (`thinksmart-systems/slowpage`, `main` `8e3e638`)
 
-### Lesson 4: Target Resolution Clarity & `id` Fallback Parity
+- **Scope:** Second independent production `nsh-core 0.8.0` macOS app adopting `nsh-ui-sdk v0.9.0` (`agent_bridge.rs`: **220 production lines**).
+- **Hybrid Parts + Domain Escape Hatch pattern:**
+  - **15 snapshot components** built directly on `nsh-ui-nsh::parts` (`TabsParts`, `SelectParts`, `SwitchParts`, `InputParts::bind_text_input`, `ButtonParts`, `StatusParts`) with zero legacy `inline.rs` calls.
+  - **3 bespoke domain-specific reader controls** (`reader-navigation`, `reader-notes`, `library-books`) registered cleanly through the `register_control` escape hatch under `with_agent_scope`.
+  - Demonstrates that standard controls stay zero-boilerplate via Headless Parts while rich domain widgets (`reader-*`, `library-books`) keep custom actions/state without fighting the abstraction.
+- **Verification:** **9/9** CI checks and live `nsh-agent-mcp 0.9.0` E2E passed on macOS.
 
-- **What happened in M3:** Integrators naturally defined stable semantic IDs (`m3.workspace.tabs`, `m3.alan.stage_mode`) on descriptors, but `find_live_entry` only matched `ref` and case-insensitive `label`. Without an explicit fallback or documented order, callers risked assuming explicit `id`s were directly addressable in `act()` and `query({ within })`.
-- **Folded back (`spec/agent-protocol.md`, `crates/nsh-ui-agent`, `src/agent/registry.ts`):**
-  - Standardized and implemented a strict 3-tier target resolution order across both Rust and TSX:
-    1. Exact runtime `ref` (e.g., `"c1"`)
-    2. Case-insensitive trimmed `label`
-    3. Exact instance `id` fallback (skipping `hidden` entries)
-  - Live visible entries take precedence over `offPage` entries in both stacks, covered by matching unit tests in Rust and TSX.
+---
+
+## 4. Evolution Folded Back into `nsh-ui-sdk v0.9.0`
+
+Dogfooding across M3 and Slowpage drove the `v0.2.0` → `v0.9.0` architecture in `crates/nsh-ui-nsh`:
+
+1. **10 Modular Headless Parts (`crates/nsh-ui-nsh/src/parts/`):**
+   - `use_tabs_parts`, `use_select_parts`, `use_switch_parts`, `use_dialog_parts`, `use_list_parts`, `use_input_parts` (with `bind_text_input`), `use_button_parts`, `use_disclosure_parts`, `use_combobox_parts`, and `use_status_parts`.
+   - Each hook creates a single controller uniting `AgentRegistry` registration (`auto_observe: true`), accessibility metadata, native `RovingFocus` / `FocusScopeHandle`, and `ChangeSource::Pointer` user-event emission.
+   - Legacy overlapping helpers in `crates/nsh-ui-nsh/src/inline.rs` are marked `#[deprecated(since = "0.9.0")]`.
+
+2. **Ambient Parts Store + Lazy Scope Flush (`parts_store.rs` + `revealed.rs`):**
+   - Each `use_*_parts` call publishes its controller into the thread-local ambient store keyed by `(registry.instance_id(), TypeId::of::<T>(), id)` with generation-guarded `cleanup`.
+   - Child views retrieve controllers with `use_part` / `use_part_in` — eliminating custom `PartsContext` / `SyncFn` structs.
+   - If a part is requested before a dynamic `use_revealed_scope` / `use_revealed_scope_unit` effect has mounted it, `use_part_in` automatically flushes pending revealed scopes for that registry, eliminating manual `revealed.sync()` calls.
+
+3. **One-Line Root Bootstrap & Fail-Closed Two-Phase IPC (`agent.rs` + `ipc.rs`):**
+   - `use_agent_root()` initializes and provides the root `AgentRegistry`.
+   - `fail_closed_confirm_policy` + `dispatch_ipc_request` enforce two-phase HMAC `confirmToken` verification over `0o600` Unix sockets while preserving custom domain request multiplexing via `IpcSession`.
+   - `register_control` remains the clean escape hatch for bespoke domain widgets (`reader-navigation`, `reader-notes`, `library-books`).
+
+4. **End-to-End `nsh-agent-mcp 0.9.0` Verification:**
+   - Verified live stdio-to-Unix-socket MCP round-trips (`nsh_snapshot`, `nsh_query`, `nsh_act`) against both M3 and Slowpage on macOS, covering `offPage` auto-reveal, `[redacted]` secret masking, and fail-closed `confirmToken` retry flows.
