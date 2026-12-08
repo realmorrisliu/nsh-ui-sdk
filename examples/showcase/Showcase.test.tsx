@@ -1,48 +1,42 @@
 import { expect, open, test } from "nsh/test";
 
-test("Release Console cold start shows offPage Settings and redacts Signing API Key", async () => {
+test("Chat-to-UI cold start renders clean stage, offPage Security, and never leaks Signing API Key", async () => {
   const app = await open("./App.tsx");
-  await app.waitFor("Release Console");
-  await app.waitFor("Live AI Agent (MCP)");
-  await app.waitFor("Deployment Queue");
-  await app.waitUntil(() =>
-    app.texts().some((t) => t.includes("Signing API Key") || t.includes("redacted"))
-  );
-  await app.waitFor("offPage");
+  await app.waitFor("acme / web");
+  await app.waitFor("Europe (eu-west)");
+  await app.waitFor("Stable");
+  await app.waitFor("Security: offPage");
+  await app.waitFor("Send");
 
   const allText = app.texts().join("\n");
-  expect(allText).toContain("Auto-Deploy");
-  expect(allText).toContain("Purge Production Cache");
   expect(allText).not.toContain("nsh_live_9f4a8c2e1b");
 });
 
-test("AI Command 2 auto-reveals offPage Settings tab, enables Auto-Deploy, and keeps secret redacted", async () => {
+test("Pressing Send drives Region, Canary, auto-reveals Security offPage, and blocks on confirmToken", async () => {
   const app = await open("./App.tsx");
-  await app.waitFor("Deployment Queue");
-  await app.waitFor("offPage");
+  await app.waitFor("Security: offPage");
 
-  await app.press('2. "Enable Auto-Deploy in Settings"');
+  await app.press("role:button[Send]");
 
+  await app.waitFor("APPROVAL REQUIRED", { timeout: 6000 });
+  await app.waitFor("Approve & Run");
   await app.waitFor("Auto-Deploy Enabled");
-  await app.waitFor("Signing API Key");
-  await app.waitFor("Danger Zone · Edge CDN");
 
   const allText = app.texts().join("\n");
-  expect(allText).toContain("Auto-revealed offPage via Release Tabs -> settings");
+  expect(allText).toContain("Signing Key: [redacted]");
+  expect(allText).toContain("Auto-revealed offPage Security tab");
   expect(allText).not.toContain("nsh_live_9f4a8c2e1b");
+  expect(allText).not.toContain("Purged 1x");
 });
 
-test("AI Command 3 blocks Purge Production Cache fail-closed until human clicks Approve & Execute", async () => {
+test("Pressing Approve & Run verifies confirmToken and completes Production Cache purge", async () => {
   const app = await open("./App.tsx");
-  await app.waitFor("Deployment Queue");
+  await app.waitFor("Security: offPage");
 
-  await app.press('3. "Purge Production Cache"');
+  await app.press("role:button[Send]");
+  await app.waitFor("Approve & Run", { timeout: 6000 });
 
-  await app.waitFor("HUMAN APPROVAL REQUIRED");
-  await app.waitFor("Approve & Execute");
-  expect(app.shows("Purged 1x")).toBe(false);
-
-  await app.press("Approve & Execute");
-  await app.waitFor("APPROVED & Executed · Purge Production Cache (1x)");
+  await app.press("role:button[Approve & Run]");
+  await app.waitFor("Verified confirmToken · Production cache purged (1x)");
   await app.waitFor("Edge Cache: Purged 1x");
 });

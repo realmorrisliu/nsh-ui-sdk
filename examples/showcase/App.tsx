@@ -22,27 +22,30 @@ import {
   REDACTED,
   useAgentBinding,
 } from "nsh-ui-sdk/agent";
-import { observe, type ObservedChange } from "nsh-ui-sdk/observe";
 import {
   combobox,
   createTabsController,
   searchField,
-  sortableList,
   tabs,
 } from "nsh-ui-sdk/primitives";
 
-/** Custom host clear button delegated via `createParts` function target. */
-function CustomClearButton(props: ViewProps): JSX.Element {
+/** Custom clear slot component passed to `createParts`. */
+function ClearTagButton(props: ViewProps): JSX.Element {
   return (
     <View
       {...props}
-      class={props.class ?? "rounded-md border border-border bg-muted px-2.5 py-1.5"}
-    />
+      class={
+        props.class ??
+        "shrink-0 rounded-lg border border-border bg-muted px-2.5 py-1.5"
+      }
+    >
+      {props.children}
+    </View>
   );
 }
 
-/** Custom headless channel selector demonstrating `PropSpec.from` + `"scroll"` target. */
-const channelTagList = definePrimitive({
+/** Custom headless Release Channel primitive (`PropSpec.from` + `"scroll"` target). */
+const channelSegmented = definePrimitive({
   name: "tag-list",
   options: {
     activeTag: "string",
@@ -102,67 +105,33 @@ const channelTagList = definePrimitive({
 
 const SearchField = createParts(searchField, {
   input: "input",
-  clear: CustomClearButton,
+  clear: ClearTagButton,
 });
 const Tabs = createParts(tabs);
 const Combobox = createParts(combobox, { input: "input", content: "overlay" });
-const SortableList = createParts(sortableList);
-const ChannelTags = createParts(channelTagList, { root: "scroll" });
+const ChannelTags = createParts(channelSegmented, { root: "scroll" });
 
-const ENVIRONMENTS = [
-  { value: "production", label: "Production (us-east)" },
-  { value: "staging", label: "Staging (eu-west)" },
-  { value: "preview", label: "Preview" },
-  { value: "local", label: "Local" },
+const REGIONS = [
+  { value: "europe", label: "Europe (eu-west)" },
+  { value: "us-east", label: "North America (us-east)" },
+  { value: "ap-east", label: "Asia Pacific (ap-east)" },
 ];
-
-const INITIAL_PIPELINE = [
-  "Build universal binary",
-  "Sign & notarize DMG",
-  "Publish v0.9.0 release",
-];
-
-const STEP_META: Record<string, string> = {
-  "Build universal binary": "arm64 + x86_64",
-  "Sign & notarize DMG": "Developer ID",
-  "Publish v0.9.0 release": "GitHub + Brew",
-};
 
 const CHANNELS = ["Stable", "Beta", "Canary"];
 
-const RESERVED_KEYS = new Set([
-  "ref",
-  "component",
-  "label",
-  "section",
-  "row",
-  "confirm",
-  "offPage",
-  "reveals",
-  "items",
-  "more",
-  "text",
-  "actions",
-]);
+type FieldKey = "Region" | "Channel" | "Tag" | "Auto-Deploy" | "Signing Key" | "Purge Cache";
 
-function formatStateSummary(comp: AgentComponent): string {
-  const parts: string[] = [];
-  for (const [k, v] of Object.entries(comp)) {
-    if (RESERVED_KEYS.has(k) || v === undefined) continue;
-    if (Array.isArray(v)) {
-      parts.push(v.length > 0 ? `${k}: ${v.length} items (top: "${v[0]}")` : `${k}: []`);
-    } else {
-      parts.push(`${k}: ${JSON.stringify(v)}`);
-    }
-  }
-  return parts.length > 0 ? parts.join(" · ") : "ready";
+interface TraceEntry {
+  id: string;
+  target?: FieldKey;
+  code: string;
+  detail: string;
+  status: "active" | "done" | "blocked";
 }
 
-function formatObservedValue(value: unknown): string {
-  if (Array.isArray(value)) {
-    return value.length > 0 ? `[top: "${String(value[0])}"]` : "[]";
-  }
-  return JSON.stringify(value);
+interface PendingApproval {
+  detail: string;
+  token: string;
 }
 
 const isDesktop =
@@ -170,94 +139,204 @@ const isDesktop =
   platform.os === "windows" ||
   platform.os === "linux";
 
-interface PendingConfirmState {
-  ref: string;
-  action: string;
-  detail: string;
-  token: string;
+function pal() {
+  const dark = colorScheme() === "dark";
+  return {
+    dark,
+    sidebarBg: dark ? "#111114" : "#FFFFFF",
+    stageBg: dark ? "#09090B" : "#F4F4F6",
+    cardBg: dark ? "#141418" : "#FFFFFF",
+    surfaceBg: dark ? "#1C1C21" : "#F4F4F5",
+    inputBg: dark ? "#0E0E12" : "#FFFFFF",
+    border: dark ? "#27272A" : "#E4E4E7",
+    borderStrong: dark ? "#3F3F46" : "#D4D4D8",
+    text: dark ? "#FAFAFA" : "#09090B",
+    muted: dark ? "#A1A1AA" : "#71717A",
+    blue: dark ? "#3B82F6" : "#0070F3",
+    blueTint: dark ? "#172554" : "#EFF6FF",
+    blueChangedBorder: dark ? "#1D4ED8" : "#93C5FD",
+    blueText: dark ? "#60A5FA" : "#0070F3",
+    emerald: dark ? "#34D399" : "#059669",
+    emeraldTint: dark ? "#064E3B" : "#ECFDF5",
+    red: dark ? "#F87171" : "#DC2626",
+    redBorder: dark ? "#EF4444" : "#DC2626",
+    redTint: dark ? "#450A0A" : "#FEF2F2",
+    promptBg: dark ? "#1E1E24" : "#18181B",
+    promptText: "#FAFAFA",
+    cardShadow: dark
+      ? "0 2px 6px #00000066, 0 22px 48px #00000080"
+      : "0 1px 3px #0000000d, 0 18px 42px #00000014",
+    blueGlow: dark ? "0 0 0 3px #3B82F638" : "0 0 0 3px #0070F326",
+    redGlow: dark ? "0 0 0 3px #EF444438" : "0 0 0 3px #DC262626",
+  };
 }
 
-interface ObserveEntry {
-  id: string;
-  source: string;
+function SpotlightField(props: {
   label: string;
-  key: string;
-  valueText: string;
+  active: () => boolean;
+  changed: () => boolean;
+  danger?: boolean;
+  children: JSX.Element;
+}): JSX.Element {
+  return (
+    <View
+      style={{
+        borderRadius: 12,
+        borderWidth: 2,
+        borderColor:
+          props.active() && props.danger
+            ? pal().redBorder
+            : props.active()
+              ? pal().blue
+              : props.changed()
+                ? pal().blueChangedBorder
+                : "transparent",
+        backgroundColor:
+          props.active() && props.danger
+            ? pal().redTint
+            : props.active()
+              ? pal().blueTint
+              : "transparent",
+        padding: 10,
+        gap: 8,
+        ...(props.active()
+          ? { boxShadow: props.danger ? pal().redGlow : pal().blueGlow }
+          : {}),
+      }}
+    >
+      <View class="flex-row items-center justify-between gap-2">
+        <Text
+          style={{
+            fontFamily: "Menlo",
+            fontSize: 10,
+            letterSpacing: 0.6,
+            fontWeight: "600",
+            color:
+              props.active() && props.danger
+                ? pal().red
+                : props.active()
+                  ? pal().blueText
+                  : pal().muted,
+          }}
+        >
+          {props.label.toUpperCase()}
+        </Text>
+        {props.active() && props.danger ? (
+          <View
+            style={{
+              borderRadius: 999,
+              backgroundColor: pal().redBorder,
+              paddingLeft: 8,
+              paddingRight: 8,
+              paddingTop: 2,
+              paddingBottom: 2,
+            }}
+          >
+            <Text style={{ fontSize: 10, fontWeight: "700", color: "#FFFFFF" }}>
+              WAITING FOR APPROVAL
+            </Text>
+          </View>
+        ) : props.active() ? (
+          <View
+            style={{
+              borderRadius: 999,
+              backgroundColor: pal().blue,
+              paddingLeft: 8,
+              paddingRight: 8,
+              paddingTop: 2,
+              paddingBottom: 2,
+            }}
+          >
+            <Text style={{ fontSize: 10, fontWeight: "700", color: "#FFFFFF" }}>
+              AI EDITING
+            </Text>
+          </View>
+        ) : props.changed() ? (
+          <Text
+            style={{
+              fontFamily: "Menlo",
+              fontSize: 10,
+              fontWeight: "600",
+              color: pal().emerald,
+            }}
+          >
+            updated
+          </Text>
+        ) : null}
+      </View>
+      {props.children}
+    </View>
+  );
 }
 
 function AutoDeployRow(props: {
   checked: () => boolean;
   onSetChecked: (next: boolean) => void;
 }): JSX.Element {
-  const binding = useAgentBinding({
+  useAgentBinding({
     id: "settings-auto-deploy",
     component: "switch",
     label: () => "Auto-Deploy",
     state: () => ({ checked: props.checked() }),
     actions: {
       setChecked: (next: boolean) => {
-        const prev = props.checked();
         props.onSetChecked(next);
-        if (next !== prev) {
-          binding.emitChange("checked", next, prev, "agent-act");
-        }
         return true;
       },
       toggle: () => {
-        const prev = props.checked();
-        const next = !prev;
-        props.onSetChecked(next);
-        binding.emitChange("checked", next, prev, "agent-act");
+        props.onSetChecked(!props.checked());
         return true;
       },
     },
   });
 
   return (
-    <View class="gap-2 rounded-xl border border-border bg-card p-3.5">
-      <View class="flex-row items-center justify-between gap-2">
-        <View class="flex-1 min-w-0 gap-0.5">
-          <Text class="text-sm font-semibold text-foreground">Auto-Deploy on Push</Text>
-          <Text class="text-xs text-muted-foreground">
-            Automatically ship signed builds when main CI turns green
-          </Text>
-        </View>
+    <View class="flex-row items-center justify-between gap-3">
+      <View class="flex-1 min-w-0 gap-0.5">
+        <Text style={{ fontSize: 14, fontWeight: "600", color: pal().text }}>
+          Auto-Deploy on Push
+        </Text>
+        <Text style={{ fontSize: 12, color: pal().muted }}>
+          Ship signed builds automatically when CI turns green
+        </Text>
+      </View>
+      <View class="shrink-0 flex-row items-center gap-2.5">
         <View
-          class={
-            props.checked()
-              ? "shrink-0 rounded-full bg-primary px-2 py-0.5"
-              : "shrink-0 rounded-full border border-border bg-muted px-2 py-0.5"
-          }
+          style={{
+            borderRadius: 999,
+            borderWidth: 1,
+            borderColor: props.checked() ? pal().emerald : pal().border,
+            backgroundColor: props.checked() ? pal().emeraldTint : pal().surfaceBg,
+            paddingLeft: 8,
+            paddingRight: 8,
+            paddingTop: 2,
+            paddingBottom: 2,
+          }}
         >
           <Text
-            class={
-              props.checked()
-                ? "text-xs font-semibold text-primary-foreground"
-                : "text-xs font-medium text-muted-foreground"
-            }
+            style={{
+              fontFamily: "Menlo",
+              fontSize: 10,
+              fontWeight: "700",
+              color: props.checked() ? pal().emerald : pal().muted,
+            }}
           >
             {props.checked() ? "ON" : "OFF"}
           </Text>
         </View>
+        <Switch
+          accessibilityLabel="Auto-Deploy"
+          checked={props.checked()}
+          onChange={({ checked }) => props.onSetChecked(checked)}
+          class="flex-row items-center gap-2"
+          trackClass="w-11 rounded-full bg-muted p-0.5 checked:bg-primary"
+          thumbClass="size-5 rounded-full bg-card checked:translate-x-5"
+        >
+          <Text style={{ fontSize: 12, fontWeight: "600", color: pal().text }}>
+            {props.checked() ? "Auto-Deploy Enabled" : "Off"}
+          </Text>
+        </Switch>
       </View>
-      <Switch
-        accessibilityLabel="Auto-Deploy"
-        checked={props.checked()}
-        onChange={({ checked }) => {
-          const prev = props.checked();
-          props.onSetChecked(checked);
-          if (checked !== prev) {
-            binding.emitChange("checked", checked, prev, "press");
-          }
-        }}
-        class="flex-row items-center gap-3 pt-1"
-        trackClass="w-11 rounded-full bg-muted p-0.5 checked:bg-primary"
-        thumbClass="size-5 rounded-full bg-card checked:translate-x-5"
-      >
-        <Text class="text-sm font-medium text-foreground">
-          {props.checked() ? "Auto-Deploy Enabled" : "Auto-Deploy Disabled"}
-        </Text>
-      </Switch>
     </View>
   );
 }
@@ -267,7 +346,7 @@ function SigningKeyRow(props: {
   onUpdateSecret: (next: string) => void;
   onRotate: () => void;
 }): JSX.Element {
-  const binding = useAgentBinding({
+  useAgentBinding({
     id: "settings-signing-key",
     component: "secret-input",
     label: () => "Signing API Key",
@@ -275,50 +354,86 @@ function SigningKeyRow(props: {
     state: () => ({ value: props.secretValue() }),
     actions: {
       setValue: (next: string) => {
-        const prev = props.secretValue();
         props.onUpdateSecret(next);
-        binding.emitChange("value", next, prev, "agent-act");
         return true;
       },
       clear: () => {
-        const prev = props.secretValue();
         props.onUpdateSecret("");
-        binding.emitChange("value", "", prev, "agent-act");
         return true;
       },
     },
   });
 
   return (
-    <View class="gap-2 rounded-xl border border-border bg-card p-3.5">
+    <View class="gap-2">
       <View class="flex-row items-center justify-between gap-2">
-        <Text class="flex-1 min-w-0 text-sm font-semibold text-foreground">
+        <Text style={{ fontSize: 13, fontWeight: "600", color: pal().text }}>
           Signing API Key
         </Text>
-        <View class="shrink-0 rounded-full border border-border bg-muted px-2 py-0.5">
-          <Text class="text-xs font-medium text-muted-foreground">
-            {`secret -> ${REDACTED}`}
+        <View
+          style={{
+            borderRadius: 6,
+            borderWidth: 1,
+            borderColor: pal().border,
+            backgroundColor: pal().surfaceBg,
+            paddingLeft: 7,
+            paddingRight: 7,
+            paddingTop: 2,
+            paddingBottom: 2,
+          }}
+        >
+          <Text
+            style={{
+              fontFamily: "Menlo",
+              fontSize: 10,
+              fontWeight: "600",
+              color: pal().muted,
+            }}
+          >
+            {`AI sees ${REDACTED}`}
           </Text>
         </View>
       </View>
-      <View class="flex-row items-center justify-between gap-2 rounded-lg border border-input bg-background px-3 py-2">
-        <Text class="flex-1 min-w-0 text-sm font-medium text-foreground">
+      <View
+        class="flex-row items-center justify-between gap-2"
+        style={{
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: pal().border,
+          backgroundColor: pal().inputBg,
+          paddingLeft: 12,
+          paddingRight: 8,
+          paddingTop: 7,
+          paddingBottom: 7,
+        }}
+      >
+        <Text
+          style={{
+            fontFamily: "Menlo",
+            fontSize: 13,
+            color: pal().text,
+          }}
+        >
           {props.secretValue() ? "••••••••••••••••••••" : "(empty)"}
         </Text>
         <Button
-          onPress={() => {
-            const prev = props.secretValue();
-            props.onRotate();
-            binding.emitChange("value", props.secretValue(), prev, "press");
+          onPress={props.onRotate}
+          style={{
+            borderRadius: 6,
+            borderWidth: 1,
+            borderColor: pal().border,
+            backgroundColor: pal().surfaceBg,
+            paddingLeft: 10,
+            paddingRight: 10,
+            paddingTop: 4,
+            paddingBottom: 4,
           }}
-          class="shrink-0 rounded-md border border-border bg-muted px-2.5 py-1"
         >
-          <Text class="text-xs font-medium text-foreground">Rotate Key</Text>
+          <Text style={{ fontSize: 11, fontWeight: "600", color: pal().text }}>
+            Rotate
+          </Text>
         </Button>
       </View>
-      <Text class="text-xs text-muted-foreground">
-        Masked at runtime: AI snapshots and observe() only ever see [redacted]
-      </Text>
     </View>
   );
 }
@@ -327,7 +442,7 @@ function PurgeCacheRow(props: {
   purgeCount: () => number;
   onPurge: () => void;
 }): JSX.Element {
-  const binding = useAgentBinding({
+  useAgentBinding({
     id: "settings-purge-cache",
     component: "button",
     label: () => "Purge Production Cache",
@@ -335,48 +450,66 @@ function PurgeCacheRow(props: {
     state: () => ({ purgeCount: props.purgeCount() }),
     actions: {
       press: () => {
-        const prev = props.purgeCount();
         props.onPurge();
-        binding.emitChange("purgeCount", prev + 1, prev, "agent-act");
         return true;
       },
     },
   });
 
   return (
-    <View class="gap-2 rounded-xl border border-destructive bg-card p-3.5">
-      <View class="flex-row items-center justify-between gap-2">
-        <Text class="flex-1 min-w-0 text-sm font-semibold text-destructive">
-          Danger Zone · Edge CDN
+    <View class="flex-row items-center justify-between gap-3">
+      <View class="flex-1 min-w-0 gap-0.5">
+        <View class="flex-row items-center gap-2">
+          <Text style={{ fontSize: 13, fontWeight: "600", color: pal().red }}>
+            Purge Production Cache
+          </Text>
+          <View
+            style={{
+              borderRadius: 5,
+              borderWidth: 1,
+              borderColor: pal().redBorder,
+              backgroundColor: pal().redTint,
+              paddingLeft: 6,
+              paddingRight: 6,
+              paddingTop: 1,
+              paddingBottom: 1,
+            }}
+          >
+            <Text
+              style={{
+                fontFamily: "Menlo",
+                fontSize: 9,
+                fontWeight: "700",
+                color: pal().red,
+              }}
+            >
+              confirmToken
+            </Text>
+          </View>
+        </View>
+        <Text style={{ fontSize: 12, color: pal().muted }}>
+          {props.purgeCount() === 0
+            ? "Edge Cache: Warm (38 global regions)"
+            : `Edge Cache: Purged ${props.purgeCount()}x`}
         </Text>
-        <View class="shrink-0 rounded-full border border-destructive bg-muted px-2 py-0.5">
-          <Text class="text-xs font-semibold text-destructive">confirmToken</Text>
-        </View>
       </View>
-      <View class="flex-row items-center justify-between gap-3">
-        <View class="flex-1 min-w-0 gap-0.5">
-          <Text class="text-xs text-foreground">
-            {props.purgeCount() === 0
-              ? "Edge Cache: Warm (38 regions)"
-              : `Edge Cache: Purged ${props.purgeCount()}x`}
-          </Text>
-          <Text class="text-xs text-muted-foreground">
-            AI calls block fail-closed until a human approves confirmToken
-          </Text>
-        </View>
-        <Button
-          onPress={() => {
-            const prev = props.purgeCount();
-            props.onPurge();
-            binding.emitChange("purgeCount", prev + 1, prev, "press");
-          }}
-          class="shrink-0 rounded-md border border-destructive bg-background px-3 py-1.5"
-        >
-          <Text class="text-xs font-semibold text-destructive">
-            Purge Cache
-          </Text>
-        </Button>
-      </View>
+      <Button
+        onPress={props.onPurge}
+        style={{
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: pal().redBorder,
+          backgroundColor: pal().redTint,
+          paddingLeft: 12,
+          paddingRight: 12,
+          paddingTop: 7,
+          paddingBottom: 7,
+        }}
+      >
+        <Text style={{ fontSize: 12, fontWeight: "600", color: pal().red }}>
+          Purge Cache
+        </Text>
+      </Button>
     </View>
   );
 }
@@ -385,48 +518,38 @@ function App() {
   const agent = createAgent();
   const tabsCtrl = createTabsController<string>();
 
-  const activeTab = signal<string | null>("deployments");
-  const searchValue = signal("");
-  const environment = signal<string | null>("production");
+  const activeTab = signal<string | null>("general");
+  const region = signal<string | null>("europe");
   const channel = signal("Stable");
-  const pipelineOrder = signal<string[]>([...INITIAL_PIPELINE]);
+  const releaseTag = signal("v0.9.0");
 
   const autoDeploy = signal(false);
   const signingKey = signal("nsh_live_9f4a8c2e1b");
   const keyVersion = signal(1);
   const purgeCount = signal(0);
 
-  const snapshotItems = signal<AgentComponent[]>([]);
-  const observeFeed = signal<ObserveEntry[]>([]);
-  const mcpCallTitle = signal("Idle · click an AI Command above, or Play Story");
-  const mcpCallDetail = signal(
-    "Semantic tree exposes every control + offPage tabs without pixels"
-  );
-  const mcpCallOk = signal(true);
-  const pendingConfirm = signal<PendingConfirmState | null>(null);
+  const sent = signal(false);
+  const running = signal(false);
+  const activeField = signal<FieldKey | null>(null);
+  const changedFields = signal<FieldKey[]>([]);
+  const tabsHighlighted = signal(false);
+  const trace = signal<TraceEntry[]>([]);
+  const pendingApproval = signal<PendingApproval | null>(null);
+  const outcomeNote = signal<{ ok: boolean; text: string } | null>(null);
 
-  const demoRunning = signal(false);
-  const demoStepLabel = signal("Ready · 16s Walkthrough");
-
-  let observeSeq = 0;
-  let demoTimers: ReturnType<typeof setTimeout>[] = [];
+  let seq = 0;
+  let timers: ReturnType<typeof setTimeout>[] = [];
   let undeclareList: Array<() => void> = [];
 
-  const clearDemoTimers = () => {
-    for (const id of demoTimers) clearTimeout(id);
-    demoTimers = [];
+  const clearTimers = () => {
+    for (const id of timers) clearTimeout(id);
+    timers = [];
   };
-  cleanup(clearDemoTimers);
+  cleanup(clearTimers);
   cleanup(() => {
     for (const u of undeclareList) u();
     undeclareList = [];
   });
-
-  const refreshSnapshot = () => {
-    const snap = agent.snapshot();
-    snapshotItems.set(snap);
-    return snap;
-  };
 
   const initTimer = setTimeout(() => {
     undeclareList.push(
@@ -434,113 +557,177 @@ function App() {
         id: "settings-auto-deploy",
         component: "switch",
         label: "Auto-Deploy",
-        section: "Settings",
-        revealBy: "Release Tabs",
-        revealValue: "settings",
+        section: "Security",
+        revealBy: "Project Tabs",
+        revealValue: "security",
         actions: ["setChecked", "toggle"],
       }),
       declareOffPage({
         id: "settings-signing-key",
         component: "secret-input",
         label: "Signing API Key",
-        section: "Settings",
+        section: "Security",
         secret: true,
-        revealBy: "Release Tabs",
-        revealValue: "settings",
+        revealBy: "Project Tabs",
+        revealValue: "security",
         actions: ["setValue", "clear"],
       }),
       declareOffPage({
         id: "settings-purge-cache",
         component: "button",
         label: "Purge Production Cache",
-        section: "Settings",
+        section: "Security",
         confirm: "Purge live Production CDN & edge caches?",
-        revealBy: "Release Tabs",
-        revealValue: "settings",
+        revealBy: "Project Tabs",
+        revealValue: "security",
         actions: ["press"],
       })
     );
-    refreshSnapshot();
   }, 0);
   cleanup(() => clearTimeout(initTimer));
 
-  observe((change: ObservedChange) => {
-    const isAgent = change.source === "agent" || change.reason === "agent-act";
-    const entry: ObserveEntry = {
-      id: `obs-${++observeSeq}`,
-      source: isAgent ? "agent" : change.source,
-      label: change.label ?? change.component,
-      key: change.key,
-      valueText: formatObservedValue(change.value),
+  const markDone = (key: FieldKey) => {
+    if (!changedFields().includes(key)) {
+      changedFields.set([...changedFields(), key]);
+    }
+  };
+
+  const addTrace = (entry: Omit<TraceEntry, "id">) => {
+    const prev = trace().map((t) =>
+      t.status === "active" ? { ...t, status: "done" as const } : t
+    );
+    trace.set([...prev, { ...entry, id: `tr-${++seq}` }]);
+  };
+
+  const resetAll = () => {
+    clearTimers();
+    sent.set(false);
+    running.set(false);
+    activeField.set(null);
+    changedFields.set([]);
+    tabsHighlighted.set(false);
+    trace.set([]);
+    pendingApproval.set(null);
+    outcomeNote.set(null);
+    activeTab.set("general");
+    region.set("europe");
+    channel.set("Stable");
+    releaseTag.set("v0.9.0");
+    autoDeploy.set(false);
+    purgeCount.set(0);
+  };
+
+  const runPromptSequence = (autoApproveAfterDelay: boolean) => {
+    if (running()) return;
+    resetAll();
+    sent.set(true);
+    running.set(true);
+
+    const stepDelay = autoApproveAfterDelay ? 1050 : 600;
+
+    const schedule = (ms: number, fn: () => void | Promise<void>) => {
+      const id = setTimeout(() => {
+        void fn();
+      }, ms);
+      timers.push(id);
     };
-    observeFeed.set([entry, ...observeFeed().slice(0, 2)]);
-  });
 
-  const runInspect = () => {
-    pendingConfirm.set(null);
-    const snap = refreshSnapshot();
-    const offCount = snap.filter((c) => c.offPage).length;
-    mcpCallOk.set(true);
-    mcpCallTitle.set(`nsh_snapshot() -> ${snap.length} controls (${offCount} offPage)`);
-    mcpCallDetail.set(
-      "Settings controls discovered pre-mount; Signing API Key locked to [redacted]"
-    );
-  };
-
-  const runEnableAutoDeploy = async () => {
-    pendingConfirm.set(null);
-    const before = agent.snapshot().find((c) => c.label === "Auto-Deploy");
-    const wasOffPage = Boolean(before?.offPage);
-    const [res] = await agent.act([
-      { ref: "Auto-Deploy", action: "setChecked", args: [true] },
-    ]);
-    refreshSnapshot();
-    setTimeout(() => refreshSnapshot(), 30);
-    if (res.ok) {
-      mcpCallOk.set(true);
-      mcpCallTitle.set(
-        `nsh_act({ ref: "Auto-Deploy", action: "setChecked", args: [true] })`
-      );
-      mcpCallDetail.set(
-        wasOffPage
-          ? "Auto-revealed offPage via Release Tabs -> settings · checked: true"
-          : "Executed directly on Settings -> Auto-Deploy · checked: true"
-      );
-    } else {
-      mcpCallOk.set(false);
-      mcpCallTitle.set(`Blocked: ${res.error ?? "error"}`);
-      mcpCallDetail.set(res.detail ?? "Action failed");
-    }
-  };
-
-  const runTriggerPurge = async () => {
-    const [res] = await agent.act(
-      [{ ref: "Purge Production Cache", action: "press" }],
-      { twoPhaseConfirm: true }
-    );
-    refreshSnapshot();
-    if (!res.ok && res.error === "confirmation-required" && res.confirmToken) {
-      pendingConfirm.set({
-        ref: res.ref,
-        action: res.action,
-        detail: res.detail ?? "Purge live Production CDN & edge caches?",
-        token: res.confirmToken,
+    schedule(180, () => {
+      const snap: AgentComponent[] = agent.snapshot();
+      const offCount = snap.filter((c) => c.offPage).length;
+      const secretComp = snap.find((c) => c.label === "Signing API Key");
+      addTrace({
+        code: "nsh_snapshot()",
+        detail: `${snap.length} controls (${offCount} offPage) · Signing Key: ${String(secretComp?.value ?? REDACTED)}`,
+        status: "active",
       });
-      mcpCallOk.set(false);
-      mcpCallTitle.set("BLOCKED · confirmation-required (fail-closed)");
-      mcpCallDetail.set(
-        `Minted HMAC confirmToken (${res.confirmToken.slice(0, 18)}...)`
+    });
+
+    schedule(180 + stepDelay, async () => {
+      activeField.set("Region");
+      await agent.act([{ ref: "Region", action: "open" }]);
+      await new Promise((r) => setTimeout(r, 80));
+      const [res] = await agent.act([
+        { ref: "Region", action: "setValue", args: ["ap-east"] },
+        { ref: "Region", action: "close" },
+      ]);
+      if (res.ok) {
+        markDone("Region");
+        addTrace({
+          target: "Region",
+          code: 'nsh_act("Region", "ap-east")',
+          detail: "Region updated -> Asia Pacific (ap-east)",
+          status: "active",
+        });
+      }
+    });
+
+    schedule(180 + stepDelay * 2 + 120, async () => {
+      activeField.set("Channel");
+      const [res] = await agent.act([
+        { ref: "Release Channel", action: "selectTag", args: ["Canary"] },
+      ]);
+      if (res.ok) {
+        markDone("Channel");
+        addTrace({
+          target: "Channel",
+          code: 'nsh_act("Release Channel", "Canary")',
+          detail: "Channel updated -> Canary",
+          status: "active",
+        });
+      }
+    });
+
+    schedule(180 + stepDelay * 3 + 120, async () => {
+      tabsHighlighted.set(true);
+      activeField.set("Auto-Deploy");
+      const [res] = await agent.act([
+        { ref: "Auto-Deploy", action: "setChecked", args: [true] },
+      ]);
+      if (res.ok) {
+        markDone("Auto-Deploy");
+        addTrace({
+          target: "Auto-Deploy",
+          code: 'nsh_act("Auto-Deploy", true)',
+          detail: "Auto-revealed offPage Security tab -> checked: true",
+          status: "active",
+        });
+      }
+      setTimeout(() => tabsHighlighted.set(false), 600);
+    });
+
+    schedule(180 + stepDelay * 4 + 120, async () => {
+      activeField.set("Purge Cache");
+      const [res] = await agent.act(
+        [{ ref: "Purge Production Cache", action: "press" }],
+        { twoPhaseConfirm: true }
       );
-    } else if (res.ok) {
-      pendingConfirm.set(null);
-      mcpCallOk.set(true);
-      mcpCallTitle.set(`Executed Purge Production Cache (purgeCount: ${purgeCount()})`);
-      mcpCallDetail.set("Completed cache purge");
+      if (!res.ok && res.error === "confirmation-required" && res.confirmToken) {
+        addTrace({
+          target: "Purge Cache",
+          code: 'nsh_act("Purge Production Cache")',
+          detail: "Blocked fail-closed · confirmation-required",
+          status: "blocked",
+        });
+        pendingApproval.set({
+          detail: res.detail ?? "Purge live Production CDN & edge caches?",
+          token: res.confirmToken,
+        });
+        if (!autoApproveAfterDelay) {
+          running.set(false);
+        }
+      }
+    });
+
+    if (autoApproveAfterDelay) {
+      schedule(180 + stepDelay * 4 + 2700, async () => {
+        await approveConfirm();
+      });
     }
   };
 
-  const approvePendingConfirm = async () => {
-    const pending = pendingConfirm();
+  const approveConfirm = async () => {
+    const pending = pendingApproval();
     if (!pending) return;
     const [res] = await agent.act(
       [
@@ -552,733 +739,927 @@ function App() {
       ],
       { twoPhaseConfirm: true }
     );
-    pendingConfirm.set(null);
-    refreshSnapshot();
+    pendingApproval.set(null);
+    running.set(false);
     if (res.ok) {
-      mcpCallOk.set(true);
-      mcpCallTitle.set(
-        `APPROVED & Executed · Purge Production Cache (${purgeCount()}x)`
+      markDone("Purge Cache");
+      activeField.set(null);
+      trace.set(
+        trace().map((t) =>
+          t.status === "blocked" || t.status === "active"
+            ? { ...t, status: "done" }
+            : t
+        )
       );
-      mcpCallDetail.set(
-        `Verified confirmToken ${pending.token.slice(0, 18)}... -> Edge cache cleared`
-      );
-    } else {
-      mcpCallOk.set(false);
-      mcpCallTitle.set(`Verification failed: ${res.error ?? "denied"}`);
-      mcpCallDetail.set(res.detail ?? "Token verification rejected");
+      outcomeNote.set({
+        ok: true,
+        text: `Verified confirmToken · Production cache purged (${purgeCount()}x)`,
+      });
     }
   };
 
-  const denyPendingConfirm = () => {
-    const pending = pendingConfirm();
-    if (!pending) return;
-    pendingConfirm.set(null);
-    mcpCallOk.set(false);
-    mcpCallTitle.set("DENIED by human · Purge Production Cache blocked");
-    mcpCallDetail.set("No mutation occurred; confirmToken discarded");
+  const denyConfirm = () => {
+    if (!pendingApproval()) return;
+    pendingApproval.set(null);
+    activeField.set(null);
+    running.set(false);
+    outcomeNote.set({
+      ok: false,
+      text: "Denied by human · Production cache untouched",
+    });
   };
 
-  const resetAll = () => {
-    clearDemoTimers();
-    demoRunning.set(false);
-    demoStepLabel.set("Ready · 16s Walkthrough");
-    activeTab.set("deployments");
-    searchValue.set("");
-    environment.set("production");
-    channel.set("Stable");
-    pipelineOrder.set([...INITIAL_PIPELINE]);
-    autoDeploy.set(false);
-    purgeCount.set(0);
-    pendingConfirm.set(null);
-    observeFeed.set([]);
-    mcpCallOk.set(true);
-    mcpCallTitle.set("Idle · click an AI Command above, or Play Story");
-    mcpCallDetail.set(
-      "Semantic tree exposes every control + offPage tabs without pixels"
-    );
-    setTimeout(() => refreshSnapshot(), 20);
-  };
+  const regionLabel = () =>
+    REGIONS.find((r) => r.value === region())?.label ?? "Select region";
 
-  const playStory = () => {
-    if (demoRunning()) {
-      clearDemoTimers();
-      demoRunning.set(false);
-      demoStepLabel.set("Stopped");
-      return;
+  const stageStatus = () => {
+    const p = pal();
+    if (pendingApproval()) {
+      return {
+        dot: p.red,
+        bg: p.redTint,
+        border: p.redBorder,
+        textColor: p.red,
+        label: "Paused · Waiting for human approval",
+      };
     }
-    resetAll();
-    demoRunning.set(true);
-
-    const schedule = (ms: number, label: string, fn: () => void | Promise<void>) => {
-      const id = setTimeout(() => {
-        if (!demoRunning()) return;
-        demoStepLabel.set(label);
-        void fn();
-      }, ms);
-      demoTimers.push(id);
+    if (activeField()) {
+      return {
+        dot: p.blue,
+        bg: p.blueTint,
+        border: p.blueChangedBorder,
+        textColor: p.blueText,
+        label: `AI operating · ${activeField()}`,
+      };
+    }
+    if (outcomeNote()?.ok) {
+      return {
+        dot: p.emerald,
+        bg: p.emeraldTint,
+        border: p.emerald,
+        textColor: p.emerald,
+        label: "Completed · 4 semantic actions, 0 screenshots",
+      };
+    }
+    return {
+      dot: p.muted,
+      bg: p.cardBg,
+      border: p.border,
+      textColor: p.muted,
+      label: "Native macOS App · Built with nsh-ui-sdk",
     };
-
-    schedule(350, "Step 1/4 · AI inspects live semantic tree (3 offPage)", () => {
-      runInspect();
-    });
-
-    schedule(3100, "Step 2/4 · AI switches Channel -> Canary & prioritizes Publish", async () => {
-      await agent.act([
-        { ref: "Release Channel", action: "selectTag", args: ["Canary"] },
-        { ref: "Deployment Queue", action: "move", args: ["Publish v0.9.0 release", 0] },
-      ]);
-      refreshSnapshot();
-      mcpCallOk.set(true);
-      mcpCallTitle.set(
-        `nsh_act([Release Channel -> "Canary", Deployment Queue.move -> top])`
-      );
-      mcpCallDetail.set("Zero pixel clicks: direct semantic action batch succeeded");
-    });
-
-    schedule(6400, "Step 3/4 · AI auto-reveals offPage Settings -> Auto-Deploy ON", async () => {
-      await runEnableAutoDeploy();
-    });
-
-    schedule(10000, "Step 4/4 · Fail-closed confirmToken gate waits for Human", async () => {
-      await runTriggerPurge();
-    });
-
-    schedule(13400, "Approved · Executing with signed confirmToken", async () => {
-      await approvePendingConfirm();
-    });
-
-    schedule(15600, "Story complete · Ready for replay", () => {
-      demoRunning.set(false);
-    });
   };
 
-  const filteredPipeline = () => {
-    const q = searchValue().trim().toLowerCase();
-    const list = pipelineOrder();
-    if (!q) return list;
-    return list.filter((step) => step.toLowerCase().includes(q));
+  const phraseStyle = (key: FieldKey, isDanger = false) => {
+    const isActive = activeField() === key;
+    const isDone = changedFields().includes(key);
+    if (isActive && isDanger) {
+      return { color: "#FCA5A5", fontWeight: "700" as const };
+    }
+    if (isActive) {
+      return { color: "#60A5FA", fontWeight: "700" as const };
+    }
+    if (isDone) {
+      return { color: "#6EE7B7", fontWeight: "600" as const };
+    }
+    return { color: "#E4E4E7", fontWeight: "400" as const };
   };
 
-  const envDisplayLabel = () =>
-    ENVIRONMENTS.find((e) => e.value === environment())?.label ?? "Select target";
-
-  const offPageCount = () => snapshotItems().filter((c) => c.offPage).length;
-  const schemeLabel = () => (colorScheme() === "dark" ? "Light" : "Dark");
-
-  const searchCard = (
-    <View class="flex-1 min-w-0 gap-2 rounded-xl border border-border bg-card p-3.5">
-      <View class="flex-row items-center justify-between gap-2">
-        <Text class="flex-1 min-w-0 text-xs font-semibold text-muted-foreground">
-          Filter Pipeline
-        </Text>
-        <View class="shrink-0 rounded-full bg-muted px-2 py-0.5">
-          <Text class="text-xs text-muted-foreground">
-            {`${filteredPipeline().length}/${pipelineOrder().length}`}
-          </Text>
-        </View>
-      </View>
-      <SearchField.Root
-        accessibilityLabel="Filter Pipeline"
-        value={searchValue()}
-        onValueChange={(v) => searchValue.set(v)}
-        class="flex-row items-center gap-2"
+  const chatSidebar = (
+    <View
+      class={isDesktop ? "shrink-0 flex-col justify-between" : "w-full"}
+      style={{
+        ...(isDesktop ? { width: 440 } : {}),
+        backgroundColor: pal().sidebarBg,
+        borderRightWidth: isDesktop ? 1 : 0,
+        borderBottomWidth: isDesktop ? 0 : 1,
+        borderColor: pal().border,
+      }}
+    >
+      {/* Header */}
+      <View
+        class="gap-1 px-5 py-4"
+        style={{ borderBottomWidth: 1, borderColor: pal().border }}
       >
-        <SearchField.Input
-          placeholder="Filter release steps..."
-          class="flex-1 min-w-0 rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground"
-        />
-        <SearchField.Clear class="shrink-0 rounded-md border border-border bg-muted px-2.5 py-1.5">
-          <Text class="text-xs font-medium text-foreground">Clear</Text>
-        </SearchField.Clear>
-      </SearchField.Root>
-    </View>
-  );
-
-  const envCard = (
-    <View class="flex-1 min-w-0 gap-2 rounded-xl border border-border bg-card p-3.5">
-      <View class="flex-row items-center justify-between gap-2">
-        <Text class="flex-1 min-w-0 text-xs font-semibold text-muted-foreground">
-          Target Environment
-        </Text>
-        <View class="shrink-0 rounded-full bg-muted px-2 py-0.5">
-          <Text class="text-xs text-muted-foreground">combobox</Text>
-        </View>
-      </View>
-      <Combobox.Root
-        accessibilityLabel="Target Environment"
-        value={environment()}
-        onValueChange={(v) => environment.set(v)}
-        class="gap-1.5"
-      >
-        <Combobox.Trigger class="flex-row items-center justify-between rounded-md border border-input bg-background px-3 py-1.5">
-          <Text class="text-sm font-medium text-foreground">{envDisplayLabel()}</Text>
-        </Combobox.Trigger>
-        <Combobox.Content class="w-64 gap-1 rounded-xl border border-border bg-popover p-2">
-          <Combobox.Input
-            placeholder="Filter environments..."
-            class="rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground"
-          />
-          <Each of={ENVIRONMENTS} key={(item) => item.value}>
-            {(item) => (
-              <Combobox.Item
-                value={item().value}
-                label={item().label}
-                class="rounded-md px-2.5 py-1.5 selected:bg-primary"
+        <View class="flex-row items-center justify-between gap-2">
+          <View class="flex-row items-center gap-2">
+            <View
+              style={{
+                width: 8,
+                height: 8,
+                borderRadius: 999,
+                backgroundColor: pal().blue,
+              }}
+            />
+            <Text style={{ fontSize: 15, fontWeight: "700", color: pal().text }}>
+              nsh-ui-sdk
+            </Text>
+            <View
+              style={{
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: pal().border,
+                backgroundColor: pal().surfaceBg,
+                paddingLeft: 7,
+                paddingRight: 7,
+                paddingTop: 2,
+                paddingBottom: 2,
+              }}
+            >
+              <Text
+                style={{
+                  fontFamily: "Menlo",
+                  fontSize: 10,
+                  fontWeight: "600",
+                  color: pal().muted,
+                }}
               >
-                {(state) => (
-                  <Text
-                    class={
-                      state().selected
-                        ? "text-sm font-medium text-primary-foreground"
-                        : "text-sm text-foreground"
-                    }
-                  >
-                    {item().label}
-                  </Text>
-                )}
-              </Combobox.Item>
-            )}
-          </Each>
-        </Combobox.Content>
-      </Combobox.Root>
-    </View>
-  );
-
-  const channelCard = (
-    <View class="gap-2 rounded-xl border border-border bg-card p-3.5">
-      <View class="flex-row items-center justify-between gap-2">
-        <Text class="flex-1 min-w-0 text-xs font-semibold text-muted-foreground">
-          Release Channel
-        </Text>
-        <Text class="shrink-0 text-xs font-medium text-foreground">
-          {`Active: ${channel()}`}
+                nsh-agent/0.3
+              </Text>
+            </View>
+          </View>
+          <Button
+            accessibilityLabel="Toggle Color Scheme"
+            onPress={() => setColorScheme(pal().dark ? "light" : "dark")}
+            style={{
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: pal().border,
+              backgroundColor: pal().surfaceBg,
+              paddingLeft: 10,
+              paddingRight: 10,
+              paddingTop: 5,
+              paddingBottom: 5,
+            }}
+          >
+            <Text style={{ fontSize: 11, fontWeight: "600", color: pal().text }}>
+              {pal().dark ? "Light" : "Dark"}
+            </Text>
+          </Button>
+        </View>
+        <Text style={{ fontSize: 12, color: pal().muted }}>
+          Natural language drives live native UI. Zero screenshots.
         </Text>
       </View>
-      <ChannelTags.Root
-        horizontal
-        activeTag={channel()}
-        onActiveTagChange={(t) => channel.set(t)}
-        contentClass="flex-row gap-2"
-      >
-        <Each of={CHANNELS} key={(c) => c}>
-          {(ch) => (
-            <ChannelTags.Item value={ch()}>
-              <ChannelTags.Badge>
-                {(state) => (
+
+      {/* Transcript */}
+      <Scroll class="flex-1 min-h-0" contentClass="gap-3.5 p-5">
+        {!sent() ? (
+          <View class="flex-1 justify-center gap-3 pt-4">
+            <Text
+              style={{
+                fontSize: 14,
+                lineHeight: 22,
+                color: pal().text,
+              }}
+            >
+              Use the prompt below to watch an AI agent inspect this native
+              macOS card, update controls directly, auto-open Security, and
+              pause for your approval.
+            </Text>
+            <View class="flex-row flex-wrap gap-1.5">
+              <Each
+                of={[
+                  "0 screenshots",
+                  "offPage auto-reveal",
+                  "[redacted] secrets",
+                  "confirmToken gate",
+                ]}
+                key={(chip) => chip}
+              >
+                {(chip) => (
                   <View
-                    class={
-                      state().active
-                        ? "rounded-lg border border-primary bg-primary px-3.5 py-1.5"
-                        : "rounded-lg border border-border bg-background px-3.5 py-1.5"
-                    }
+                    style={{
+                      borderRadius: 999,
+                      borderWidth: 1,
+                      borderColor: pal().border,
+                      backgroundColor: pal().surfaceBg,
+                      paddingLeft: 9,
+                      paddingRight: 9,
+                      paddingTop: 3,
+                      paddingBottom: 3,
+                    }}
                   >
                     <Text
-                      class={
-                        state().active
-                          ? "text-xs font-semibold text-primary-foreground"
-                          : "text-xs font-medium text-foreground"
-                      }
+                      style={{
+                        fontFamily: "Menlo",
+                        fontSize: 10,
+                        color: pal().muted,
+                      }}
                     >
-                      {state().inheritedValue}
+                      {chip()}
                     </Text>
                   </View>
                 )}
-              </ChannelTags.Badge>
-            </ChannelTags.Item>
-          )}
-        </Each>
-      </ChannelTags.Root>
-    </View>
-  );
-
-  const queueCard = (
-    <View class="gap-2.5 rounded-xl border border-border bg-card p-3.5">
-      <View class="flex-row items-center justify-between gap-2">
-        <View class="flex-1 min-w-0 gap-0.5">
-          <Text class="text-sm font-semibold text-foreground">Deployment Queue</Text>
-          <Text class="text-xs text-muted-foreground">
-            SortableList primitive · semantic move & priority ordering
-          </Text>
-        </View>
-        <Button
-          onPress={() => {
-            const cur = pipelineOrder();
-            if (cur.length > 1) {
-              pipelineOrder.set([cur[cur.length - 1], ...cur.slice(0, cur.length - 1)]);
-            }
-          }}
-          class="shrink-0 rounded-md border border-border bg-background px-2.5 py-1"
-        >
-          <Text class="text-xs font-medium text-foreground">Promote Last</Text>
-        </Button>
-      </View>
-      <SortableList.Root
-        accessibilityLabel="Deployment Queue"
-        order={pipelineOrder()}
-        onOrderChange={(next) => pipelineOrder.set(next)}
-        class="gap-1.5"
-      >
-        <Each of={filteredPipeline()} key={(step) => step}>
-          {(step, idx) => (
-            <SortableList.Item
-              value={step()}
-              label={step()}
-              class="flex-row items-center justify-between gap-2 rounded-lg border border-border bg-background px-3 py-2"
+              </Each>
+            </View>
+          </View>
+        ) : (
+          <View class="gap-3.5">
+            {/* User prompt bubble with live phrase highlights */}
+            <View
+              style={{
+                marginLeft: 20,
+                borderRadius: 16,
+                backgroundColor: pal().promptBg,
+                paddingLeft: 14,
+                paddingRight: 14,
+                paddingTop: 12,
+                paddingBottom: 12,
+              }}
             >
-              <View class="flex-1 min-w-0 flex-row items-center gap-2.5">
-                <View class="shrink-0 rounded bg-muted px-1.5 py-0.5">
-                  <Text class="text-xs font-bold text-foreground">{`${idx() + 1}`}</Text>
+              <Text style={{ fontSize: 13.5, lineHeight: 20, color: pal().promptText }}>
+                {"Switch region to "}
+                <Text style={phraseStyle("Region")}>Asia Pacific</Text>
+                {", set channel to "}
+                <Text style={phraseStyle("Channel")}>Canary</Text>
+                {", enable "}
+                <Text style={phraseStyle("Auto-Deploy")}>Auto-Deploy in Security</Text>
+                {", and "}
+                <Text style={phraseStyle("Purge Cache", true)}>
+                  purge the production cache
+                </Text>
+                {"."}
+              </Text>
+            </View>
+
+            {/* Streaming tool calls */}
+            <Each of={trace()} key={(t) => t.id}>
+              {(item) => (
+                <View
+                  style={{
+                    borderLeftWidth: 2,
+                    borderColor:
+                      item().status === "blocked"
+                        ? pal().redBorder
+                        : item().status === "active"
+                          ? pal().blue
+                          : pal().borderStrong,
+                    backgroundColor:
+                      item().status === "blocked"
+                        ? pal().redTint
+                        : item().status === "active"
+                          ? pal().blueTint
+                          : "transparent",
+                    borderRadius: 6,
+                    paddingLeft: 10,
+                    paddingRight: 8,
+                    paddingTop: 5,
+                    paddingBottom: 5,
+                    gap: 2,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontFamily: "Menlo",
+                      fontSize: 11.5,
+                      fontWeight:
+                        item().status === "active" || item().status === "blocked"
+                          ? "700"
+                          : "600",
+                      color:
+                        item().status === "blocked"
+                          ? pal().red
+                          : item().status === "active"
+                            ? pal().blueText
+                            : pal().text,
+                    }}
+                  >
+                    {`-> ${item().code}`}
+                  </Text>
+                  <Text
+                    style={{
+                      fontFamily: "Menlo",
+                      fontSize: 11,
+                      color:
+                        item().status === "blocked" ? pal().red : pal().muted,
+                    }}
+                  >
+                    {item().detail}
+                  </Text>
                 </View>
-                <Text class="flex-1 min-w-0 text-sm font-medium text-foreground">
-                  {step()}
+              )}
+            </Each>
+
+            {/* Inline Human Approval Card */}
+            {pendingApproval() ? (
+              <View
+                style={{
+                  borderRadius: 12,
+                  borderWidth: 1.5,
+                  borderColor: pal().redBorder,
+                  backgroundColor: pal().redTint,
+                  padding: 12,
+                  gap: 8,
+                }}
+              >
+                <View class="flex-row items-center justify-between gap-2">
+                  <Text
+                    style={{
+                      fontFamily: "Menlo",
+                      fontSize: 11,
+                      fontWeight: "700",
+                      color: pal().red,
+                    }}
+                  >
+                    APPROVAL REQUIRED
+                  </Text>
+                  <View
+                    style={{
+                      borderRadius: 5,
+                      backgroundColor: pal().redBorder,
+                      paddingLeft: 7,
+                      paddingRight: 7,
+                      paddingTop: 2,
+                      paddingBottom: 2,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontFamily: "Menlo",
+                        fontSize: 9.5,
+                        fontWeight: "700",
+                        color: "#FFFFFF",
+                      }}
+                    >
+                      BLOCKED
+                    </Text>
+                  </View>
+                </View>
+                <Text style={{ fontSize: 13, fontWeight: "600", color: pal().text }}>
+                  {pendingApproval()!.detail}
+                </Text>
+                <Text style={{ fontFamily: "Menlo", fontSize: 10.5, color: pal().muted }}>
+                  {`confirmToken · ${pendingApproval()!.token.slice(0, 24)}...`}
+                </Text>
+                <View class="flex-row gap-2 pt-1">
+                  <Button
+                    accessibilityLabel="Deny"
+                    onPress={denyConfirm}
+                    style={{
+                      flex: 1,
+                      alignItems: "center",
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: pal().borderStrong,
+                      backgroundColor: pal().cardBg,
+                      paddingTop: 7,
+                      paddingBottom: 7,
+                    }}
+                  >
+                    <Text style={{ fontSize: 12, fontWeight: "600", color: pal().text }}>
+                      Deny
+                    </Text>
+                  </Button>
+                  <Button
+                    accessibilityLabel="Approve & Run"
+                    onPress={approveConfirm}
+                    style={{
+                      flex: 1,
+                      alignItems: "center",
+                      borderRadius: 8,
+                      backgroundColor: pal().blue,
+                      paddingTop: 7,
+                      paddingBottom: 7,
+                    }}
+                  >
+                    <Text style={{ fontSize: 12, fontWeight: "600", color: "#FFFFFF" }}>
+                      Approve & Run
+                    </Text>
+                  </Button>
+                </View>
+              </View>
+            ) : null}
+
+            {/* Final result pill */}
+            {outcomeNote() ? (
+              <View
+                style={{
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: outcomeNote()!.ok ? pal().emerald : pal().border,
+                  backgroundColor: outcomeNote()!.ok
+                    ? pal().emeraldTint
+                    : pal().surfaceBg,
+                  paddingLeft: 12,
+                  paddingRight: 12,
+                  paddingTop: 8,
+                  paddingBottom: 8,
+                }}
+              >
+                <Text
+                  style={{
+                    fontFamily: "Menlo",
+                    fontSize: 11.5,
+                    fontWeight: "600",
+                    color: outcomeNote()!.ok ? pal().emerald : pal().muted,
+                  }}
+                >
+                  {outcomeNote()!.text}
                 </Text>
               </View>
-              <View class="shrink-0 rounded-full bg-muted px-2 py-0.5">
-                <Text class="text-xs text-muted-foreground">
-                  {STEP_META[step()] ?? "step"}
+            ) : null}
+          </View>
+        )}
+      </Scroll>
+
+      {/* Bottom Composer */}
+      <View class="p-4" style={{ borderTopWidth: 1, borderColor: pal().border }}>
+        <View
+          style={{
+            borderRadius: 14,
+            borderWidth: 1,
+            borderColor: pal().borderStrong,
+            backgroundColor: pal().surfaceBg,
+            padding: 12,
+            gap: 10,
+          }}
+        >
+          <Text
+            style={{
+              fontSize: 13,
+              lineHeight: 19,
+              color: sent() ? pal().muted : pal().text,
+            }}
+          >
+            {running()
+              ? "Operating live native UI controls..."
+              : "Switch region to Asia Pacific, set channel to Canary, enable Auto-Deploy in Security, and purge the production cache."}
+          </Text>
+          <View class="flex-row items-center justify-between gap-2">
+            <Button
+              accessibilityLabel="Auto Demo"
+              onPress={() => runPromptSequence(true)}
+              style={{
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: pal().border,
+                backgroundColor: pal().cardBg,
+                paddingLeft: 11,
+                paddingRight: 11,
+                paddingTop: 6,
+                paddingBottom: 6,
+              }}
+            >
+              <Text style={{ fontSize: 11.5, fontWeight: "600", color: pal().text }}>
+                Auto Demo
+              </Text>
+            </Button>
+            <View class="flex-row items-center gap-2">
+              {sent() ? (
+                <Button
+                  accessibilityLabel="Reset"
+                  onPress={resetAll}
+                  style={{
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: pal().border,
+                    backgroundColor: pal().cardBg,
+                    paddingLeft: 12,
+                    paddingRight: 12,
+                    paddingTop: 6,
+                    paddingBottom: 6,
+                  }}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: "600", color: pal().text }}>
+                    Reset
+                  </Text>
+                </Button>
+              ) : null}
+              <Button
+                accessibilityLabel="Send"
+                onPress={() => runPromptSequence(false)}
+                style={{
+                  borderRadius: 8,
+                  backgroundColor: pal().blue,
+                  paddingLeft: 16,
+                  paddingRight: 16,
+                  paddingTop: 6,
+                  paddingBottom: 6,
+                }}
+              >
+                <Text style={{ fontSize: 12, fontWeight: "700", color: "#FFFFFF" }}>
+                  {running() ? "Working..." : "Send"}
                 </Text>
-              </View>
-            </SortableList.Item>
-          )}
-        </Each>
-      </SortableList.Root>
-      {filteredPipeline().length === 0 ? (
-        <Text class="text-xs text-muted-foreground">
-          No steps match the current filter.
-        </Text>
-      ) : null}
+              </Button>
+            </View>
+          </View>
+        </View>
+      </View>
     </View>
   );
 
-  const summaryStrip = (
-    <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3.5 py-2.5">
-      <View class="gap-0.5">
-        <Text class="text-xs text-muted-foreground">Target</Text>
-        <Text class="text-xs font-semibold text-foreground">{environment() ?? "none"}</Text>
-      </View>
-      <View class="gap-0.5">
-        <Text class="text-xs text-muted-foreground">Channel</Text>
-        <Text class="text-xs font-semibold text-foreground">{channel()}</Text>
-      </View>
-      <View class="gap-0.5">
-        <Text class="text-xs text-muted-foreground">Auto-Deploy</Text>
-        <Text class="text-xs font-semibold text-foreground">
-          {autoDeploy() ? "ON" : "OFF"}
-        </Text>
-      </View>
-      <View class="gap-0.5">
-        <Text class="text-xs text-muted-foreground">Edge Cache</Text>
-        <Text class="text-xs font-semibold text-foreground">
-          {purgeCount() === 0 ? "Warm" : `Purged ${purgeCount()}x`}
-        </Text>
-      </View>
-    </View>
-  );
-
-  const leftAppPane = (
-    <View class="gap-3.5">
+  const appCard = (
+    <View
+      style={{
+        ...(isDesktop ? { width: 520 } : {}),
+        borderRadius: 18,
+        borderWidth: 1,
+        borderColor: pal().border,
+        backgroundColor: pal().cardBg,
+        padding: 24,
+        gap: 18,
+        boxShadow: pal().cardShadow,
+      }}
+    >
       <Tabs.Root
-        accessibilityLabel="Release Tabs"
+        accessibilityLabel="Project Tabs"
         controller={tabsCtrl}
         value={activeTab()}
         onValueChange={(v) => activeTab.set(v)}
-        class="gap-3"
+        class="gap-4"
       >
-        <View class="flex-row items-center justify-between gap-2">
-          <Tabs.List class="flex-row gap-1 rounded-lg border border-border bg-card p-1">
+        {/* Card Header */}
+        <View class="flex-row items-center justify-between gap-3">
+          <View class="flex-row items-center gap-3">
+            <View
+              class="items-center justify-center"
+              style={{
+                width: 34,
+                height: 34,
+                borderRadius: 10,
+                backgroundColor: pal().text,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 15,
+                  fontWeight: "700",
+                  color: pal().cardBg,
+                }}
+              >
+                A
+              </Text>
+            </View>
+            <View class="gap-0.5">
+              <Text style={{ fontSize: 16, fontWeight: "700", color: pal().text }}>
+                acme / web
+              </Text>
+              <Text style={{ fontSize: 12, color: pal().muted }}>
+                Project settings
+              </Text>
+            </View>
+          </View>
+
+          <Tabs.List
+            style={{
+              flexDirection: "row",
+              gap: 4,
+              borderRadius: 10,
+              borderWidth: tabsHighlighted() ? 2 : 1,
+              borderColor: tabsHighlighted() ? pal().blue : pal().border,
+              backgroundColor: pal().surfaceBg,
+              padding: 3,
+              ...(tabsHighlighted() ? { boxShadow: pal().blueGlow } : {}),
+            }}
+          >
             <Tabs.Tab
-              value="deployments"
-              label="Deployments"
-              class="rounded-md px-3.5 py-1.5 selected:bg-primary"
+              value="general"
+              label="General"
+              class="rounded-md px-3 py-1.5"
+              style={{
+                backgroundColor:
+                  activeTab() === "general" ? pal().cardBg : "transparent",
+                borderRadius: 7,
+              }}
             >
               {(state) => (
                 <Text
-                  class={
-                    state().selected
-                      ? "text-xs font-semibold text-primary-foreground"
-                      : "text-xs font-medium text-muted-foreground"
-                  }
+                  style={{
+                    fontSize: 12,
+                    fontWeight: state().selected ? "600" : "500",
+                    color: state().selected ? pal().text : pal().muted,
+                  }}
                 >
-                  Deployments
+                  General
                 </Text>
               )}
             </Tabs.Tab>
             <Tabs.Tab
-              value="settings"
-              label="Settings"
-              class="rounded-md px-3.5 py-1.5 selected:bg-primary"
+              value="security"
+              label="Security"
+              class="rounded-md px-3 py-1.5"
+              style={{
+                backgroundColor:
+                  activeTab() === "security" ? pal().cardBg : "transparent",
+                borderRadius: 7,
+              }}
             >
               {(state) => (
                 <Text
-                  class={
-                    state().selected
-                      ? "text-xs font-semibold text-primary-foreground"
-                      : "text-xs font-medium text-muted-foreground"
-                  }
+                  style={{
+                    fontSize: 12,
+                    fontWeight: state().selected ? "600" : "500",
+                    color: state().selected ? pal().text : pal().muted,
+                  }}
                 >
-                  Settings
+                  Security
                 </Text>
               )}
             </Tabs.Tab>
           </Tabs.List>
-          <View class="shrink-0 flex-row items-center gap-1.5">
-            <View class="rounded-full border border-border bg-card px-2.5 py-1">
-              <Text class="text-xs font-medium text-foreground">
-                {autoDeploy() ? "Auto-Deploy ON" : "Auto-Deploy OFF"}
-              </Text>
-            </View>
-          </View>
         </View>
 
-        <Tabs.Panel value="deployments" class="gap-3">
-          <AgentScope section="Deployments">
-            <View class="gap-3">
-              {isDesktop ? (
-                <View class="flex-row gap-3">
-                  {searchCard}
-                  {envCard}
-                </View>
-              ) : (
-                <View class="gap-3">
-                  {searchCard}
-                  {envCard}
-                </View>
-              )}
-              {channelCard}
-              {queueCard}
-              {summaryStrip}
+        {/* General Tab */}
+        <Tabs.Panel value="general" class="gap-2.5">
+          <AgentScope section="General">
+            <View class="gap-2.5">
+              <SpotlightField
+                label="Region"
+                active={() => activeField() === "Region"}
+                changed={() => changedFields().includes("Region")}
+              >
+                <Combobox.Root
+                  accessibilityLabel="Region"
+                  value={region()}
+                  onValueChange={(v) => region.set(v)}
+                  class="gap-1.5"
+                >
+                  <Combobox.Trigger
+                    class="flex-row items-center justify-between"
+                    style={{
+                      borderRadius: 9,
+                      borderWidth: 1,
+                      borderColor: pal().borderStrong,
+                      backgroundColor: pal().inputBg,
+                      paddingLeft: 12,
+                      paddingRight: 12,
+                      paddingTop: 9,
+                      paddingBottom: 9,
+                    }}
+                  >
+                    <Text style={{ fontSize: 14, fontWeight: "500", color: pal().text }}>
+                      {regionLabel()}
+                    </Text>
+                    <Text style={{ fontSize: 12, color: pal().muted }}>▾</Text>
+                  </Combobox.Trigger>
+                  <Combobox.Content
+                    class="w-72 gap-1 p-2"
+                    style={{
+                      borderRadius: 12,
+                      borderWidth: 1,
+                      borderColor: pal().borderStrong,
+                      backgroundColor: pal().cardBg,
+                    }}
+                  >
+                    <Combobox.Input
+                      placeholder="Filter regions..."
+                      class="rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground"
+                    />
+                    <Each of={REGIONS} key={(item) => item.value}>
+                      {(item) => (
+                        <Combobox.Item
+                          value={item().value}
+                          label={item().label}
+                          class="rounded-md px-2.5 py-1.5 selected:bg-primary"
+                        >
+                          {(state) => (
+                            <Text
+                              class={
+                                state().selected
+                                  ? "text-sm font-medium text-primary-foreground"
+                                  : "text-sm text-foreground"
+                              }
+                            >
+                              {item().label}
+                            </Text>
+                          )}
+                        </Combobox.Item>
+                      )}
+                    </Each>
+                  </Combobox.Content>
+                </Combobox.Root>
+              </SpotlightField>
+
+              <SpotlightField
+                label="Release Channel"
+                active={() => activeField() === "Channel"}
+                changed={() => changedFields().includes("Channel")}
+              >
+                <ChannelTags.Root
+                  horizontal
+                  activeTag={channel()}
+                  onActiveTagChange={(t) => channel.set(t)}
+                  contentClass="flex-row gap-2"
+                >
+                  <Each of={CHANNELS} key={(c) => c}>
+                    {(ch) => (
+                      <ChannelTags.Item value={ch()}>
+                        <ChannelTags.Badge>
+                          {(state) => (
+                            <View
+                              style={{
+                                borderRadius: 9,
+                                borderWidth: 1,
+                                borderColor: state().active ? pal().text : pal().border,
+                                backgroundColor: state().active
+                                  ? pal().text
+                                  : pal().inputBg,
+                                paddingLeft: 16,
+                                paddingRight: 16,
+                                paddingTop: 7,
+                                paddingBottom: 7,
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 13,
+                                  fontWeight: state().active ? "600" : "500",
+                                  color: state().active ? pal().cardBg : pal().text,
+                                }}
+                              >
+                                {state().inheritedValue}
+                              </Text>
+                            </View>
+                          )}
+                        </ChannelTags.Badge>
+                      </ChannelTags.Item>
+                    )}
+                  </Each>
+                </ChannelTags.Root>
+              </SpotlightField>
+
+              <SpotlightField
+                label="Release Tag"
+                active={() => activeField() === "Tag"}
+                changed={() => changedFields().includes("Tag")}
+              >
+                <SearchField.Root
+                  accessibilityLabel="Release Tag"
+                  value={releaseTag()}
+                  onValueChange={(v) => releaseTag.set(v)}
+                  class="flex-row items-center gap-2"
+                >
+                  <SearchField.Input
+                    placeholder="v0.9.0"
+                    class="flex-1 min-w-0 text-sm text-foreground"
+                    style={{
+                      borderRadius: 9,
+                      borderWidth: 1,
+                      borderColor: pal().borderStrong,
+                      backgroundColor: pal().inputBg,
+                      paddingLeft: 12,
+                      paddingRight: 12,
+                      paddingTop: 8,
+                      paddingBottom: 8,
+                    }}
+                  />
+                  <SearchField.Clear class="shrink-0">
+                    <Text class="text-xs font-semibold text-foreground">Clear</Text>
+                  </SearchField.Clear>
+                </SearchField.Root>
+              </SpotlightField>
             </View>
           </AgentScope>
         </Tabs.Panel>
 
-        <Tabs.Panel value="settings" class="gap-3">
-          <AgentScope section="Settings">
-            <View class="gap-3">
-              <View class="flex-row items-center justify-between rounded-lg border border-border bg-muted px-3 py-2">
-                <Text class="flex-1 min-w-0 text-xs font-medium text-foreground">
-                  Lazy Settings Panel · Revealed cleanly via Tabs
-                </Text>
-                <View class="shrink-0 rounded bg-primary px-2 py-0.5">
-                  <Text class="text-xs font-semibold text-primary-foreground">Mounted</Text>
-                </View>
-              </View>
-              <AutoDeployRow
-                checked={autoDeploy}
-                onSetChecked={(next) => autoDeploy.set(next)}
-              />
-              <SigningKeyRow
-                secretValue={signingKey}
-                onUpdateSecret={(next) => signingKey.set(next)}
-                onRotate={() => {
-                  const nextVer = keyVersion() + 1;
-                  keyVersion.set(nextVer);
-                  signingKey.set(`nsh_live_rotated_${nextVer}`);
-                }}
-              />
-              <PurgeCacheRow
-                purgeCount={purgeCount}
-                onPurge={() => purgeCount.set(purgeCount() + 1)}
-              />
+        {/* Security Tab (lazy mounted; offPage on cold start) */}
+        <Tabs.Panel value="security" class="gap-2.5">
+          <AgentScope section="Security">
+            <View class="gap-2.5">
+              <SpotlightField
+                label="Deployment Automation"
+                active={() => activeField() === "Auto-Deploy"}
+                changed={() => changedFields().includes("Auto-Deploy")}
+              >
+                <AutoDeployRow
+                  checked={autoDeploy}
+                  onSetChecked={(next) => autoDeploy.set(next)}
+                />
+              </SpotlightField>
+
+              <SpotlightField
+                label="Credentials"
+                active={() => activeField() === "Signing Key"}
+                changed={() => changedFields().includes("Signing Key")}
+              >
+                <SigningKeyRow
+                  secretValue={signingKey}
+                  onUpdateSecret={(next) => signingKey.set(next)}
+                  onRotate={() => {
+                    const next = keyVersion() + 1;
+                    keyVersion.set(next);
+                    signingKey.set(`nsh_live_rotated_${next}`);
+                  }}
+                />
+              </SpotlightField>
+
+              <SpotlightField
+                label="Danger Zone"
+                active={() => activeField() === "Purge Cache"}
+                changed={() => changedFields().includes("Purge Cache")}
+                danger
+              >
+                <PurgeCacheRow
+                  purgeCount={purgeCount}
+                  onPurge={() => purgeCount.set(purgeCount() + 1)}
+                />
+              </SpotlightField>
             </View>
           </AgentScope>
         </Tabs.Panel>
       </Tabs.Root>
-    </View>
-  );
 
-  const pending = () => pendingConfirm();
-
-  const agentPane = (
-    <View class="gap-1.5">
-      <View class="flex-row items-center justify-between gap-2">
-        <View class="flex-1 min-w-0">
-          <Text class="text-sm font-bold text-foreground">Live AI Agent (MCP)</Text>
-          <Text class="text-xs text-muted-foreground">
-            Zero screenshots · Zero pixel coordinates
-          </Text>
-        </View>
-        <View class="shrink-0 rounded-full border border-border bg-background px-2.5 py-0.5">
-          <Text class="text-xs font-semibold text-foreground">
-            {`${snapshotItems().length} controls · ${offPageCount()} offPage`}
-          </Text>
-        </View>
-      </View>
-
-      <View class="gap-1 rounded-xl border border-border bg-background p-2">
-        <Text class="text-xs font-semibold text-muted-foreground">
-          AI Commands (nsh-agent/0.3)
+      {/* Subtle Summary Footer */}
+      <View
+        class="flex-row items-center justify-between pt-3"
+        style={{ borderTopWidth: 1, borderColor: pal().border }}
+      >
+        <Text style={{ fontFamily: "Menlo", fontSize: 11, color: pal().muted }}>
+          {`Auto-Deploy: ${autoDeploy() ? "ON" : "OFF"} · Cache: ${
+            purgeCount() === 0 ? "Warm" : `Purged ${purgeCount()}x`
+          }`}
         </Text>
-        <Button
-          onPress={runInspect}
-          class="flex-row items-center justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-1"
-        >
-          <Text class="flex-1 min-w-0 text-xs font-semibold text-foreground">
-            1. "Inspect app"
-          </Text>
-          <View class="shrink-0 rounded bg-primary px-1.5 py-0.5">
-            <Text class="text-xs font-semibold text-primary-foreground">nsh_snapshot</Text>
-          </View>
-        </Button>
-        <Button
-          onPress={runEnableAutoDeploy}
-          class="flex-row items-center justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-1"
-        >
-          <Text class="flex-1 min-w-0 text-xs font-semibold text-foreground">
-            2. "Enable Auto-Deploy in Settings"
-          </Text>
-          <View class="shrink-0 rounded bg-muted px-1.5 py-0.5">
-            <Text class="text-xs font-medium text-foreground">offPage act</Text>
-          </View>
-        </Button>
-        <Button
-          onPress={runTriggerPurge}
-          class="flex-row items-center justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-1"
-        >
-          <Text class="flex-1 min-w-0 text-xs font-semibold text-foreground">
-            3. "Purge Production Cache"
-          </Text>
-          <View class="shrink-0 rounded bg-muted px-1.5 py-0.5">
-            <Text class="text-xs font-medium text-destructive">confirmToken</Text>
-          </View>
-        </Button>
-      </View>
-
-      {pending() ? (
-        <View class="gap-1 rounded-xl border border-destructive bg-background p-2">
-          <View class="flex-row items-center justify-between gap-2">
-            <Text class="text-xs font-bold text-destructive">
-              HUMAN APPROVAL REQUIRED
-            </Text>
-            <View class="shrink-0 rounded border border-destructive bg-card px-1.5 py-0.5">
-              <Text class="text-xs font-semibold text-destructive">
-                BLOCKED
-              </Text>
-            </View>
-          </View>
-          <Text class="text-xs font-medium text-foreground">{pending()!.detail}</Text>
-          <Text class="text-xs text-muted-foreground">
-            {`confirmToken: ${pending()!.token.slice(0, 26)}...`}
-          </Text>
-          <View class="flex-row gap-2 pt-0.5">
-            <Button
-              onPress={denyPendingConfirm}
-              class="flex-1 items-center rounded-md border border-border bg-card px-2.5 py-1"
-            >
-              <Text class="text-xs font-semibold text-foreground">Deny</Text>
-            </Button>
-            <Button
-              onPress={approvePendingConfirm}
-              class="flex-1 items-center rounded-md bg-primary px-2.5 py-1"
-            >
-              <Text class="text-xs font-semibold text-primary-foreground">
-                Approve & Execute
-              </Text>
-            </Button>
-          </View>
-        </View>
-      ) : (
-        <View class="gap-0.5 rounded-xl border border-border bg-background p-2">
-          <View class="flex-row items-center justify-between gap-2">
-            <Text class="text-xs font-semibold text-muted-foreground">MCP Result</Text>
-            <View
-              class={
-                mcpCallOk()
-                  ? "rounded bg-muted px-1.5 py-0.5"
-                  : "rounded border border-destructive bg-card px-1.5 py-0.5"
-              }
-            >
-              <Text
-                class={
-                  mcpCallOk()
-                    ? "text-xs font-medium text-foreground"
-                    : "text-xs font-semibold text-destructive"
-                }
-              >
-                {mcpCallOk() ? "OK" : "BLOCKED"}
-              </Text>
-            </View>
-          </View>
-          <Text class="text-xs font-semibold text-foreground">{mcpCallTitle()}</Text>
-          <Text class="text-xs text-muted-foreground">{mcpCallDetail()}</Text>
-        </View>
-      )}
-
-      <View class="gap-0.5">
-        <View class="flex-row items-center justify-between pb-0.5">
-          <Text class="text-xs font-semibold text-muted-foreground">
-            Live Semantic Tree (nsh_snapshot)
-          </Text>
-          <Text class="text-xs text-muted-foreground">redacted + offPage</Text>
-        </View>
-        <Each
-          of={snapshotItems()}
-          key={(item) =>
-            `${item.ref}:${item.label ?? item.component}:${item.offPage ? "1" : "0"}`
-          }
-        >
-          {(item) => (
-            <View class="rounded-lg border border-border bg-background px-2.5 py-0.5">
-              <View class="flex-row items-center justify-between gap-1.5">
-                <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
-                  <View class="shrink-0 rounded bg-primary px-1.5 py-0.5">
-                    <Text class="text-xs font-bold text-primary-foreground">
-                      {item().ref}
-                    </Text>
-                  </View>
-                  <Text class="flex-1 min-w-0 text-xs font-semibold text-foreground">
-                    {item().label ?? item().component}
-                  </Text>
-                </View>
-                <View class="shrink-0 flex-row items-center gap-1">
-                  {item().offPage ? (
-                    <View class="rounded bg-muted px-1.5 py-0.5">
-                      <Text class="text-xs font-semibold text-destructive">offPage</Text>
-                    </View>
-                  ) : null}
-                  {item().value === REDACTED ? (
-                    <View class="rounded bg-muted px-1.5 py-0.5">
-                      <Text class="text-xs font-medium text-foreground">redacted</Text>
-                    </View>
-                  ) : null}
-                  {item().confirm ? (
-                    <View class="rounded bg-muted px-1.5 py-0.5">
-                      <Text class="text-xs font-semibold text-destructive">confirm</Text>
-                    </View>
-                  ) : null}
-                </View>
-              </View>
-              <Text class="text-xs text-muted-foreground">
-                {`${item().section ? `${item().section} · ` : ""}${formatStateSummary(item())}`}
-              </Text>
-            </View>
-          )}
-        </Each>
-      </View>
-
-      <View class="gap-1 rounded-xl border border-border bg-background p-2">
-        <View class="flex-row items-center justify-between">
-          <Text class="text-xs font-semibold text-muted-foreground">
-            observe() Audit Stream
-          </Text>
-          <Text class="text-xs text-muted-foreground">user vs agent</Text>
-        </View>
-        {observeFeed().length === 0 ? (
-          <Text class="text-xs text-muted-foreground">
-            Interact with any control or trigger an AI command...
-          </Text>
-        ) : (
-          <Each of={observeFeed()} key={(ev) => ev.id}>
-            {(ev) => (
-              <View class="flex-row items-center justify-between gap-2 rounded bg-muted px-2 py-0.5">
-                <Text class="flex-1 min-w-0 text-xs text-foreground">
-                  {`${ev().label}.${ev().key} = ${ev().valueText}`}
-                </Text>
-                <View
-                  class={
-                    ev().source === "agent"
-                      ? "shrink-0 rounded bg-primary px-1.5 py-0.5"
-                      : "shrink-0 rounded border border-border bg-background px-1.5 py-0.5"
-                  }
-                >
-                  <Text
-                    class={
-                      ev().source === "agent"
-                        ? "text-xs font-semibold text-primary-foreground"
-                        : "text-xs font-medium text-muted-foreground"
-                    }
-                  >
-                    {ev().source === "agent" ? "agent" : "user"}
-                  </Text>
-                </View>
-              </View>
-            )}
-          </Each>
-        )}
+        <Text style={{ fontFamily: "Menlo", fontSize: 11, color: pal().muted }}>
+          {activeTab() === "general" ? "Security: offPage" : "Security: active"}
+        </Text>
       </View>
     </View>
   );
 
   if (!isDesktop) {
     return (
-      <Scroll class="flex-1 bg-background" contentClass="gap-4 p-4">
-        <View class="flex-row items-center justify-between gap-2">
-          <Text class="text-base font-bold text-foreground">Release Console</Text>
-          <View class="flex-row items-center gap-1.5">
-            <Button
-              onPress={playStory}
-              class="rounded-md bg-primary px-2.5 py-1"
+      <Scroll
+        class="flex-1"
+        style={{ backgroundColor: pal().stageBg }}
+        contentClass="gap-4 pb-6"
+      >
+        {chatSidebar}
+        <View class="px-4 gap-3">
+          <View
+            class="self-start flex-row items-center gap-2"
+            style={{
+              borderRadius: 999,
+              borderWidth: 1,
+              borderColor: stageStatus().border,
+              backgroundColor: stageStatus().bg,
+              paddingLeft: 10,
+              paddingRight: 10,
+              paddingTop: 4,
+              paddingBottom: 4,
+            }}
+          >
+            <View
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: 999,
+                backgroundColor: stageStatus().dot,
+              }}
+            />
+            <Text
+              style={{
+                fontSize: 11,
+                fontWeight: "600",
+                color: stageStatus().textColor,
+              }}
             >
-              <Text class="text-xs font-semibold text-primary-foreground">
-                {demoRunning() ? "Stop" : "Play Story"}
-              </Text>
-            </Button>
-            <Button
-              onPress={() =>
-                setColorScheme(colorScheme() === "dark" ? "light" : "dark")
-              }
-              class="rounded-md border border-border bg-card px-2.5 py-1"
-            >
-              <Text class="text-xs text-foreground">{schemeLabel()}</Text>
-            </Button>
+              {stageStatus().label}
+            </Text>
           </View>
+          {appCard}
         </View>
-        {leftAppPane}
-        <View class="rounded-xl border border-border bg-card p-3">{agentPane}</View>
       </Scroll>
     );
   }
 
   return (
-    <View class="flex-1 bg-background">
-      <View class="flex-row items-center justify-between gap-3 border-b border-border bg-card px-5 py-2.5">
-        <View class="flex-row items-center gap-2.5">
-          <View class="rounded-md bg-primary px-2 py-0.5">
-            <Text class="text-xs font-bold text-primary-foreground">nsh-ui-sdk</Text>
-          </View>
-          <Text class="text-base font-bold text-foreground">Release Console</Text>
-          <Text class="text-xs text-muted-foreground">
-            Native macOS App + Semantic MCP Bridge (v0.9.0)
+    <View class="flex-1 flex-row overflow-hidden" style={{ backgroundColor: pal().stageBg }}>
+      {chatSidebar}
+      <View class="flex-1 min-w-0 items-center justify-center p-8 gap-4">
+        <View
+          class="flex-row items-center gap-2"
+          style={{
+            borderRadius: 999,
+            borderWidth: 1,
+            borderColor: stageStatus().border,
+            backgroundColor: stageStatus().bg,
+            paddingLeft: 12,
+            paddingRight: 12,
+            paddingTop: 5,
+            paddingBottom: 5,
+          }}
+        >
+          <View
+            style={{
+              width: 7,
+              height: 7,
+              borderRadius: 999,
+              backgroundColor: stageStatus().dot,
+            }}
+          />
+          <Text
+            style={{
+              fontFamily: "Menlo",
+              fontSize: 11,
+              fontWeight: "600",
+              color: stageStatus().textColor,
+            }}
+          >
+            {stageStatus().label}
           </Text>
         </View>
-
-        <View class="flex-row items-center gap-2">
-          <View class="rounded-full border border-border bg-background px-2.5 py-1">
-            <Text class="text-xs font-medium text-muted-foreground">
-              {demoStepLabel()}
-            </Text>
-          </View>
-          <Button onPress={playStory} class="rounded-md bg-primary px-3 py-1.5">
-            <Text class="text-xs font-semibold text-primary-foreground">
-              {demoRunning() ? "Stop" : "Play Story"}
-            </Text>
-          </Button>
-          <Button
-            onPress={resetAll}
-            class="rounded-md border border-border bg-background px-3 py-1.5"
-          >
-            <Text class="text-xs font-medium text-foreground">Reset</Text>
-          </Button>
-          <Button
-            onPress={() => setColorScheme(colorScheme() === "dark" ? "light" : "dark")}
-            class="rounded-md border border-border bg-background px-3 py-1.5"
-          >
-            <Text class="text-xs font-medium text-foreground">{schemeLabel()}</Text>
-          </Button>
-        </View>
-      </View>
-
-      <View class="flex-1 min-h-0 flex-row overflow-hidden">
-        <Scroll class="flex-1 min-w-0 bg-background" contentClass="gap-4 p-5">
-          {leftAppPane}
-        </Scroll>
-
-        <Scroll
-          class="shrink-0 border-l border-border bg-card"
-          style={{ width: 472 }}
-          contentClass="gap-1.5 p-2.5"
-        >
-          {agentPane}
-        </Scroll>
+        {appCard}
       </View>
     </View>
   );
@@ -1288,9 +1669,9 @@ mount(() =>
   isDesktop ? (
     <Window
       id="main"
-      title="nsh-ui-sdk — Release Console + Live AI Agent"
-      defaultSize={{ width: 1280, height: 930 }}
-      minSize={{ width: 980, height: 660 }}
+      title="nsh-ui-sdk — AI-Driven Native UI"
+      defaultSize={{ width: 1200, height: 780 }}
+      minSize={{ width: 960, height: 640 }}
       defaultPosition="center"
     >
       {App}

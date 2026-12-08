@@ -9,14 +9,14 @@ Composable headless UI primitives, behaviors, contract testing, and a semantic r
 
 ## Showcase & Live Demo
 
-Real macOS screenshots of the [`examples/showcase`](examples/showcase) **Release Console** running natively via NSH (`nsh run`) — zero screenshots and zero pixel coordinates, pairing composable headless primitives (`SearchField`, `Combobox`, `TagList`, `SortableList`, `Tabs`, `nsh/base Switch`) with a live `nsh-agent/0.3` MCP panel (cold-start `offPage` auto-reveal, `[redacted]` secret masking, fail-closed HMAC `confirmToken` human gate, and live `observe()` audit trail):
+Real macOS screenshots of [`examples/showcase`](examples/showcase) running natively via NSH (`nsh run`) — natural language on the left drives the live native macOS app on the right via semantic refs (`nsh-agent/0.3`), with zero screenshots, cold-start `offPage` auto-reveal, `[redacted]` secrets, and fail-closed `confirmToken` human approval:
 
 <p align="center">
-  <img src="docs/assets/showcase-light.png" alt="NSH UI SDK Release Console Showcase in Light mode showing native headless primitives alongside the Live AI Agent semantic tree with offPage Settings and redacted secrets" width="49%" />
-  <img src="docs/assets/showcase-agent-act.png" alt="NSH UI SDK Release Console Showcase in Dark mode showing AI auto-revealing offPage Settings, keeping Signing API Key redacted, and blocking on the HMAC confirmToken human approval gate" width="49%" />
+  <img src="docs/assets/showcase-light.png" alt="NSH UI SDK Chat-to-Native-UI Showcase in Light mode showing prompt phrase highlights, streaming agent tool calls, and live blue control spotlight on macOS" width="49%" />
+  <img src="docs/assets/showcase-agent-act.png" alt="NSH UI SDK Chat-to-Native-UI Showcase in Dark mode showing auto-revealed Security tab, redacted Signing API Key, and inline HMAC confirmToken human approval gate" width="49%" />
 </p>
 
-Run the interactive macOS showcase yourself and click **`Play Story`** in the top bar for a hands-free 16-second walkthrough:
+Launch the native macOS showcase yourself and click **`Send`** (interactive approval) or **`Auto Demo`** (hands-free walkthrough):
 
 ```sh
 cd examples/showcase && nsh run
