@@ -7,6 +7,23 @@ Composable headless UI primitives, behaviors, contract testing, and a semantic r
 
 ---
 
+## Showcase & Live Demo
+
+Real macOS screenshots of [`examples/showcase`](examples/showcase) running natively via NSH (`nsh run`), pairing composable headless primitives (`SearchField`, `Tabs`, `Combobox`, `SortableList`, `TagList`, `nsh/base` `Switch`) with a live `Agent Inspector` (`nsh-agent/0.3`):
+
+<p align="center">
+  <img src="docs/assets/showcase-light.png" alt="NSH UI SDK Showcase in Light mode showing headless primitives and live Agent Inspector with redacted secrets" width="49%" />
+  <img src="docs/assets/showcase-agent-act.png" alt="NSH UI SDK Showcase in Dark mode showing offPage auto-reveal, fail-closed confirm denial, and live Observe event stream" width="49%" />
+</p>
+
+Run the interactive macOS showcase yourself and click **`Play Demo`** in the top bar for a hands-free walkthrough:
+
+```sh
+cd examples/showcase && nsh run
+```
+
+---
+
 ## 30-Second Quickstart
 
 ### TSX (`nshm` — zero Rust toolchain required)
