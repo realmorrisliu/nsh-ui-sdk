@@ -14,6 +14,7 @@ import {
 import { Button, Switch } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { createParts, definePrimitive } from "nsh-ui-sdk";
+import { createLayerStack } from "nsh-ui-sdk/behaviors";
 import {
   type AgentComponent,
   AgentScope,
@@ -22,21 +23,27 @@ import {
   REDACTED,
   useAgentBinding,
 } from "nsh-ui-sdk/agent";
+import { observe, type ObservedChange } from "nsh-ui-sdk/observe";
 import {
   combobox,
+  createDialogController,
+  createMenuController,
   createTabsController,
+  dialog,
+  menu,
   searchField,
+  sortableList,
   tabs,
 } from "nsh-ui-sdk/primitives";
 
-/** Custom clear slot component passed to `createParts`. */
-function ClearTagButton(props: ViewProps): JSX.Element {
+/** Custom slot component demonstrating `createParts` function delegation. */
+function ClearFilterButton(props: ViewProps): JSX.Element {
   return (
     <View
       {...props}
       class={
         props.class ??
-        "shrink-0 rounded-lg border border-border bg-muted px-2.5 py-1.5"
+        "shrink-0 border border-border bg-muted px-2.5 py-1.5"
       }
     >
       {props.children}
@@ -105,11 +112,14 @@ const channelSegmented = definePrimitive({
 
 const SearchField = createParts(searchField, {
   input: "input",
-  clear: ClearTagButton,
+  clear: ClearFilterButton,
 });
 const Tabs = createParts(tabs);
 const Combobox = createParts(combobox, { input: "input", content: "overlay" });
 const ChannelTags = createParts(channelSegmented, { root: "scroll" });
+const SortableList = createParts(sortableList);
+const Menu = createParts(menu);
+const Dialog = createParts(dialog);
 
 const REGIONS = [
   { value: "europe", label: "Europe (eu-west)" },
@@ -119,17 +129,46 @@ const REGIONS = [
 
 const CHANNELS = ["Stable", "Beta", "Canary"];
 
-type FieldKey = "Region" | "Channel" | "Tag" | "Auto-Deploy" | "Signing Key" | "Purge Cache";
+const INITIAL_QUEUE = [
+  "Compile arm64 + x86_64",
+  "Notarize Developer ID",
+  "Publish GitHub release",
+];
 
-interface TraceEntry {
+const QUEUE_NOTES: Record<string, string> = {
+  "Compile arm64 + x86_64": "universal2",
+  "Notarize Developer ID": "stapled dmg",
+  "Publish GitHub release": "tag v0.9.0",
+};
+
+type SkinMode = "editorial" | "macos";
+type FieldKey =
+  | "Search"
+  | "Region"
+  | "Channel"
+  | "Queue"
+  | "Menu"
+  | "Webhook"
+  | "Auto-Deploy"
+  | "Signing Key"
+  | "Purge Cache";
+
+interface TraceLine {
   id: string;
-  target?: FieldKey;
   code: string;
-  detail: string;
-  status: "active" | "done" | "blocked";
+  note: string;
+  state: "active" | "done" | "blocked";
 }
 
-interface PendingApproval {
+interface ObserveLine {
+  id: string;
+  label: string;
+  key: string;
+  valueText: string;
+  source: string;
+}
+
+interface PendingConfirm {
   detail: string;
   token: string;
 }
@@ -139,128 +178,105 @@ const isDesktop =
   platform.os === "windows" ||
   platform.os === "linux";
 
-function pal() {
+function tk(skin: () => SkinMode) {
   const dark = colorScheme() === "dark";
+  const ed = skin() === "editorial";
+
   return {
     dark,
-    sidebarBg: dark ? "#111114" : "#FFFFFF",
-    stageBg: dark ? "#09090B" : "#F4F4F6",
-    cardBg: dark ? "#141418" : "#FFFFFF",
-    surfaceBg: dark ? "#1C1C21" : "#F4F4F5",
-    inputBg: dark ? "#0E0E12" : "#FFFFFF",
-    border: dark ? "#27272A" : "#E4E4E7",
-    borderStrong: dark ? "#3F3F46" : "#D4D4D8",
-    text: dark ? "#FAFAFA" : "#09090B",
-    muted: dark ? "#A1A1AA" : "#71717A",
-    blue: dark ? "#3B82F6" : "#0070F3",
-    blueTint: dark ? "#172554" : "#EFF6FF",
-    blueChangedBorder: dark ? "#1D4ED8" : "#93C5FD",
-    blueText: dark ? "#60A5FA" : "#0070F3",
-    emerald: dark ? "#34D399" : "#059669",
-    emeraldTint: dark ? "#064E3B" : "#ECFDF5",
-    red: dark ? "#F87171" : "#DC2626",
-    redBorder: dark ? "#EF4444" : "#DC2626",
-    redTint: dark ? "#450A0A" : "#FEF2F2",
-    promptBg: dark ? "#1E1E24" : "#18181B",
-    promptText: "#FAFAFA",
-    cardShadow: dark
-      ? "0 2px 6px #00000066, 0 22px 48px #00000080"
-      : "0 1px 3px #0000000d, 0 18px 42px #00000014",
-    blueGlow: dark ? "0 0 0 3px #3B82F638" : "0 0 0 3px #0070F326",
-    redGlow: dark ? "0 0 0 3px #EF444438" : "0 0 0 3px #DC262626",
+    ed,
+    radius: ed ? 0 : 8,
+    btnRadius: ed ? 0 : 6,
+    modalRadius: ed ? 0 : 12,
+    sidebarBg: ed ? (dark ? "#0A0A0A" : "#FFFFFF") : dark ? "#161618" : "#F5F5F7",
+    mainBg: ed ? (dark ? "#0A0A0A" : "#FFFFFF") : dark ? "#1C1C1E" : "#FFFFFF",
+    topbarBg: ed ? (dark ? "#0A0A0A" : "#FFFFFF") : dark ? "#1C1C1E" : "#FAFAFC",
+    surfaceBg: ed ? (dark ? "#141414" : "#F7F7F7") : dark ? "#242426" : "#EFEFF4",
+    groupBg: ed ? "transparent" : dark ? "#242428" : "#F8F8FA",
+    inputBg: ed ? (dark ? "#0A0A0A" : "#FFFFFF") : dark ? "#161618" : "#FFFFFF",
+    hairline: ed ? (dark ? "#262626" : "#E5E5E5") : dark ? "#2C2C2E" : "#E5E5EA",
+    strongBorder: ed ? (dark ? "#FAFAFA" : "#111111") : dark ? "#3A3A3C" : "#D1D1D6",
+    text: dark ? "#FAFAFA" : "#111111",
+    muted: dark ? "#8E8E93" : "#6E6E73",
+    accent: ed ? (dark ? "#3B82F6" : "#0052FF") : dark ? "#0A84FF" : "#007AFF",
+    accentWash: ed ? (dark ? "#10203D" : "#EEF3FF") : dark ? "#0D2440" : "#EDF5FF",
+    accentText: ed ? (dark ? "#60A5FA" : "#0052FF") : dark ? "#409CFF" : "#0066CC",
+    danger: dark ? "#FF6961" : "#D92D20",
+    dangerWash: dark ? "#2E1212" : "#FEF3F2",
+    ok: dark ? "#30D158" : "#0E8A42",
+    modalShadow: ed
+      ? undefined
+      : dark
+        ? "0 20px 48px #00000088"
+        : "0 18px 42px #00000024",
   };
 }
 
-function SpotlightField(props: {
-  label: string;
+function FocusSection(props: {
+  skin: () => SkinMode;
+  title: string;
   active: () => boolean;
-  changed: () => boolean;
+  done: () => boolean;
   danger?: boolean;
   children: JSX.Element;
 }): JSX.Element {
   return (
     <View
       style={{
-        borderRadius: 12,
-        borderWidth: 2,
-        borderColor:
-          props.active() && props.danger
-            ? pal().redBorder
-            : props.active()
-              ? pal().blue
-              : props.changed()
-                ? pal().blueChangedBorder
-                : "transparent",
-        backgroundColor:
-          props.active() && props.danger
-            ? pal().redTint
-            : props.active()
-              ? pal().blueTint
-              : "transparent",
-        padding: 10,
+        borderRadius: tk(props.skin).radius,
+        borderWidth: props.active() ? 2 : 1,
+        borderColor: props.active()
+          ? props.danger
+            ? tk(props.skin).danger
+            : tk(props.skin).accent
+          : tk(props.skin).hairline,
+        backgroundColor: props.active()
+          ? props.danger
+            ? tk(props.skin).dangerWash
+            : tk(props.skin).ed
+              ? "transparent"
+              : tk(props.skin).accentWash
+          : tk(props.skin).groupBg,
+        padding: 12,
         gap: 8,
-        ...(props.active()
-          ? { boxShadow: props.danger ? pal().redGlow : pal().blueGlow }
-          : {}),
       }}
     >
       <View class="flex-row items-center justify-between gap-2">
         <Text
           style={{
-            fontFamily: "Menlo",
-            fontSize: 10,
-            letterSpacing: 0.6,
+            fontSize: 12,
             fontWeight: "600",
-            color:
-              props.active() && props.danger
-                ? pal().red
-                : props.active()
-                  ? pal().blueText
-                  : pal().muted,
+            color: props.active()
+              ? props.danger
+                ? tk(props.skin).danger
+                : tk(props.skin).accentText
+              : tk(props.skin).text,
           }}
         >
-          {props.label.toUpperCase()}
+          {props.title}
         </Text>
-        {props.active() && props.danger ? (
-          <View
-            style={{
-              borderRadius: 999,
-              backgroundColor: pal().redBorder,
-              paddingLeft: 8,
-              paddingRight: 8,
-              paddingTop: 2,
-              paddingBottom: 2,
-            }}
-          >
-            <Text style={{ fontSize: 10, fontWeight: "700", color: "#FFFFFF" }}>
-              WAITING FOR APPROVAL
-            </Text>
-          </View>
-        ) : props.active() ? (
-          <View
-            style={{
-              borderRadius: 999,
-              backgroundColor: pal().blue,
-              paddingLeft: 8,
-              paddingRight: 8,
-              paddingTop: 2,
-              paddingBottom: 2,
-            }}
-          >
-            <Text style={{ fontSize: 10, fontWeight: "700", color: "#FFFFFF" }}>
-              AI EDITING
-            </Text>
-          </View>
-        ) : props.changed() ? (
+        {props.active() ? (
           <Text
             style={{
               fontFamily: "Menlo",
-              fontSize: 10,
+              fontSize: 10.5,
               fontWeight: "600",
-              color: pal().emerald,
+              color: props.danger
+                ? tk(props.skin).danger
+                : tk(props.skin).accentText,
             }}
           >
-            updated
+            {props.danger ? "confirm required" : "active"}
+          </Text>
+        ) : props.done() ? (
+          <Text
+            style={{
+              fontFamily: "Menlo",
+              fontSize: 10.5,
+              color: tk(props.skin).ok,
+            }}
+          >
+            done
           </Text>
         ) : null}
       </View>
@@ -270,21 +286,29 @@ function SpotlightField(props: {
 }
 
 function AutoDeployRow(props: {
+  skin: () => SkinMode;
   checked: () => boolean;
   onSetChecked: (next: boolean) => void;
 }): JSX.Element {
-  useAgentBinding({
-    id: "settings-auto-deploy",
+  const binding = useAgentBinding({
+    id: "sec-auto-deploy",
     component: "switch",
     label: () => "Auto-Deploy",
     state: () => ({ checked: props.checked() }),
     actions: {
       setChecked: (next: boolean) => {
+        const prev = props.checked();
         props.onSetChecked(next);
+        if (next !== prev) {
+          binding.emitChange("checked", next, prev, "agent-act");
+        }
         return true;
       },
       toggle: () => {
-        props.onSetChecked(!props.checked());
+        const prev = props.checked();
+        const next = !prev;
+        props.onSetChecked(next);
+        binding.emitChange("checked", next, prev, "agent-act");
         return true;
       },
     },
@@ -293,72 +317,64 @@ function AutoDeployRow(props: {
   return (
     <View class="flex-row items-center justify-between gap-3">
       <View class="flex-1 min-w-0 gap-0.5">
-        <Text style={{ fontSize: 14, fontWeight: "600", color: pal().text }}>
-          Auto-Deploy on Push
+        <Text style={{ fontSize: 13.5, fontWeight: "500", color: tk(props.skin).text }}>
+          Ship signed builds automatically when main CI passes
         </Text>
-        <Text style={{ fontSize: 12, color: pal().muted }}>
-          Ship signed builds automatically when CI turns green
-        </Text>
-      </View>
-      <View class="shrink-0 flex-row items-center gap-2.5">
-        <View
+        <Text
           style={{
-            borderRadius: 999,
-            borderWidth: 1,
-            borderColor: props.checked() ? pal().emerald : pal().border,
-            backgroundColor: props.checked() ? pal().emeraldTint : pal().surfaceBg,
-            paddingLeft: 8,
-            paddingRight: 8,
-            paddingTop: 2,
-            paddingBottom: 2,
+            fontFamily: "Menlo",
+            fontSize: 11,
+            color: props.checked() ? tk(props.skin).ok : tk(props.skin).muted,
           }}
         >
-          <Text
-            style={{
-              fontFamily: "Menlo",
-              fontSize: 10,
-              fontWeight: "700",
-              color: props.checked() ? pal().emerald : pal().muted,
-            }}
-          >
-            {props.checked() ? "ON" : "OFF"}
-          </Text>
-        </View>
-        <Switch
-          accessibilityLabel="Auto-Deploy"
-          checked={props.checked()}
-          onChange={({ checked }) => props.onSetChecked(checked)}
-          class="flex-row items-center gap-2"
-          trackClass="w-11 rounded-full bg-muted p-0.5 checked:bg-primary"
-          thumbClass="size-5 rounded-full bg-card checked:translate-x-5"
-        >
-          <Text style={{ fontSize: 12, fontWeight: "600", color: pal().text }}>
-            {props.checked() ? "Auto-Deploy Enabled" : "Off"}
-          </Text>
-        </Switch>
+          {props.checked() ? "checked: true (auto-deploy on)" : "checked: false"}
+        </Text>
       </View>
+      <Switch
+        accessibilityLabel="Auto-Deploy"
+        checked={props.checked()}
+        onChange={({ checked }) => {
+          const prev = props.checked();
+          props.onSetChecked(checked);
+          if (checked !== prev) {
+            binding.emitChange("checked", checked, prev, "press");
+          }
+        }}
+        class="shrink-0 flex-row items-center gap-2"
+        trackClass="w-11 rounded-full bg-muted p-0.5 checked:bg-primary"
+        thumbClass="size-5 rounded-full bg-card checked:translate-x-5"
+      >
+        <Text style={{ fontSize: 12, fontWeight: "600", color: tk(props.skin).text }}>
+          {props.checked() ? "Auto-Deploy ON" : "OFF"}
+        </Text>
+      </Switch>
     </View>
   );
 }
 
 function SigningKeyRow(props: {
+  skin: () => SkinMode;
   secretValue: () => string;
   onUpdateSecret: (next: string) => void;
   onRotate: () => void;
 }): JSX.Element {
-  useAgentBinding({
-    id: "settings-signing-key",
+  const binding = useAgentBinding({
+    id: "sec-signing-key",
     component: "secret-input",
     label: () => "Signing API Key",
     secret: true,
     state: () => ({ value: props.secretValue() }),
     actions: {
       setValue: (next: string) => {
+        const prev = props.secretValue();
         props.onUpdateSecret(next);
+        binding.emitChange("value", next, prev, "agent-act");
         return true;
       },
       clear: () => {
+        const prev = props.secretValue();
         props.onUpdateSecret("");
+        binding.emitChange("value", "", prev, "agent-act");
         return true;
       },
     },
@@ -366,41 +382,13 @@ function SigningKeyRow(props: {
 
   return (
     <View class="gap-2">
-      <View class="flex-row items-center justify-between gap-2">
-        <Text style={{ fontSize: 13, fontWeight: "600", color: pal().text }}>
-          Signing API Key
-        </Text>
-        <View
-          style={{
-            borderRadius: 6,
-            borderWidth: 1,
-            borderColor: pal().border,
-            backgroundColor: pal().surfaceBg,
-            paddingLeft: 7,
-            paddingRight: 7,
-            paddingTop: 2,
-            paddingBottom: 2,
-          }}
-        >
-          <Text
-            style={{
-              fontFamily: "Menlo",
-              fontSize: 10,
-              fontWeight: "600",
-              color: pal().muted,
-            }}
-          >
-            {`AI sees ${REDACTED}`}
-          </Text>
-        </View>
-      </View>
       <View
         class="flex-row items-center justify-between gap-2"
         style={{
-          borderRadius: 8,
+          borderRadius: tk(props.skin).btnRadius,
           borderWidth: 1,
-          borderColor: pal().border,
-          backgroundColor: pal().inputBg,
+          borderColor: tk(props.skin).hairline,
+          backgroundColor: tk(props.skin).inputBg,
           paddingLeft: 12,
           paddingRight: 8,
           paddingTop: 7,
@@ -411,46 +399,57 @@ function SigningKeyRow(props: {
           style={{
             fontFamily: "Menlo",
             fontSize: 13,
-            color: pal().text,
+            color: tk(props.skin).text,
           }}
         >
-          {props.secretValue() ? "••••••••••••••••••••" : "(empty)"}
+          {props.secretValue() ? "••••••••••••••••••••••••" : "(empty)"}
         </Text>
         <Button
-          onPress={props.onRotate}
+          accessibilityLabel="Rotate Signing Key"
+          onPress={() => {
+            const prev = props.secretValue();
+            props.onRotate();
+            binding.emitChange("value", props.secretValue(), prev, "press");
+          }}
           style={{
-            borderRadius: 6,
+            borderRadius: tk(props.skin).btnRadius,
             borderWidth: 1,
-            borderColor: pal().border,
-            backgroundColor: pal().surfaceBg,
+            borderColor: tk(props.skin).strongBorder,
+            backgroundColor: tk(props.skin).surfaceBg,
             paddingLeft: 10,
             paddingRight: 10,
             paddingTop: 4,
             paddingBottom: 4,
           }}
         >
-          <Text style={{ fontSize: 11, fontWeight: "600", color: pal().text }}>
-            Rotate
+          <Text style={{ fontSize: 11.5, fontWeight: "600", color: tk(props.skin).text }}>
+            Rotate Key
           </Text>
         </Button>
       </View>
+      <Text style={{ fontSize: 11.5, color: tk(props.skin).muted }}>
+        {`Secret scope: snapshot() and observe() always receive ${REDACTED}`}
+      </Text>
     </View>
   );
 }
 
 function PurgeCacheRow(props: {
+  skin: () => SkinMode;
   purgeCount: () => number;
   onPurge: () => void;
 }): JSX.Element {
-  useAgentBinding({
-    id: "settings-purge-cache",
+  const binding = useAgentBinding({
+    id: "sec-purge-cache",
     component: "button",
-    label: () => "Purge Production Cache",
-    confirm: "Purge live Production CDN & edge caches?",
+    label: () => "Purge Edge Cache",
+    confirm: "Purge live edge cache across 38 regions?",
     state: () => ({ purgeCount: props.purgeCount() }),
     actions: {
       press: () => {
+        const prev = props.purgeCount();
         props.onPurge();
+        binding.emitChange("purgeCount", prev + 1, prev, "agent-act");
         return true;
       },
     },
@@ -459,54 +458,34 @@ function PurgeCacheRow(props: {
   return (
     <View class="flex-row items-center justify-between gap-3">
       <View class="flex-1 min-w-0 gap-0.5">
-        <View class="flex-row items-center gap-2">
-          <Text style={{ fontSize: 13, fontWeight: "600", color: pal().red }}>
-            Purge Production Cache
-          </Text>
-          <View
-            style={{
-              borderRadius: 5,
-              borderWidth: 1,
-              borderColor: pal().redBorder,
-              backgroundColor: pal().redTint,
-              paddingLeft: 6,
-              paddingRight: 6,
-              paddingTop: 1,
-              paddingBottom: 1,
-            }}
-          >
-            <Text
-              style={{
-                fontFamily: "Menlo",
-                fontSize: 9,
-                fontWeight: "700",
-                color: pal().red,
-              }}
-            >
-              confirmToken
-            </Text>
-          </View>
-        </View>
-        <Text style={{ fontSize: 12, color: pal().muted }}>
+        <Text style={{ fontSize: 13.5, fontWeight: "500", color: tk(props.skin).text }}>
           {props.purgeCount() === 0
-            ? "Edge Cache: Warm (38 global regions)"
-            : `Edge Cache: Purged ${props.purgeCount()}x`}
+            ? "Edge CDN status: Warm (38 regions)"
+            : `Edge CDN status: Purged ${props.purgeCount()}x`}
+        </Text>
+        <Text style={{ fontSize: 11.5, color: tk(props.skin).muted }}>
+          Protected by confirm guardrail; AI invocations block fail-closed for confirmToken
         </Text>
       </View>
       <Button
-        onPress={props.onPurge}
+        accessibilityLabel="Purge Cache"
+        onPress={() => {
+          const prev = props.purgeCount();
+          props.onPurge();
+          binding.emitChange("purgeCount", prev + 1, prev, "press");
+        }}
         style={{
-          borderRadius: 8,
+          borderRadius: tk(props.skin).btnRadius,
           borderWidth: 1,
-          borderColor: pal().redBorder,
-          backgroundColor: pal().redTint,
+          borderColor: tk(props.skin).danger,
+          backgroundColor: tk(props.skin).dangerWash,
           paddingLeft: 12,
           paddingRight: 12,
-          paddingTop: 7,
-          paddingBottom: 7,
+          paddingTop: 6,
+          paddingBottom: 6,
         }}
       >
-        <Text style={{ fontSize: 12, fontWeight: "600", color: pal().red }}>
+        <Text style={{ fontSize: 12, fontWeight: "600", color: tk(props.skin).danger }}>
           Purge Cache
         </Text>
       </Button>
@@ -514,30 +493,48 @@ function PurgeCacheRow(props: {
   );
 }
 
+function formatObserveVal(v: unknown): string {
+  if (Array.isArray(v)) {
+    return v.length > 0 ? `[top: "${String(v[0])}"]` : "[]";
+  }
+  return JSON.stringify(v);
+}
+
 function App() {
   const agent = createAgent();
+  const layerStack = createLayerStack();
   const tabsCtrl = createTabsController<string>();
+  const menuCtrl = createMenuController();
+  const dialogCtrl = createDialogController();
 
-  const activeTab = signal<string | null>("general");
+  const skin = signal<SkinMode>("editorial");
+  const activeTab = signal<string | null>("pipeline");
+  const filterQuery = signal("");
   const region = signal<string | null>("europe");
   const channel = signal("Stable");
-  const releaseTag = signal("v0.9.0");
+  const queueOrder = signal<string[]>([...INITIAL_QUEUE]);
+  const checksumStatus = signal("Pending");
+  const webhookUrl = signal("https://hooks.shipyard.dev/staging");
+  const dialogOpen = signal(false);
 
   const autoDeploy = signal(false);
   const signingKey = signal("nsh_live_9f4a8c2e1b");
-  const keyVersion = signal(1);
+  const keyVer = signal(1);
   const purgeCount = signal(0);
+  const internalDebug = signal("debug-secret-trace");
 
-  const sent = signal(false);
+  const started = signal(false);
   const running = signal(false);
+  const currentAct = signal<0 | 1 | 2 | 3 | 4>(0);
   const activeField = signal<FieldKey | null>(null);
-  const changedFields = signal<FieldKey[]>([]);
-  const tabsHighlighted = signal(false);
-  const trace = signal<TraceEntry[]>([]);
-  const pendingApproval = signal<PendingApproval | null>(null);
-  const outcomeNote = signal<{ ok: boolean; text: string } | null>(null);
+  const doneFields = signal<FieldKey[]>([]);
+  const trace = signal<TraceLine[]>([]);
+  const observeFeed = signal<ObserveLine[]>([]);
+  const pendingConfirm = signal<PendingConfirm | null>(null);
+  const finalStatus = signal<{ ok: boolean; message: string } | null>(null);
 
-  let seq = 0;
+  let traceSeq = 0;
+  let observeSeq = 0;
   let timers: ReturnType<typeof setTimeout>[] = [];
   let undeclareList: Array<() => void> = [];
 
@@ -551,34 +548,57 @@ function App() {
     undeclareList = [];
   });
 
+  const stopObserve = observe((change: ObservedChange) => {
+    const isAgent = change.source === "agent" || change.reason === "agent-act";
+    observeFeed.set([
+      {
+        id: `obs-${++observeSeq}`,
+        label: change.label ?? change.component,
+        key: change.key,
+        valueText: formatObserveVal(change.value),
+        source: isAgent ? "agent" : "user",
+      },
+      ...observeFeed().slice(0, 1),
+    ]);
+  });
+  cleanup(stopObserve);
+
   const initTimer = setTimeout(() => {
     undeclareList.push(
       declareOffPage({
-        id: "settings-auto-deploy",
+        component: "search-field",
+        label: "Webhook URL",
+        section: "Webhook",
+        revealBy: "Webhook Dialog",
+        revealValue: true,
+        actions: ["setValue", "clear"],
+      }),
+      declareOffPage({
+        id: "sec-auto-deploy",
         component: "switch",
         label: "Auto-Deploy",
         section: "Security",
-        revealBy: "Project Tabs",
+        revealBy: "Workspace Tabs",
         revealValue: "security",
         actions: ["setChecked", "toggle"],
       }),
       declareOffPage({
-        id: "settings-signing-key",
+        id: "sec-signing-key",
         component: "secret-input",
         label: "Signing API Key",
         section: "Security",
         secret: true,
-        revealBy: "Project Tabs",
+        revealBy: "Workspace Tabs",
         revealValue: "security",
         actions: ["setValue", "clear"],
       }),
       declareOffPage({
-        id: "settings-purge-cache",
+        id: "sec-purge-cache",
         component: "button",
-        label: "Purge Production Cache",
+        label: "Purge Edge Cache",
         section: "Security",
-        confirm: "Purge live Production CDN & edge caches?",
-        revealBy: "Project Tabs",
+        confirm: "Purge live edge cache across 38 regions?",
+        revealBy: "Workspace Tabs",
         revealValue: "security",
         actions: ["press"],
       })
@@ -587,575 +607,669 @@ function App() {
   cleanup(() => clearTimeout(initTimer));
 
   const markDone = (key: FieldKey) => {
-    if (!changedFields().includes(key)) {
-      changedFields.set([...changedFields(), key]);
+    if (!doneFields().includes(key)) {
+      doneFields.set([...doneFields(), key]);
     }
   };
 
-  const addTrace = (entry: Omit<TraceEntry, "id">) => {
-    const prev = trace().map((t) =>
-      t.status === "active" ? { ...t, status: "done" as const } : t
+  const pushTrace = (entry: Omit<TraceLine, "id">) => {
+    const updated = trace().map((t) =>
+      t.state === "active" ? { ...t, state: "done" as const } : t
     );
-    trace.set([...prev, { ...entry, id: `tr-${++seq}` }]);
+    trace.set([...updated, { ...entry, id: `tr-${++traceSeq}` }]);
   };
 
-  const resetAll = () => {
+  const resetDemo = () => {
     clearTimers();
-    sent.set(false);
+    started.set(false);
     running.set(false);
+    currentAct.set(0);
     activeField.set(null);
-    changedFields.set([]);
-    tabsHighlighted.set(false);
+    doneFields.set([]);
     trace.set([]);
-    pendingApproval.set(null);
-    outcomeNote.set(null);
-    activeTab.set("general");
+    observeFeed.set([]);
+    pendingConfirm.set(null);
+    finalStatus.set(null);
+    activeTab.set("pipeline");
+    filterQuery.set("");
     region.set("europe");
     channel.set("Stable");
-    releaseTag.set("v0.9.0");
+    queueOrder.set([...INITIAL_QUEUE]);
+    checksumStatus.set("Pending");
+    webhookUrl.set("https://hooks.shipyard.dev/staging");
+    dialogOpen.set(false);
     autoDeploy.set(false);
+    keyVer.set(1);
+    signingKey.set("nsh_live_9f4a8c2e1b");
     purgeCount.set(0);
   };
 
-  const runPromptSequence = (autoApproveAfterDelay: boolean) => {
+  const handleMenuSelect = (val: string) => {
+    if (val === "verify-checksums") {
+      checksumStatus.set("Verified");
+    } else if (val === "open-webhook") {
+      dialogOpen.set(true);
+    } else if (val === "reset-order") {
+      queueOrder.set([...INITIAL_QUEUE]);
+    }
+  };
+
+  const runFullWorkflow = (handsFreeTour: boolean) => {
     if (running()) return;
-    resetAll();
-    sent.set(true);
+    resetDemo();
+    started.set(true);
     running.set(true);
 
-    const stepDelay = autoApproveAfterDelay ? 1050 : 600;
+    const stepMs = handsFreeTour ? 1550 : 340;
+    const dialogPauseMs = handsFreeTour ? 1850 : 480;
 
-    const schedule = (ms: number, fn: () => void | Promise<void>) => {
+    const at = (ms: number, fn: () => void | Promise<void>) => {
       const id = setTimeout(() => {
         void fn();
       }, ms);
       timers.push(id);
     };
 
-    schedule(180, () => {
+    // Act 1: Snapshot, hidden debug isolation, SearchField + FocusRecovery, Combobox, TagList, SortableList
+    let cursor = 120;
+    at(cursor, () => {
+      currentAct.set(1);
       const snap: AgentComponent[] = agent.snapshot();
       const offCount = snap.filter((c) => c.offPage).length;
-      const secretComp = snap.find((c) => c.label === "Signing API Key");
-      addTrace({
-        code: "nsh_snapshot()",
-        detail: `${snap.length} controls (${offCount} offPage) · Signing Key: ${String(secretComp?.value ?? REDACTED)}`,
-        status: "active",
+      const hasHidden = snap.some((c) => c.label === "Internal Debug");
+      const secretSnap = snap.find((c) => c.label === "Signing API Key");
+      pushTrace({
+        code: "agent.snapshot()",
+        note: `${snap.length} controls (${offCount} offPage) · Internal hidden=${!hasHidden} · Key=${String(secretSnap?.value ?? REDACTED)}`,
+        state: "active",
       });
     });
 
-    schedule(180 + stepDelay, async () => {
+    cursor += stepMs;
+    at(cursor, async () => {
+      activeField.set("Search");
+      await agent.act([
+        { ref: "Filter Steps", action: "setValue", args: ["Publish"] },
+      ]);
+      pushTrace({
+        code: 'act("Filter Steps", "setValue", ["Publish"])',
+        note: "Narrowed queue to 1 matching step",
+        state: "active",
+      });
+    });
+
+    cursor += stepMs;
+    at(cursor, async () => {
+      await agent.act([{ ref: "Filter Steps", action: "clear" }]);
+      markDone("Search");
+      pushTrace({
+        code: 'act("Filter Steps", "clear")',
+        note: "Cleared query · FocusRecovery restored input focus",
+        state: "active",
+      });
+    });
+
+    cursor += stepMs;
+    at(cursor, async () => {
       activeField.set("Region");
       await agent.act([{ ref: "Region", action: "open" }]);
-      await new Promise((r) => setTimeout(r, 80));
-      const [res] = await agent.act([
+      await new Promise((r) => setTimeout(r, 60));
+      await agent.act([
         { ref: "Region", action: "setValue", args: ["ap-east"] },
         { ref: "Region", action: "close" },
       ]);
-      if (res.ok) {
-        markDone("Region");
-        addTrace({
-          target: "Region",
-          code: 'nsh_act("Region", "ap-east")',
-          detail: "Region updated -> Asia Pacific (ap-east)",
-          status: "active",
-        });
-      }
+      markDone("Region");
+      pushTrace({
+        code: 'act("Region", "setValue", ["ap-east"])',
+        note: "Selected Asia Pacific (ap-east) via Combobox overlay",
+        state: "active",
+      });
     });
 
-    schedule(180 + stepDelay * 2 + 120, async () => {
+    cursor += stepMs;
+    at(cursor, async () => {
       activeField.set("Channel");
-      const [res] = await agent.act([
+      await agent.act([
         { ref: "Release Channel", action: "selectTag", args: ["Canary"] },
       ]);
-      if (res.ok) {
-        markDone("Channel");
-        addTrace({
-          target: "Channel",
-          code: 'nsh_act("Release Channel", "Canary")',
-          detail: "Channel updated -> Canary",
-          status: "active",
-        });
-      }
+      markDone("Channel");
+      activeField.set("Queue");
+      await agent.act([
+        { ref: "Pipeline Queue", action: "move", args: ["Publish GitHub release", 0] },
+      ]);
+      markDone("Queue");
+      pushTrace({
+        code: 'act(["Release Channel" -> "Canary", "Pipeline Queue".move -> #1])',
+        note: "Custom PropSpec.from + SortableList moved release to top",
+        state: "active",
+      });
     });
 
-    schedule(180 + stepDelay * 3 + 120, async () => {
-      tabsHighlighted.set(true);
-      activeField.set("Auto-Deploy");
+    // Act 2: Menu + Cold-Start Dialog offPage auto-reveal
+    cursor += stepMs;
+    at(cursor, async () => {
+      currentAct.set(2);
+      activeField.set("Menu");
+      await agent.act([{ ref: "Release Menu", action: "setOpen", args: [true] }]);
+      await new Promise((r) => setTimeout(r, 60));
+      await agent.act([
+        { ref: "Release Menu", action: "selectItem", args: ["verify-checksums"] },
+      ]);
+      markDone("Menu");
+      pushTrace({
+        code: 'act("Release Menu", "selectItem", ["verify-checksums"])',
+        note: "LayerStack Menu verified SHA-256 checksums",
+        state: "active",
+      });
+    });
+
+    cursor += stepMs;
+    at(cursor, async () => {
+      activeField.set("Webhook");
       const [res] = await agent.act([
-        { ref: "Auto-Deploy", action: "setChecked", args: [true] },
+        {
+          ref: "Webhook URL",
+          action: "setValue",
+          args: ["https://hooks.shipyard.dev/v0.9"],
+        },
       ]);
       if (res.ok) {
-        markDone("Auto-Deploy");
-        addTrace({
-          target: "Auto-Deploy",
-          code: 'nsh_act("Auto-Deploy", true)',
-          detail: "Auto-revealed offPage Security tab -> checked: true",
-          status: "active",
+        markDone("Webhook");
+        pushTrace({
+          code: 'act("Webhook URL", "setValue", ["https://hooks.shipyard.dev/v0.9"])',
+          note: "Auto-opened offPage Webhook Dialog via LayerStack",
+          state: "active",
         });
       }
-      setTimeout(() => tabsHighlighted.set(false), 600);
     });
 
-    schedule(180 + stepDelay * 4 + 120, async () => {
+    cursor += dialogPauseMs;
+    at(cursor, async () => {
+      await agent.act([{ ref: "Webhook Dialog", action: "setOpen", args: [false] }]);
+    });
+
+    // Act 3: Cross-Tab offPage auto-reveal + Secret masking
+    cursor += stepMs;
+    at(cursor, async () => {
+      currentAct.set(3);
+      activeField.set("Auto-Deploy");
+      const [r1] = await agent.act([
+        { ref: "Auto-Deploy", action: "setChecked", args: [true] },
+      ]);
+      if (r1.ok) {
+        markDone("Auto-Deploy");
+      }
+      activeField.set("Signing Key");
+      const [r2] = await agent.act([
+        { ref: "Signing API Key", action: "setValue", args: ["nsh_live_rotated_v2"] },
+      ]);
+      if (r2.ok) {
+        markDone("Signing Key");
+      }
+      pushTrace({
+        code: 'act(["Auto-Deploy" -> true, "Signing API Key" -> new])',
+        note: `Auto-switched to Security tab · key stays ${REDACTED}`,
+        state: "active",
+      });
+    });
+
+    // Act 4: Fail-closed confirmToken gate
+    cursor += stepMs;
+    at(cursor, async () => {
+      currentAct.set(4);
       activeField.set("Purge Cache");
       const [res] = await agent.act(
-        [{ ref: "Purge Production Cache", action: "press" }],
+        [{ ref: "Purge Edge Cache", action: "press" }],
         { twoPhaseConfirm: true }
       );
       if (!res.ok && res.error === "confirmation-required" && res.confirmToken) {
-        addTrace({
-          target: "Purge Cache",
-          code: 'nsh_act("Purge Production Cache")',
-          detail: "Blocked fail-closed · confirmation-required",
-          status: "blocked",
+        pushTrace({
+          code: 'act("Purge Edge Cache", "press")',
+          note: "Blocked fail-closed: confirmation-required (HMAC confirmToken minted)",
+          state: "blocked",
         });
-        pendingApproval.set({
-          detail: res.detail ?? "Purge live Production CDN & edge caches?",
+        pendingConfirm.set({
+          detail: res.detail ?? "Purge live edge cache across 38 regions?",
           token: res.confirmToken,
         });
-        if (!autoApproveAfterDelay) {
+        if (!handsFreeTour) {
           running.set(false);
         }
       }
     });
 
-    if (autoApproveAfterDelay) {
-      schedule(180 + stepDelay * 4 + 2700, async () => {
-        await approveConfirm();
+    if (handsFreeTour) {
+      cursor += 2800;
+      at(cursor, async () => {
+        await approvePending();
       });
     }
   };
 
-  const approveConfirm = async () => {
-    const pending = pendingApproval();
+  const approvePending = async () => {
+    const pending = pendingConfirm();
     if (!pending) return;
     const [res] = await agent.act(
       [
         {
-          ref: "Purge Production Cache",
+          ref: "Purge Edge Cache",
           action: "press",
           confirmToken: pending.token,
         },
       ],
       { twoPhaseConfirm: true }
     );
-    pendingApproval.set(null);
+    pendingConfirm.set(null);
     running.set(false);
     if (res.ok) {
       markDone("Purge Cache");
       activeField.set(null);
+      const checks = await agent.act([
+        { ref: "Auto-Deploy", action: "expect", args: ["checked", true] },
+        { ref: "Internal Debug", action: "expect", args: ["visible", false] },
+      ]);
+      const passedCount = checks.filter((c) => c.ok).length;
       trace.set(
         trace().map((t) =>
-          t.status === "blocked" || t.status === "active"
-            ? { ...t, status: "done" }
+          t.state === "blocked" || t.state === "active"
+            ? { ...t, state: "done" }
             : t
         )
       );
-      outcomeNote.set({
+      finalStatus.set({
         ok: true,
-        text: `Verified confirmToken · Production cache purged (${purgeCount()}x)`,
+        message: `Verified confirmToken · Purged ${purgeCount()}x · expect(${passedCount}/2) passed`,
       });
     }
   };
 
-  const denyConfirm = () => {
-    if (!pendingApproval()) return;
-    pendingApproval.set(null);
+  const denyPending = () => {
+    if (!pendingConfirm()) return;
+    pendingConfirm.set(null);
     activeField.set(null);
     running.set(false);
-    outcomeNote.set({
+    finalStatus.set({
       ok: false,
-      text: "Denied by human · Production cache untouched",
+      message: "Denied by human · Edge cache left untouched",
     });
+  };
+
+  const filteredQueue = () => {
+    const q = filterQuery().trim().toLowerCase();
+    const list = queueOrder();
+    if (!q) return list;
+    return list.filter((s) => s.toLowerCase().includes(q));
   };
 
   const regionLabel = () =>
     REGIONS.find((r) => r.value === region())?.label ?? "Select region";
 
-  const stageStatus = () => {
-    const p = pal();
-    if (pendingApproval()) {
+  const clauseStyle = (key: FieldKey, danger = false) => {
+    if (activeField() === key) {
       return {
-        dot: p.red,
-        bg: p.redTint,
-        border: p.redBorder,
-        textColor: p.red,
-        label: "Paused · Waiting for human approval",
+        color: danger ? tk(skin).danger : tk(skin).accentText,
+        fontWeight: "700" as const,
       };
     }
-    if (activeField()) {
+    if (doneFields().includes(key)) {
       return {
-        dot: p.blue,
-        bg: p.blueTint,
-        border: p.blueChangedBorder,
-        textColor: p.blueText,
-        label: `AI operating · ${activeField()}`,
-      };
-    }
-    if (outcomeNote()?.ok) {
-      return {
-        dot: p.emerald,
-        bg: p.emeraldTint,
-        border: p.emerald,
-        textColor: p.emerald,
-        label: "Completed · 4 semantic actions, 0 screenshots",
+        color: tk(skin).ok,
+        fontWeight: "600" as const,
       };
     }
     return {
-      dot: p.muted,
-      bg: p.cardBg,
-      border: p.border,
-      textColor: p.muted,
-      label: "Native macOS App · Built with nsh-ui-sdk",
+      color: tk(skin).text,
+      fontWeight: "400" as const,
     };
   };
 
-  const phraseStyle = (key: FieldKey, isDanger = false) => {
-    const isActive = activeField() === key;
-    const isDone = changedFields().includes(key);
-    if (isActive && isDanger) {
-      return { color: "#FCA5A5", fontWeight: "700" as const };
-    }
-    if (isActive) {
-      return { color: "#60A5FA", fontWeight: "700" as const };
-    }
-    if (isDone) {
-      return { color: "#6EE7B7", fontWeight: "600" as const };
-    }
-    return { color: "#E4E4E7", fontWeight: "400" as const };
-  };
-
-  const chatSidebar = (
+  const topBar = (
     <View
-      class={isDesktop ? "shrink-0 flex-col justify-between" : "w-full"}
+      class={
+        isDesktop
+          ? "flex-row items-center justify-between gap-3 px-5 py-2.5"
+          : "flex-wrap flex-row items-center justify-between gap-2 px-4 py-2.5"
+      }
       style={{
-        ...(isDesktop ? { width: 440 } : {}),
-        backgroundColor: pal().sidebarBg,
-        borderRightWidth: isDesktop ? 1 : 0,
-        borderBottomWidth: isDesktop ? 0 : 1,
-        borderColor: pal().border,
+        backgroundColor: tk(skin).topbarBg,
+        borderBottomWidth: 1,
+        borderColor: tk(skin).hairline,
       }}
     >
-      {/* Header */}
-      <View
-        class="gap-1 px-5 py-4"
-        style={{ borderBottomWidth: 1, borderColor: pal().border }}
-      >
-        <View class="flex-row items-center justify-between gap-2">
+      <View class="flex-row items-center gap-2">
+        <Text style={{ fontSize: 15, fontWeight: "700", color: tk(skin).text }}>
+          Shipyard
+        </Text>
+        <Text style={{ fontFamily: "Menlo", fontSize: 11, color: tk(skin).muted }}>
+          v0.9.0
+        </Text>
+        {isDesktop ? (
           <View class="flex-row items-center gap-2">
-            <View
-              style={{
-                width: 8,
-                height: 8,
-                borderRadius: 999,
-                backgroundColor: pal().blue,
-              }}
-            />
-            <Text style={{ fontSize: 15, fontWeight: "700", color: pal().text }}>
-              nsh-ui-sdk
+            <Text style={{ fontSize: 12, color: tk(skin).muted }}>·</Text>
+            <Text style={{ fontSize: 12, color: tk(skin).muted }}>
+              nsh-ui-sdk · nsh-agent/0.3
             </Text>
-            <View
-              style={{
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: pal().border,
-                backgroundColor: pal().surfaceBg,
-                paddingLeft: 7,
-                paddingRight: 7,
-                paddingTop: 2,
-                paddingBottom: 2,
-              }}
-            >
-              <Text
-                style={{
-                  fontFamily: "Menlo",
-                  fontSize: 10,
-                  fontWeight: "600",
-                  color: pal().muted,
-                }}
-              >
-                nsh-agent/0.3
-              </Text>
-            </View>
           </View>
+        ) : null}
+      </View>
+
+      <View class="flex-row items-center gap-2">
+        <View
+          class="flex-row"
+          style={{
+            borderRadius: tk(skin).btnRadius,
+            borderWidth: 1,
+            borderColor: tk(skin).hairline,
+            backgroundColor: tk(skin).surfaceBg,
+            padding: 2,
+            gap: 2,
+          }}
+        >
           <Button
-            accessibilityLabel="Toggle Color Scheme"
-            onPress={() => setColorScheme(pal().dark ? "light" : "dark")}
+            accessibilityLabel="Skin Editorial"
+            onPress={() => skin.set("editorial")}
             style={{
-              borderRadius: 8,
-              borderWidth: 1,
-              borderColor: pal().border,
-              backgroundColor: pal().surfaceBg,
+              borderRadius: tk(skin).btnRadius,
+              backgroundColor:
+                skin() === "editorial" ? tk(skin).text : "transparent",
               paddingLeft: 10,
               paddingRight: 10,
-              paddingTop: 5,
-              paddingBottom: 5,
+              paddingTop: 4,
+              paddingBottom: 4,
             }}
           >
-            <Text style={{ fontSize: 11, fontWeight: "600", color: pal().text }}>
-              {pal().dark ? "Light" : "Dark"}
+            <Text
+              style={{
+                fontSize: 11.5,
+                fontWeight: skin() === "editorial" ? "600" : "500",
+                color:
+                  skin() === "editorial" ? tk(skin).mainBg : tk(skin).muted,
+              }}
+            >
+              Editorial
+            </Text>
+          </Button>
+          <Button
+            accessibilityLabel="Skin macOS"
+            onPress={() => skin.set("macos")}
+            style={{
+              borderRadius: tk(skin).btnRadius,
+              backgroundColor: skin() === "macos" ? tk(skin).text : "transparent",
+              paddingLeft: 10,
+              paddingRight: 10,
+              paddingTop: 4,
+              paddingBottom: 4,
+            }}
+          >
+            <Text
+              style={{
+                fontSize: 11.5,
+                fontWeight: skin() === "macos" ? "600" : "500",
+                color: skin() === "macos" ? tk(skin).mainBg : tk(skin).muted,
+              }}
+            >
+              macOS
             </Text>
           </Button>
         </View>
-        <Text style={{ fontSize: 12, color: pal().muted }}>
-          Natural language drives live native UI. Zero screenshots.
-        </Text>
-      </View>
 
-      {/* Transcript */}
-      <Scroll class="flex-1 min-h-0" contentClass="gap-3.5 p-5">
-        {!sent() ? (
-          <View class="flex-1 justify-center gap-3 pt-4">
+        <Button
+          accessibilityLabel="Toggle Theme"
+          onPress={() => setColorScheme(tk(skin).dark ? "light" : "dark")}
+          style={{
+            borderRadius: tk(skin).btnRadius,
+            borderWidth: 1,
+            borderColor: tk(skin).hairline,
+            backgroundColor: tk(skin).surfaceBg,
+            paddingLeft: 10,
+            paddingRight: 10,
+            paddingTop: 5,
+            paddingBottom: 5,
+          }}
+        >
+          <Text style={{ fontSize: 11.5, fontWeight: "600", color: tk(skin).text }}>
+            {tk(skin).dark ? "Light" : "Dark"}
+          </Text>
+        </Button>
+      </View>
+    </View>
+  );
+
+  const sessionPane = (
+    <View
+      class={isDesktop ? "shrink-0 flex-col" : "w-full"}
+      style={{
+        ...(isDesktop ? { width: 420 } : {}),
+        backgroundColor: tk(skin).sidebarBg,
+        borderRightWidth: isDesktop ? 1 : 0,
+        borderBottomWidth: isDesktop ? 0 : 1,
+        borderColor: tk(skin).hairline,
+      }}
+    >
+      {/* 4-Act Progress Strip */}
+      <View
+        class="flex-row items-center justify-between px-4 py-2.5"
+        style={{ borderBottomWidth: 1, borderColor: tk(skin).hairline }}
+      >
+        <Each
+          of={[
+            { n: 1, label: "1 Inspect" },
+            { n: 2, label: "2 Overlays" },
+            { n: 3, label: "3 Off-Page" },
+            { n: 4, label: "4 Guardrail" },
+          ]}
+          key={(a) => String(a.n)}
+        >
+          {(act) => (
             <Text
               style={{
-                fontSize: 14,
-                lineHeight: 22,
-                color: pal().text,
+                fontFamily: "Menlo",
+                fontSize: 10.5,
+                fontWeight: currentAct() === act().n ? "700" : "400",
+                color:
+                  currentAct() === act().n
+                    ? tk(skin).accentText
+                    : currentAct() > act().n
+                      ? tk(skin).ok
+                      : tk(skin).muted,
               }}
             >
-              Use the prompt below to watch an AI agent inspect this native
-              macOS card, update controls directly, auto-open Security, and
-              pause for your approval.
+              {act().label}
             </Text>
-            <View class="flex-row flex-wrap gap-1.5">
-              <Each
-                of={[
-                  "0 screenshots",
-                  "offPage auto-reveal",
-                  "[redacted] secrets",
-                  "confirmToken gate",
-                ]}
-                key={(chip) => chip}
-              >
-                {(chip) => (
-                  <View
-                    style={{
-                      borderRadius: 999,
-                      borderWidth: 1,
-                      borderColor: pal().border,
-                      backgroundColor: pal().surfaceBg,
-                      paddingLeft: 9,
-                      paddingRight: 9,
-                      paddingTop: 3,
-                      paddingBottom: 3,
-                    }}
-                  >
-                    <Text
-                      style={{
-                        fontFamily: "Menlo",
-                        fontSize: 10,
-                        color: pal().muted,
-                      }}
-                    >
-                      {chip()}
-                    </Text>
-                  </View>
-                )}
-              </Each>
-            </View>
-          </View>
-        ) : (
-          <View class="gap-3.5">
-            {/* User prompt bubble with live phrase highlights */}
-            <View
-              style={{
-                marginLeft: 20,
-                borderRadius: 16,
-                backgroundColor: pal().promptBg,
-                paddingLeft: 14,
-                paddingRight: 14,
-                paddingTop: 12,
-                paddingBottom: 12,
-              }}
-            >
-              <Text style={{ fontSize: 13.5, lineHeight: 20, color: pal().promptText }}>
-                {"Switch region to "}
-                <Text style={phraseStyle("Region")}>Asia Pacific</Text>
-                {", set channel to "}
-                <Text style={phraseStyle("Channel")}>Canary</Text>
-                {", enable "}
-                <Text style={phraseStyle("Auto-Deploy")}>Auto-Deploy in Security</Text>
-                {", and "}
-                <Text style={phraseStyle("Purge Cache", true)}>
-                  purge the production cache
-                </Text>
-                {"."}
-              </Text>
-            </View>
+          )}
+        </Each>
+      </View>
 
-            {/* Streaming tool calls */}
+      {/* Session Transcript */}
+      <Scroll class="flex-1 min-h-0" contentClass="gap-2 p-3.5">
+        <View
+          style={{
+            borderRadius: tk(skin).radius,
+            borderWidth: 1,
+            borderColor: tk(skin).hairline,
+            backgroundColor: tk(skin).mainBg,
+            padding: 10,
+          }}
+        >
+          <Text style={{ fontSize: 12.5, lineHeight: 18, color: tk(skin).text }}>
+            {"Prepare v0.9.0: "}
+            <Text style={clauseStyle("Search")}>filter & clear steps</Text>
+            {", move to "}
+            <Text style={clauseStyle("Region")}>Asia Pacific</Text>
+            {" "}
+            <Text style={clauseStyle("Channel")}>Canary</Text>
+            {", "}
+            <Text style={clauseStyle("Queue")}>prioritize release</Text>
+            {", "}
+            <Text style={clauseStyle("Menu")}>verify checksums</Text>
+            {", set "}
+            <Text style={clauseStyle("Webhook")}>webhook URL</Text>
+            {", enable "}
+            <Text style={clauseStyle("Auto-Deploy")}>Auto-Deploy</Text>
+            {", rotate "}
+            <Text style={clauseStyle("Signing Key")}>signing key</Text>
+            {", and "}
+            <Text style={clauseStyle("Purge Cache", true)}>purge edge cache</Text>
+            {"."}
+          </Text>
+        </View>
+
+        {!started() ? (
+          <Text style={{ fontSize: 12.5, lineHeight: 19, color: tk(skin).muted }}>
+            Press Run Agent for the interactive flow (stops for your approval
+            before purging cache), or Auto Tour for a hands-free walkthrough across
+            all 4 acts.
+          </Text>
+        ) : (
+          <View class="gap-1">
             <Each of={trace()} key={(t) => t.id}>
               {(item) => (
                 <View
                   style={{
-                    borderLeftWidth: 2,
-                    borderColor:
-                      item().status === "blocked"
-                        ? pal().redBorder
-                        : item().status === "active"
-                          ? pal().blue
-                          : pal().borderStrong,
+                    borderRadius: tk(skin).radius,
                     backgroundColor:
-                      item().status === "blocked"
-                        ? pal().redTint
-                        : item().status === "active"
-                          ? pal().blueTint
+                      item().state === "active"
+                        ? tk(skin).ed
+                          ? tk(skin).accent
+                          : tk(skin).accentWash
+                        : item().state === "blocked"
+                          ? tk(skin).dangerWash
                           : "transparent",
-                    borderRadius: 6,
-                    paddingLeft: 10,
+                    paddingLeft: 8,
                     paddingRight: 8,
-                    paddingTop: 5,
-                    paddingBottom: 5,
-                    gap: 2,
+                    paddingTop: 2,
+                    paddingBottom: 2,
                   }}
                 >
                   <Text
                     style={{
                       fontFamily: "Menlo",
-                      fontSize: 11.5,
-                      fontWeight:
-                        item().status === "active" || item().status === "blocked"
-                          ? "700"
-                          : "600",
+                      fontSize: 10.5,
+                      fontWeight: item().state === "done" ? "500" : "700",
                       color:
-                        item().status === "blocked"
-                          ? pal().red
-                          : item().status === "active"
-                            ? pal().blueText
-                            : pal().text,
+                        item().state === "active" && tk(skin).ed
+                          ? "#FFFFFF"
+                          : item().state === "blocked"
+                            ? tk(skin).danger
+                            : item().state === "active"
+                              ? tk(skin).accentText
+                              : tk(skin).text,
                     }}
                   >
-                    {`-> ${item().code}`}
+                    {`→ ${item().code}`}
                   </Text>
                   <Text
                     style={{
                       fontFamily: "Menlo",
-                      fontSize: 11,
+                      fontSize: 10,
                       color:
-                        item().status === "blocked" ? pal().red : pal().muted,
+                        item().state === "active" && tk(skin).ed
+                          ? "#E5EEFF"
+                          : item().state === "blocked"
+                            ? tk(skin).danger
+                            : tk(skin).muted,
                     }}
                   >
-                    {item().detail}
+                    {item().note}
                   </Text>
                 </View>
               )}
             </Each>
 
-            {/* Inline Human Approval Card */}
-            {pendingApproval() ? (
+            {pendingConfirm() ? (
               <View
                 style={{
-                  borderRadius: 12,
-                  borderWidth: 1.5,
-                  borderColor: pal().redBorder,
-                  backgroundColor: pal().redTint,
-                  padding: 12,
-                  gap: 8,
+                  marginTop: 4,
+                  borderRadius: tk(skin).radius,
+                  borderWidth: 1,
+                  borderColor: tk(skin).danger,
+                  backgroundColor: tk(skin).dangerWash,
+                  padding: 11,
+                  gap: 5,
                 }}
               >
-                <View class="flex-row items-center justify-between gap-2">
-                  <Text
-                    style={{
-                      fontFamily: "Menlo",
-                      fontSize: 11,
-                      fontWeight: "700",
-                      color: pal().red,
-                    }}
-                  >
-                    APPROVAL REQUIRED
-                  </Text>
-                  <View
-                    style={{
-                      borderRadius: 5,
-                      backgroundColor: pal().redBorder,
-                      paddingLeft: 7,
-                      paddingRight: 7,
-                      paddingTop: 2,
-                      paddingBottom: 2,
-                    }}
-                  >
-                    <Text
-                      style={{
-                        fontFamily: "Menlo",
-                        fontSize: 9.5,
-                        fontWeight: "700",
-                        color: "#FFFFFF",
-                      }}
-                    >
-                      BLOCKED
-                    </Text>
-                  </View>
-                </View>
-                <Text style={{ fontSize: 13, fontWeight: "600", color: pal().text }}>
-                  {pendingApproval()!.detail}
+                <Text
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: "700",
+                    color: tk(skin).danger,
+                  }}
+                >
+                  Confirmation required
                 </Text>
-                <Text style={{ fontFamily: "Menlo", fontSize: 10.5, color: pal().muted }}>
-                  {`confirmToken · ${pendingApproval()!.token.slice(0, 24)}...`}
+                <Text style={{ fontSize: 12, color: tk(skin).text }}>
+                  {pendingConfirm()!.detail}
+                </Text>
+                <Text
+                  style={{
+                    fontFamily: "Menlo",
+                    fontSize: 10.5,
+                    color: tk(skin).muted,
+                  }}
+                >
+                  {`confirmToken: ${pendingConfirm()!.token.slice(0, 26)}...`}
                 </Text>
                 <View class="flex-row gap-2 pt-1">
                   <Button
                     accessibilityLabel="Deny"
-                    onPress={denyConfirm}
+                    onPress={denyPending}
                     style={{
                       flex: 1,
                       alignItems: "center",
-                      borderRadius: 8,
+                      borderRadius: tk(skin).btnRadius,
                       borderWidth: 1,
-                      borderColor: pal().borderStrong,
-                      backgroundColor: pal().cardBg,
-                      paddingTop: 7,
-                      paddingBottom: 7,
+                      borderColor: tk(skin).strongBorder,
+                      backgroundColor: tk(skin).mainBg,
+                      paddingTop: 6,
+                      paddingBottom: 6,
                     }}
                   >
-                    <Text style={{ fontSize: 12, fontWeight: "600", color: pal().text }}>
+                    <Text style={{ fontSize: 12, fontWeight: "600", color: tk(skin).text }}>
                       Deny
                     </Text>
                   </Button>
                   <Button
-                    accessibilityLabel="Approve & Run"
-                    onPress={approveConfirm}
+                    accessibilityLabel="Approve"
+                    onPress={approvePending}
                     style={{
                       flex: 1,
                       alignItems: "center",
-                      borderRadius: 8,
-                      backgroundColor: pal().blue,
-                      paddingTop: 7,
-                      paddingBottom: 7,
+                      borderRadius: tk(skin).btnRadius,
+                      backgroundColor: tk(skin).accent,
+                      paddingTop: 6,
+                      paddingBottom: 6,
                     }}
                   >
                     <Text style={{ fontSize: 12, fontWeight: "600", color: "#FFFFFF" }}>
-                      Approve & Run
+                      Approve
                     </Text>
                   </Button>
                 </View>
               </View>
             ) : null}
 
-            {/* Final result pill */}
-            {outcomeNote() ? (
+            {finalStatus() ? (
               <View
                 style={{
-                  borderRadius: 10,
+                  marginTop: 4,
+                  borderRadius: tk(skin).radius,
                   borderWidth: 1,
-                  borderColor: outcomeNote()!.ok ? pal().emerald : pal().border,
-                  backgroundColor: outcomeNote()!.ok
-                    ? pal().emeraldTint
-                    : pal().surfaceBg,
-                  paddingLeft: 12,
-                  paddingRight: 12,
-                  paddingTop: 8,
-                  paddingBottom: 8,
+                  borderColor: finalStatus()!.ok ? tk(skin).ok : tk(skin).hairline,
+                  paddingLeft: 10,
+                  paddingRight: 10,
+                  paddingTop: 7,
+                  paddingBottom: 7,
                 }}
               >
                 <Text
                   style={{
                     fontFamily: "Menlo",
-                    fontSize: 11.5,
+                    fontSize: 11,
                     fontWeight: "600",
-                    color: outcomeNote()!.ok ? pal().emerald : pal().muted,
+                    color: finalStatus()!.ok ? tk(skin).ok : tk(skin).muted,
                   }}
                 >
-                  {outcomeNote()!.text}
+                  {finalStatus()!.message}
                 </Text>
               </View>
             ) : null}
@@ -1163,194 +1277,198 @@ function App() {
         )}
       </Scroll>
 
-      {/* Bottom Composer */}
-      <View class="p-4" style={{ borderTopWidth: 1, borderColor: pal().border }}>
-        <View
-          style={{
-            borderRadius: 14,
-            borderWidth: 1,
-            borderColor: pal().borderStrong,
-            backgroundColor: pal().surfaceBg,
-            padding: 12,
-            gap: 10,
-          }}
-        >
+      {/* Quiet Observe Stream Footer */}
+      <View
+        class="gap-1 px-4 py-2"
+        style={{ borderTopWidth: 1, borderColor: tk(skin).hairline }}
+      >
+        <View class="flex-row items-center justify-between">
           <Text
             style={{
-              fontSize: 13,
-              lineHeight: 19,
-              color: sent() ? pal().muted : pal().text,
+              fontFamily: "Menlo",
+              fontSize: 10.5,
+              fontWeight: "600",
+              color: tk(skin).muted,
             }}
           >
-            {running()
-              ? "Operating live native UI controls..."
-              : "Switch region to Asia Pacific, set channel to Canary, enable Auto-Deploy in Security, and purge the production cache."}
+            observe()
           </Text>
-          <View class="flex-row items-center justify-between gap-2">
-            <Button
-              accessibilityLabel="Auto Demo"
-              onPress={() => runPromptSequence(true)}
-              style={{
-                borderRadius: 8,
-                borderWidth: 1,
-                borderColor: pal().border,
-                backgroundColor: pal().cardBg,
-                paddingLeft: 11,
-                paddingRight: 11,
-                paddingTop: 6,
-                paddingBottom: 6,
-              }}
-            >
-              <Text style={{ fontSize: 11.5, fontWeight: "600", color: pal().text }}>
-                Auto Demo
-              </Text>
-            </Button>
-            <View class="flex-row items-center gap-2">
-              {sent() ? (
-                <Button
-                  accessibilityLabel="Reset"
-                  onPress={resetAll}
-                  style={{
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: pal().border,
-                    backgroundColor: pal().cardBg,
-                    paddingLeft: 12,
-                    paddingRight: 12,
-                    paddingTop: 6,
-                    paddingBottom: 6,
-                  }}
-                >
-                  <Text style={{ fontSize: 12, fontWeight: "600", color: pal().text }}>
-                    Reset
-                  </Text>
-                </Button>
-              ) : null}
-              <Button
-                accessibilityLabel="Send"
-                onPress={() => runPromptSequence(false)}
+          <Text style={{ fontFamily: "Menlo", fontSize: 10, color: tk(skin).muted }}>
+            agent / user
+          </Text>
+        </View>
+        {observeFeed().length === 0 ? (
+          <Text style={{ fontFamily: "Menlo", fontSize: 10.5, color: tk(skin).muted }}>
+            waiting for semantic mutations...
+          </Text>
+        ) : (
+          <Each of={observeFeed()} key={(ev) => ev.id}>
+            {(ev) => (
+              <Text
                 style={{
-                  borderRadius: 8,
-                  backgroundColor: pal().blue,
-                  paddingLeft: 16,
-                  paddingRight: 16,
-                  paddingTop: 6,
-                  paddingBottom: 6,
+                  fontFamily: "Menlo",
+                  fontSize: 10.5,
+                  color:
+                    ev().source === "agent"
+                      ? tk(skin).accentText
+                      : tk(skin).text,
                 }}
               >
-                <Text style={{ fontSize: 12, fontWeight: "700", color: "#FFFFFF" }}>
-                  {running() ? "Working..." : "Send"}
-                </Text>
-              </Button>
-            </View>
-          </View>
+                {`[${ev().source}] ${ev().label}.${ev().key} = ${ev().valueText}`}
+              </Text>
+            )}
+          </Each>
+        )}
+      </View>
+
+      {/* Bottom Action Bar */}
+      <View
+        class="flex-row items-center justify-between gap-2 px-4 py-3"
+        style={{ borderTopWidth: 1, borderColor: tk(skin).hairline }}
+      >
+        <Button
+          accessibilityLabel="Auto Tour"
+          onPress={() => runFullWorkflow(true)}
+          style={{
+            borderRadius: tk(skin).btnRadius,
+            borderWidth: 1,
+            borderColor: tk(skin).hairline,
+            backgroundColor: tk(skin).mainBg,
+            paddingLeft: 12,
+            paddingRight: 12,
+            paddingTop: 7,
+            paddingBottom: 7,
+          }}
+        >
+          <Text style={{ fontSize: 12, fontWeight: "600", color: tk(skin).text }}>
+            Auto Tour
+          </Text>
+        </Button>
+
+        <View class="flex-row items-center gap-2">
+          {started() ? (
+            <Button
+              accessibilityLabel="Reset"
+              onPress={resetDemo}
+              style={{
+                borderRadius: tk(skin).btnRadius,
+                borderWidth: 1,
+                borderColor: tk(skin).hairline,
+                backgroundColor: tk(skin).mainBg,
+                paddingLeft: 12,
+                paddingRight: 12,
+                paddingTop: 7,
+                paddingBottom: 7,
+              }}
+            >
+              <Text style={{ fontSize: 12, fontWeight: "600", color: tk(skin).text }}>
+                Reset
+              </Text>
+            </Button>
+          ) : null}
+          <Button
+            accessibilityLabel="Run Agent"
+            onPress={() => runFullWorkflow(false)}
+            style={{
+              borderRadius: tk(skin).btnRadius,
+              backgroundColor: tk(skin).accent,
+              paddingLeft: 16,
+              paddingRight: 16,
+              paddingTop: 7,
+              paddingBottom: 7,
+            }}
+          >
+            <Text style={{ fontSize: 12, fontWeight: "600", color: "#FFFFFF" }}>
+              {running() ? "Running..." : "Run Agent"}
+            </Text>
+          </Button>
         </View>
       </View>
     </View>
   );
 
-  const appCard = (
-    <View
-      style={{
-        ...(isDesktop ? { width: 520 } : {}),
-        borderRadius: 18,
-        borderWidth: 1,
-        borderColor: pal().border,
-        backgroundColor: pal().cardBg,
-        padding: 24,
-        gap: 18,
-        boxShadow: pal().cardShadow,
-      }}
+  const workspacePane = (
+    <Scroll
+      class="flex-1 min-w-0"
+      style={{ backgroundColor: tk(skin).mainBg }}
+      contentClass="p-6 gap-4"
     >
       <Tabs.Root
-        accessibilityLabel="Project Tabs"
+        accessibilityLabel="Workspace Tabs"
         controller={tabsCtrl}
         value={activeTab()}
         onValueChange={(v) => activeTab.set(v)}
         class="gap-4"
       >
-        {/* Card Header */}
-        <View class="flex-row items-center justify-between gap-3">
-          <View class="flex-row items-center gap-3">
-            <View
-              class="items-center justify-center"
-              style={{
-                width: 34,
-                height: 34,
-                borderRadius: 10,
-                backgroundColor: pal().text,
-              }}
-            >
-              <Text
-                style={{
-                  fontSize: 15,
-                  fontWeight: "700",
-                  color: pal().cardBg,
-                }}
-              >
-                A
-              </Text>
-            </View>
-            <View class="gap-0.5">
-              <Text style={{ fontSize: 16, fontWeight: "700", color: pal().text }}>
-                acme / web
-              </Text>
-              <Text style={{ fontSize: 12, color: pal().muted }}>
-                Project settings
-              </Text>
-            </View>
-          </View>
-
+        {/* Workspace Header: Tabs + Menu + Dialog Trigger */}
+        <View
+          class="flex-row items-center justify-between gap-3 pb-3"
+          style={{ borderBottomWidth: 1, borderColor: tk(skin).hairline }}
+        >
           <Tabs.List
             style={{
               flexDirection: "row",
-              gap: 4,
-              borderRadius: 10,
-              borderWidth: tabsHighlighted() ? 2 : 1,
-              borderColor: tabsHighlighted() ? pal().blue : pal().border,
-              backgroundColor: pal().surfaceBg,
-              padding: 3,
-              ...(tabsHighlighted() ? { boxShadow: pal().blueGlow } : {}),
+              gap: skin() === "editorial" ? 18 : 4,
+              borderRadius: tk(skin).btnRadius,
+              backgroundColor:
+                skin() === "editorial" ? "transparent" : tk(skin).surfaceBg,
+              padding: skin() === "editorial" ? 0 : 3,
             }}
           >
             <Tabs.Tab
-              value="general"
-              label="General"
-              class="rounded-md px-3 py-1.5"
+              value="pipeline"
+              label="Pipeline"
               style={{
+                borderRadius: tk(skin).btnRadius,
                 backgroundColor:
-                  activeTab() === "general" ? pal().cardBg : "transparent",
-                borderRadius: 7,
+                  skin() === "macos" && activeTab() === "pipeline"
+                    ? tk(skin).mainBg
+                    : "transparent",
+                borderBottomWidth:
+                  skin() === "editorial" && activeTab() === "pipeline" ? 2 : 0,
+                borderColor: tk(skin).text,
+                paddingLeft: skin() === "editorial" ? 2 : 12,
+                paddingRight: skin() === "editorial" ? 2 : 12,
+                paddingTop: 6,
+                paddingBottom: 6,
               }}
             >
               {(state) => (
                 <Text
                   style={{
-                    fontSize: 12,
+                    fontSize: 13,
                     fontWeight: state().selected ? "600" : "500",
-                    color: state().selected ? pal().text : pal().muted,
+                    color: state().selected ? tk(skin).text : tk(skin).muted,
                   }}
                 >
-                  General
+                  Pipeline
                 </Text>
               )}
             </Tabs.Tab>
             <Tabs.Tab
               value="security"
               label="Security"
-              class="rounded-md px-3 py-1.5"
               style={{
+                borderRadius: tk(skin).btnRadius,
                 backgroundColor:
-                  activeTab() === "security" ? pal().cardBg : "transparent",
-                borderRadius: 7,
+                  skin() === "macos" && activeTab() === "security"
+                    ? tk(skin).mainBg
+                    : "transparent",
+                borderBottomWidth:
+                  skin() === "editorial" && activeTab() === "security" ? 2 : 0,
+                borderColor: tk(skin).text,
+                paddingLeft: skin() === "editorial" ? 2 : 12,
+                paddingRight: skin() === "editorial" ? 2 : 12,
+                paddingTop: 6,
+                paddingBottom: 6,
               }}
             >
               {(state) => (
                 <Text
                   style={{
-                    fontSize: 12,
+                    fontSize: 13,
                     fontWeight: state().selected ? "600" : "500",
-                    color: state().selected ? pal().text : pal().muted,
+                    color: state().selected ? tk(skin).text : tk(skin).muted,
                   }}
                 >
                   Security
@@ -1358,310 +1476,668 @@ function App() {
               )}
             </Tabs.Tab>
           </Tabs.List>
+
+          {/* Menu + Dialog Trigger */}
+          <View class="relative flex-row items-center gap-2">
+            <Menu.Root
+              accessibilityLabel="Release Menu"
+              controller={menuCtrl}
+              stack={layerStack}
+              onSelect={handleMenuSelect}
+            >
+              <Menu.Trigger
+                style={{
+                  borderRadius: tk(skin).btnRadius,
+                  borderWidth: activeField() === "Menu" ? 2 : 1,
+                  borderColor:
+                    activeField() === "Menu"
+                      ? tk(skin).accent
+                      : tk(skin).hairline,
+                  backgroundColor: tk(skin).mainBg,
+                  paddingLeft: 11,
+                  paddingRight: 11,
+                  paddingTop: 6,
+                  paddingBottom: 6,
+                }}
+              >
+                <Text style={{ fontSize: 12.5, fontWeight: "500", color: tk(skin).text }}>
+                  Actions ▾
+                </Text>
+              </Menu.Trigger>
+              <Menu.Content
+                style={{
+                  position: "absolute",
+                  top: 36,
+                  right: 0,
+                  width: 210,
+                  zIndex: 35,
+                  borderRadius: tk(skin).radius,
+                  borderWidth: 1,
+                  borderColor: tk(skin).strongBorder,
+                  backgroundColor: tk(skin).mainBg,
+                  padding: 4,
+                  gap: 2,
+                  ...(tk(skin).modalShadow
+                    ? { boxShadow: tk(skin).modalShadow }
+                    : {}),
+                }}
+              >
+                <Menu.Item
+                  value="verify-checksums"
+                  label="Verify SHA-256 Checksums"
+                  class="rounded px-2.5 py-1.5"
+                >
+                  {(st) => (
+                    <Text
+                      style={{
+                        fontSize: 12.5,
+                        fontWeight: st().focused ? "600" : "400",
+                        color: tk(skin).text,
+                      }}
+                    >
+                      Verify SHA-256 Checksums
+                    </Text>
+                  )}
+                </Menu.Item>
+                <Menu.Item
+                  value="open-webhook"
+                  label="Configure Webhook"
+                  class="rounded px-2.5 py-1.5"
+                >
+                  {(st) => (
+                    <Text
+                      style={{
+                        fontSize: 12.5,
+                        fontWeight: st().focused ? "600" : "400",
+                        color: tk(skin).text,
+                      }}
+                    >
+                      Configure Webhook
+                    </Text>
+                  )}
+                </Menu.Item>
+                <Menu.Item
+                  value="reset-order"
+                  label="Reset Queue Order"
+                  class="rounded px-2.5 py-1.5"
+                >
+                  {(st) => (
+                    <Text
+                      style={{
+                        fontSize: 12.5,
+                        fontWeight: st().focused ? "600" : "400",
+                        color: tk(skin).text,
+                      }}
+                    >
+                      Reset Queue Order
+                    </Text>
+                  )}
+                </Menu.Item>
+              </Menu.Content>
+            </Menu.Root>
+
+            <Button
+              accessibilityLabel="Webhook"
+              onPress={() => dialogOpen.set(true)}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                borderRadius: tk(skin).btnRadius,
+                borderWidth: activeField() === "Webhook" ? 2 : 1,
+                borderColor:
+                  activeField() === "Webhook"
+                    ? tk(skin).accent
+                    : tk(skin).hairline,
+                backgroundColor: tk(skin).mainBg,
+                paddingLeft: 11,
+                paddingRight: 11,
+                paddingTop: 6,
+                paddingBottom: 6,
+              }}
+            >
+              <Text style={{ fontSize: 12.5, fontWeight: "500", color: tk(skin).text }}>
+                Webhook
+              </Text>
+              {skin() === "macos" ? (
+                <Text
+                  style={{
+                    fontFamily: "Menlo",
+                    fontSize: 10.5,
+                    color: tk(skin).muted,
+                  }}
+                >
+                  ⌘K
+                </Text>
+              ) : null}
+            </Button>
+          </View>
         </View>
 
-        {/* General Tab */}
-        <Tabs.Panel value="general" class="gap-2.5">
-          <AgentScope section="General">
-            <View class="gap-2.5">
-              <SpotlightField
-                label="Region"
-                active={() => activeField() === "Region"}
-                changed={() => changedFields().includes("Region")}
-              >
-                <Combobox.Root
-                  accessibilityLabel="Region"
-                  value={region()}
-                  onValueChange={(v) => region.set(v)}
-                  class="gap-1.5"
-                >
-                  <Combobox.Trigger
-                    class="flex-row items-center justify-between"
-                    style={{
-                      borderRadius: 9,
-                      borderWidth: 1,
-                      borderColor: pal().borderStrong,
-                      backgroundColor: pal().inputBg,
-                      paddingLeft: 12,
-                      paddingRight: 12,
-                      paddingTop: 9,
-                      paddingBottom: 9,
-                    }}
+        {/* Tab 1: Pipeline */}
+        <Tabs.Panel value="pipeline" class="gap-4">
+          <AgentScope section="Pipeline">
+            <View class="gap-4">
+              {/* Row: Region + Release Channel */}
+              <View class={isDesktop ? "flex-row gap-4" : "gap-4"}>
+                <View class="flex-1 min-w-0">
+                  <FocusSection
+                    skin={skin}
+                    title="Target Region"
+                    active={() => activeField() === "Region"}
+                    done={() => doneFields().includes("Region")}
                   >
-                    <Text style={{ fontSize: 14, fontWeight: "500", color: pal().text }}>
-                      {regionLabel()}
-                    </Text>
-                    <Text style={{ fontSize: 12, color: pal().muted }}>▾</Text>
-                  </Combobox.Trigger>
-                  <Combobox.Content
-                    class="w-72 gap-1 p-2"
-                    style={{
-                      borderRadius: 12,
-                      borderWidth: 1,
-                      borderColor: pal().borderStrong,
-                      backgroundColor: pal().cardBg,
-                    }}
-                  >
-                    <Combobox.Input
-                      placeholder="Filter regions..."
-                      class="rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground"
-                    />
-                    <Each of={REGIONS} key={(item) => item.value}>
-                      {(item) => (
-                        <Combobox.Item
-                          value={item().value}
-                          label={item().label}
-                          class="rounded-md px-2.5 py-1.5 selected:bg-primary"
+                    <Combobox.Root
+                      accessibilityLabel="Region"
+                      value={region()}
+                      onValueChange={(v) => region.set(v)}
+                      class="gap-1.5"
+                    >
+                      <Combobox.Trigger
+                        class="flex-row items-center justify-between"
+                        style={{
+                          borderRadius: tk(skin).btnRadius,
+                          borderWidth: 1,
+                          borderColor: tk(skin).hairline,
+                          backgroundColor: tk(skin).inputBg,
+                          paddingLeft: 11,
+                          paddingRight: 11,
+                          paddingTop: 8,
+                          paddingBottom: 8,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 13.5,
+                            fontWeight: "500",
+                            color: tk(skin).text,
+                          }}
                         >
-                          {(state) => (
-                            <Text
-                              class={
-                                state().selected
-                                  ? "text-sm font-medium text-primary-foreground"
-                                  : "text-sm text-foreground"
-                              }
+                          {regionLabel()}
+                        </Text>
+                        <Text style={{ fontSize: 11, color: tk(skin).muted }}>
+                          ▾
+                        </Text>
+                      </Combobox.Trigger>
+                      <Combobox.Content
+                        class="w-72 gap-1 p-2"
+                        style={{
+                          borderRadius: tk(skin).radius,
+                          borderWidth: 1,
+                          borderColor: tk(skin).strongBorder,
+                          backgroundColor: tk(skin).mainBg,
+                        }}
+                      >
+                        <Combobox.Input
+                          placeholder="Filter regions..."
+                          class="rounded border border-input bg-background px-2.5 py-1.5 text-sm text-foreground"
+                        />
+                        <Each of={REGIONS} key={(item) => item.value}>
+                          {(item) => (
+                            <Combobox.Item
+                              value={item().value}
+                              label={item().label}
+                              class="rounded px-2.5 py-1.5 selected:bg-primary"
                             >
-                              {item().label}
-                            </Text>
+                              {(st) => (
+                                <Text
+                                  class={
+                                    st().selected
+                                      ? "text-sm font-medium text-primary-foreground"
+                                      : "text-sm text-foreground"
+                                  }
+                                >
+                                  {item().label}
+                                </Text>
+                              )}
+                            </Combobox.Item>
                           )}
-                        </Combobox.Item>
-                      )}
-                    </Each>
-                  </Combobox.Content>
-                </Combobox.Root>
-              </SpotlightField>
+                        </Each>
+                      </Combobox.Content>
+                    </Combobox.Root>
+                  </FocusSection>
+                </View>
 
-              <SpotlightField
-                label="Release Channel"
-                active={() => activeField() === "Channel"}
-                changed={() => changedFields().includes("Channel")}
+                <View class="flex-1 min-w-0">
+                  <FocusSection
+                    skin={skin}
+                    title="Release Channel"
+                    active={() => activeField() === "Channel"}
+                    done={() => doneFields().includes("Channel")}
+                  >
+                    <ChannelTags.Root
+                      horizontal
+                      activeTag={channel()}
+                      onActiveTagChange={(t) => channel.set(t)}
+                      contentClass="flex-row gap-2"
+                    >
+                      <Each of={CHANNELS} key={(c) => c}>
+                        {(ch) => (
+                          <ChannelTags.Item value={ch()}>
+                            <ChannelTags.Badge>
+                              {(st) => (
+                                <View
+                                  style={{
+                                    borderRadius: tk(skin).btnRadius,
+                                    borderWidth: 1,
+                                    borderColor: st().active
+                                      ? tk(skin).text
+                                      : tk(skin).hairline,
+                                    backgroundColor: st().active
+                                      ? tk(skin).text
+                                      : tk(skin).inputBg,
+                                    paddingLeft: 14,
+                                    paddingRight: 14,
+                                    paddingTop: 7,
+                                    paddingBottom: 7,
+                                  }}
+                                >
+                                  <Text
+                                    style={{
+                                      fontSize: 13,
+                                      fontWeight: st().active ? "600" : "500",
+                                      color: st().active
+                                        ? tk(skin).mainBg
+                                        : tk(skin).text,
+                                    }}
+                                  >
+                                    {st().inheritedValue}
+                                  </Text>
+                                </View>
+                              )}
+                            </ChannelTags.Badge>
+                          </ChannelTags.Item>
+                        )}
+                      </Each>
+                    </ChannelTags.Root>
+                  </FocusSection>
+                </View>
+              </View>
+
+              {/* Pipeline Queue: SearchField + SortableList */}
+              <FocusSection
+                skin={skin}
+                title="Pipeline Queue"
+                active={() =>
+                  activeField() === "Search" || activeField() === "Queue"
+                }
+                done={() =>
+                  doneFields().includes("Search") &&
+                  doneFields().includes("Queue")
+                }
               >
-                <ChannelTags.Root
-                  horizontal
-                  activeTag={channel()}
-                  onActiveTagChange={(t) => channel.set(t)}
-                  contentClass="flex-row gap-2"
-                >
-                  <Each of={CHANNELS} key={(c) => c}>
-                    {(ch) => (
-                      <ChannelTags.Item value={ch()}>
-                        <ChannelTags.Badge>
-                          {(state) => (
-                            <View
+                <View class="gap-3">
+                  <View class="flex-row items-center gap-2">
+                    <View class="flex-1 min-w-0">
+                      <SearchField.Root
+                        accessibilityLabel="Filter Steps"
+                        value={filterQuery()}
+                        onValueChange={(v) => filterQuery.set(v)}
+                        class="flex-row items-center gap-2"
+                      >
+                        <SearchField.Input
+                          placeholder="Filter pipeline steps..."
+                          class="flex-1 min-w-0 text-sm text-foreground"
+                          style={{
+                            borderRadius: tk(skin).btnRadius,
+                            borderWidth: 1,
+                            borderColor: tk(skin).hairline,
+                            backgroundColor: tk(skin).inputBg,
+                            paddingLeft: 11,
+                            paddingRight: 11,
+                            paddingTop: 7,
+                            paddingBottom: 7,
+                          }}
+                        />
+                        <SearchField.Clear
+                          class="shrink-0"
+                          style={{
+                            borderRadius: tk(skin).btnRadius,
+                            borderWidth: 1,
+                            borderColor: tk(skin).hairline,
+                            backgroundColor: tk(skin).surfaceBg,
+                            paddingLeft: 10,
+                            paddingRight: 10,
+                            paddingTop: 7,
+                            paddingBottom: 7,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 12,
+                              fontWeight: "600",
+                              color: tk(skin).text,
+                            }}
+                          >
+                            Clear
+                          </Text>
+                        </SearchField.Clear>
+                      </SearchField.Root>
+                    </View>
+                    <Button
+                      accessibilityLabel="Promote Last"
+                      onPress={() => {
+                        const cur = queueOrder();
+                        if (cur.length > 1) {
+                          queueOrder.set([
+                            cur[cur.length - 1],
+                            ...cur.slice(0, cur.length - 1),
+                          ]);
+                        }
+                      }}
+                      style={{
+                        borderRadius: tk(skin).btnRadius,
+                        borderWidth: 1,
+                        borderColor: tk(skin).hairline,
+                        backgroundColor: tk(skin).mainBg,
+                        paddingLeft: 11,
+                        paddingRight: 11,
+                        paddingTop: 7,
+                        paddingBottom: 7,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          fontWeight: "500",
+                          color: tk(skin).text,
+                        }}
+                      >
+                        Promote Last
+                      </Text>
+                    </Button>
+                  </View>
+
+                  <SortableList.Root
+                    accessibilityLabel="Pipeline Queue"
+                    order={queueOrder()}
+                    onOrderChange={(next) => queueOrder.set(next)}
+                    style={{
+                      borderTopWidth: 1,
+                      borderColor: tk(skin).hairline,
+                    }}
+                  >
+                    <Each of={filteredQueue()} key={(step) => step}>
+                      {(step, idx) => (
+                        <SortableList.Item
+                          value={step()}
+                          label={step()}
+                          class="flex-row items-center justify-between gap-3 py-2.5"
+                          style={{
+                            borderBottomWidth: 1,
+                            borderColor: tk(skin).hairline,
+                          }}
+                        >
+                          <View class="flex-1 min-w-0 flex-row items-center gap-3">
+                            <Text
                               style={{
-                                borderRadius: 9,
-                                borderWidth: 1,
-                                borderColor: state().active ? pal().text : pal().border,
-                                backgroundColor: state().active
-                                  ? pal().text
-                                  : pal().inputBg,
-                                paddingLeft: 16,
-                                paddingRight: 16,
-                                paddingTop: 7,
-                                paddingBottom: 7,
+                                fontFamily: "Menlo",
+                                fontSize: 11.5,
+                                color: tk(skin).muted,
                               }}
                             >
-                              <Text
-                                style={{
-                                  fontSize: 13,
-                                  fontWeight: state().active ? "600" : "500",
-                                  color: state().active ? pal().cardBg : pal().text,
-                                }}
-                              >
-                                {state().inheritedValue}
-                              </Text>
-                            </View>
-                          )}
-                        </ChannelTags.Badge>
-                      </ChannelTags.Item>
-                    )}
-                  </Each>
-                </ChannelTags.Root>
-              </SpotlightField>
-
-              <SpotlightField
-                label="Release Tag"
-                active={() => activeField() === "Tag"}
-                changed={() => changedFields().includes("Tag")}
-              >
-                <SearchField.Root
-                  accessibilityLabel="Release Tag"
-                  value={releaseTag()}
-                  onValueChange={(v) => releaseTag.set(v)}
-                  class="flex-row items-center gap-2"
-                >
-                  <SearchField.Input
-                    placeholder="v0.9.0"
-                    class="flex-1 min-w-0 text-sm text-foreground"
-                    style={{
-                      borderRadius: 9,
-                      borderWidth: 1,
-                      borderColor: pal().borderStrong,
-                      backgroundColor: pal().inputBg,
-                      paddingLeft: 12,
-                      paddingRight: 12,
-                      paddingTop: 8,
-                      paddingBottom: 8,
-                    }}
-                  />
-                  <SearchField.Clear class="shrink-0">
-                    <Text class="text-xs font-semibold text-foreground">Clear</Text>
-                  </SearchField.Clear>
-                </SearchField.Root>
-              </SpotlightField>
+                              {`0${idx() + 1}`}
+                            </Text>
+                            <Text
+                              class="flex-1 min-w-0"
+                              style={{
+                                fontSize: 13.5,
+                                fontWeight: "500",
+                                color: tk(skin).text,
+                              }}
+                            >
+                              {step()}
+                            </Text>
+                          </View>
+                          <Text
+                            class="shrink-0"
+                            style={{
+                              fontFamily: "Menlo",
+                              fontSize: 11,
+                              color: tk(skin).muted,
+                            }}
+                          >
+                            {QUEUE_NOTES[step()] ?? "step"}
+                          </Text>
+                        </SortableList.Item>
+                      )}
+                    </Each>
+                  </SortableList.Root>
+                </View>
+              </FocusSection>
             </View>
           </AgentScope>
         </Tabs.Panel>
 
-        {/* Security Tab (lazy mounted; offPage on cold start) */}
-        <Tabs.Panel value="security" class="gap-2.5">
+        {/* Tab 2: Security (lazy mounted; cold-start offPage) */}
+        <Tabs.Panel value="security" class="gap-4">
           <AgentScope section="Security">
-            <View class="gap-2.5">
-              <SpotlightField
-                label="Deployment Automation"
+            <View class="gap-3.5">
+              <FocusSection
+                skin={skin}
+                title="Auto-Deploy on Push"
                 active={() => activeField() === "Auto-Deploy"}
-                changed={() => changedFields().includes("Auto-Deploy")}
+                done={() => doneFields().includes("Auto-Deploy")}
               >
                 <AutoDeployRow
+                  skin={skin}
                   checked={autoDeploy}
                   onSetChecked={(next) => autoDeploy.set(next)}
                 />
-              </SpotlightField>
+              </FocusSection>
 
-              <SpotlightField
-                label="Credentials"
+              <FocusSection
+                skin={skin}
+                title="Signing API Key"
                 active={() => activeField() === "Signing Key"}
-                changed={() => changedFields().includes("Signing Key")}
+                done={() => doneFields().includes("Signing Key")}
               >
                 <SigningKeyRow
+                  skin={skin}
                   secretValue={signingKey}
                   onUpdateSecret={(next) => signingKey.set(next)}
                   onRotate={() => {
-                    const next = keyVersion() + 1;
-                    keyVersion.set(next);
+                    const next = keyVer() + 1;
+                    keyVer.set(next);
                     signingKey.set(`nsh_live_rotated_${next}`);
                   }}
                 />
-              </SpotlightField>
+              </FocusSection>
 
-              <SpotlightField
-                label="Danger Zone"
+              <FocusSection
+                skin={skin}
+                title="Purge Edge Cache"
                 active={() => activeField() === "Purge Cache"}
-                changed={() => changedFields().includes("Purge Cache")}
+                done={() => doneFields().includes("Purge Cache")}
                 danger
               >
                 <PurgeCacheRow
+                  skin={skin}
                   purgeCount={purgeCount}
                   onPurge={() => purgeCount.set(purgeCount() + 1)}
                 />
-              </SpotlightField>
+              </FocusSection>
             </View>
           </AgentScope>
         </Tabs.Panel>
       </Tabs.Root>
 
-      {/* Subtle Summary Footer */}
+      {/* Quiet Workspace Status Footer */}
       <View
-        class="flex-row items-center justify-between pt-3"
-        style={{ borderTopWidth: 1, borderColor: pal().border }}
+        class="flex-row flex-wrap items-center justify-between gap-2 pt-3"
+        style={{ borderTopWidth: 1, borderColor: tk(skin).hairline }}
       >
-        <Text style={{ fontFamily: "Menlo", fontSize: 11, color: pal().muted }}>
+        <Text style={{ fontFamily: "Menlo", fontSize: 11, color: tk(skin).muted }}>
+          {`Checksums: ${checksumStatus()} · Webhook: ${webhookUrl().replace("https://", "")}`}
+        </Text>
+        <Text style={{ fontFamily: "Menlo", fontSize: 11, color: tk(skin).muted }}>
           {`Auto-Deploy: ${autoDeploy() ? "ON" : "OFF"} · Cache: ${
             purgeCount() === 0 ? "Warm" : `Purged ${purgeCount()}x`
           }`}
         </Text>
-        <Text style={{ fontFamily: "Menlo", fontSize: 11, color: pal().muted }}>
-          {activeTab() === "general" ? "Security: offPage" : "Security: active"}
-        </Text>
       </View>
-    </View>
+
+      {/* Hidden Scope: strictly excluded from snapshot() / query() / act() */}
+      <View class="hidden">
+        <AgentScope section="Internal" hidden>
+          <SearchField.Root
+            accessibilityLabel="Internal Debug"
+            value={internalDebug()}
+            onValueChange={(v) => internalDebug.set(v)}
+            class="hidden"
+          >
+            <SearchField.Input placeholder="Internal" />
+          </SearchField.Root>
+        </AgentScope>
+      </View>
+    </Scroll>
+  );
+
+  const renderDialogNodes = () => (
+    <>
+      <Dialog.Backdrop
+        style={{
+          position: "absolute",
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          backgroundColor: "#00000058",
+          zIndex: 40,
+        }}
+      />
+      <Dialog.Content
+        style={{
+          position: "absolute",
+          top: 190,
+          left: 0,
+          right: 0,
+          alignItems: "center",
+          zIndex: 50,
+        }}
+      >
+        <View
+          style={{
+            width: isDesktop ? 460 : 340,
+            borderRadius: tk(skin).modalRadius,
+            borderWidth: 1,
+            borderColor: tk(skin).strongBorder,
+            backgroundColor: tk(skin).mainBg,
+            padding: 20,
+            gap: 14,
+            ...(tk(skin).modalShadow
+              ? { boxShadow: tk(skin).modalShadow }
+              : {}),
+          }}
+        >
+          <View class="flex-row items-center justify-between gap-2">
+            <Text style={{ fontSize: 15, fontWeight: "700", color: tk(skin).text }}>
+              Release Webhook
+            </Text>
+            <Text style={{ fontFamily: "Menlo", fontSize: 11, color: tk(skin).muted }}>
+              Esc to close
+            </Text>
+          </View>
+          <Text style={{ fontSize: 12.5, color: tk(skin).muted }}>
+            Off-page control: when Agent sets Webhook URL while closed, Dialog
+            opens via LayerStack automatically.
+          </Text>
+          <AgentScope
+            section="Webhook"
+            revealBy="Webhook Dialog"
+            revealValue={true}
+          >
+            <SearchField.Root
+              accessibilityLabel="Webhook URL"
+              value={webhookUrl()}
+              onValueChange={(v) => webhookUrl.set(v)}
+              class="gap-1.5"
+            >
+              <Text style={{ fontSize: 12, fontWeight: "600", color: tk(skin).text }}>
+                Webhook URL
+              </Text>
+              <SearchField.Input
+                placeholder="https://hooks.shipyard.dev/..."
+                class="text-sm text-foreground"
+                style={{
+                  fontFamily: "Menlo",
+                  borderRadius: tk(skin).btnRadius,
+                  borderWidth: 1,
+                  borderColor: tk(skin).accent,
+                  backgroundColor: tk(skin).inputBg,
+                  paddingLeft: 11,
+                  paddingRight: 11,
+                  paddingTop: 8,
+                  paddingBottom: 8,
+                }}
+              />
+            </SearchField.Root>
+          </AgentScope>
+          <View class="flex-row justify-end pt-1">
+            <Dialog.Close
+              style={{
+                borderRadius: tk(skin).btnRadius,
+                backgroundColor: tk(skin).text,
+                paddingLeft: 14,
+                paddingRight: 14,
+                paddingTop: 6,
+                paddingBottom: 6,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: "600",
+                  color: tk(skin).mainBg,
+                }}
+              >
+                Done
+              </Text>
+            </Dialog.Close>
+          </View>
+        </View>
+      </Dialog.Content>
+    </>
   );
 
   if (!isDesktop) {
     return (
-      <Scroll
-        class="flex-1"
-        style={{ backgroundColor: pal().stageBg }}
-        contentClass="gap-4 pb-6"
+      <Dialog.Root
+        accessibilityLabel="Webhook Dialog"
+        controller={dialogCtrl}
+        stack={layerStack}
+        open={dialogOpen()}
+        onOpenChange={(next) => dialogOpen.set(next)}
+        class="relative flex-1"
+        style={{ backgroundColor: tk(skin).mainBg }}
       >
-        {chatSidebar}
-        <View class="px-4 gap-3">
-          <View
-            class="self-start flex-row items-center gap-2"
-            style={{
-              borderRadius: 999,
-              borderWidth: 1,
-              borderColor: stageStatus().border,
-              backgroundColor: stageStatus().bg,
-              paddingLeft: 10,
-              paddingRight: 10,
-              paddingTop: 4,
-              paddingBottom: 4,
-            }}
-          >
-            <View
-              style={{
-                width: 6,
-                height: 6,
-                borderRadius: 999,
-                backgroundColor: stageStatus().dot,
-              }}
-            />
-            <Text
-              style={{
-                fontSize: 11,
-                fontWeight: "600",
-                color: stageStatus().textColor,
-              }}
-            >
-              {stageStatus().label}
-            </Text>
-          </View>
-          {appCard}
-        </View>
-      </Scroll>
+        {topBar}
+        <Scroll class="flex-1">
+          {sessionPane}
+          {workspacePane}
+        </Scroll>
+        {renderDialogNodes()}
+      </Dialog.Root>
     );
   }
 
   return (
-    <View class="flex-1 flex-row overflow-hidden" style={{ backgroundColor: pal().stageBg }}>
-      {chatSidebar}
-      <View class="flex-1 min-w-0 items-center justify-center p-8 gap-4">
-        <View
-          class="flex-row items-center gap-2"
-          style={{
-            borderRadius: 999,
-            borderWidth: 1,
-            borderColor: stageStatus().border,
-            backgroundColor: stageStatus().bg,
-            paddingLeft: 12,
-            paddingRight: 12,
-            paddingTop: 5,
-            paddingBottom: 5,
-          }}
-        >
-          <View
-            style={{
-              width: 7,
-              height: 7,
-              borderRadius: 999,
-              backgroundColor: stageStatus().dot,
-            }}
-          />
-          <Text
-            style={{
-              fontFamily: "Menlo",
-              fontSize: 11,
-              fontWeight: "600",
-              color: stageStatus().textColor,
-            }}
-          >
-            {stageStatus().label}
-          </Text>
-        </View>
-        {appCard}
+    <Dialog.Root
+      accessibilityLabel="Webhook Dialog"
+      controller={dialogCtrl}
+      stack={layerStack}
+      open={dialogOpen()}
+      onOpenChange={(next) => dialogOpen.set(next)}
+      class="relative flex-1"
+      style={{ backgroundColor: tk(skin).mainBg }}
+    >
+      {topBar}
+      <View class="flex-1 min-h-0 flex-row overflow-hidden">
+        {sessionPane}
+        {workspacePane}
       </View>
-    </View>
+      {renderDialogNodes()}
+    </Dialog.Root>
   );
 }
 
@@ -1669,9 +2145,9 @@ mount(() =>
   isDesktop ? (
     <Window
       id="main"
-      title="nsh-ui-sdk — AI-Driven Native UI"
-      defaultSize={{ width: 1200, height: 780 }}
-      minSize={{ width: 960, height: 640 }}
+      title="Shipyard — nsh-ui-sdk Showcase"
+      defaultSize={{ width: 1280, height: 820 }}
+      minSize={{ width: 980, height: 680 }}
       defaultPosition="center"
     >
       {App}

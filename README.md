@@ -9,14 +9,14 @@ Composable headless UI primitives, behaviors, contract testing, and a semantic r
 
 ## Showcase & Live Demo
 
-Real macOS screenshots of [`examples/showcase`](examples/showcase) running natively via NSH (`nsh run`) — natural language on the left drives the live native macOS app on the right via semantic refs (`nsh-agent/0.3`), with zero screenshots, cold-start `offPage` auto-reveal, `[redacted]` secrets, and fail-closed `confirmToken` human approval:
+Real macOS screenshots of [`examples/showcase`](examples/showcase) (**Shipyard**) running natively via NSH (`nsh run`) — featuring **two live-switchable visual worlds** (`Editorial` Swiss blueprint & `macOS` native utility) built on the exact same headless primitives and driven end-to-end across a **4-Act Agent Bridge (`nsh-agent/0.3`) workflow** (`SearchField` FocusRecovery, `Combobox`, custom `TagList` `PropSpec.from`, `SortableList`, `Menu`, cold-start `Dialog` & `Tabs` `offPage` auto-reveal, `[redacted]` secret scope, `hidden` debug isolation, fail-closed HMAC `confirmToken`, `expect` assertions, and live `observe()`):
 
 <p align="center">
-  <img src="docs/assets/showcase-light.png" alt="NSH UI SDK Chat-to-Native-UI Showcase in Light mode showing prompt phrase highlights, streaming agent tool calls, and live blue control spotlight on macOS" width="49%" />
-  <img src="docs/assets/showcase-agent-act.png" alt="NSH UI SDK Chat-to-Native-UI Showcase in Dark mode showing auto-revealed Security tab, redacted Signing API Key, and inline HMAC confirmToken human approval gate" width="49%" />
+  <img src="docs/assets/showcase-light.png" alt="NSH UI SDK Shipyard Showcase in Editorial Light skin showing Swiss blueprint styling, Cobalt active command trace, and auto-opened offPage Release Webhook Dialog on macOS" width="49%" />
+  <img src="docs/assets/showcase-agent-act.png" alt="NSH UI SDK Shipyard Showcase in macOS Dark skin showing native utility layout, auto-revealed Security tab, redacted Signing API Key, confirmToken approval gate, and live observe() stream" width="49%" />
 </p>
 
-Launch the native macOS showcase yourself and click **`Send`** (interactive approval) or **`Auto Demo`** (hands-free walkthrough):
+Launch the native macOS showcase, switch between **`Editorial`** and **`macOS`** skins in the top bar, and press **`Run Agent`** (interactive approval) or **`Auto Tour`** (hands-free ~22s 4-Act walkthrough):
 
 ```sh
 cd examples/showcase && nsh run
