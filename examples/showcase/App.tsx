@@ -13,7 +13,7 @@ import {
 } from "nsh";
 import { Button, Switch } from "nsh/base";
 import { Window } from "nsh/desktop";
-import { createParts, definePrimitive } from "nsh-ui-sdk";
+import { createChange, createParts, definePrimitive } from "nsh-ui-sdk";
 import { createLayerStack } from "nsh-ui-sdk/behaviors";
 import {
   type AgentComponent,
@@ -51,26 +51,28 @@ function ClearFilterButton(props: ViewProps): JSX.Element {
   );
 }
 
-/** Custom headless Release Channel primitive (`PropSpec.from` + `"scroll"` target). */
+/** Custom headless Release Channel primitive (`PropSpec.from` + `"scroll"` target + `createChange`). */
 const channelSegmented = definePrimitive({
   name: "tag-list",
   options: {
-    activeTag: "string",
-    onActiveTagChange: "callback",
+    value: "string",
+    onValueChange: "callback",
   },
-  state: (opts: { activeTag?: string; onActiveTagChange?: (v: string) => void }) => ({
-    value: opts.activeTag ?? "Stable",
+  state: (opts: { value?: string; onValueChange?: (v: string) => void }) => ({
+    value: opts.value ?? "Stable",
   }),
-  sync: (opts) => (opts.activeTag === undefined ? {} : { value: opts.activeTag }),
-  api: (ctx) => ({
-    selectTag: (tag: string) => {
-      ctx.options().onActiveTagChange?.(tag);
-      if (ctx.options().activeTag === undefined) {
-        ctx.store.set({ value: tag });
-      }
-      return true;
-    },
-  }),
+  controlled: ["value"],
+  sync: (opts) => (opts.value === undefined ? {} : { value: opts.value }),
+  api: (ctx) => {
+    const change = createChange<
+      { value?: string; onValueChange?: (v: string) => void },
+      { value: string }
+    >(ctx);
+    return {
+      selectTag: (tag: string, reason: "item-press" | "imperative" = "imperative") =>
+        change("value", tag, { reason }),
+    };
+  },
   slots: (slot) => ({
     root: slot({}),
     item: slot<{ value: string }, { active: boolean; value: string }>({
@@ -92,14 +94,17 @@ const channelSegmented = definePrimitive({
         inheritedValue: part.props.value ?? "",
         active: state.value === part.props.value,
       }),
-      bindings: (_, part) => ({
+      bindings: (state, part) => ({
         role: "button",
         focusable: true,
         accessibilityLabel: `Select channel ${part.props.value ?? ""}`,
+        accessibilityState: {
+          selected: state.value === part.props.value,
+        },
       }),
       press: (part) => {
         if (part.props.value) {
-          part.api.selectTag(part.props.value);
+          part.api.selectTag(part.props.value, "item-press");
         }
       },
     }),
@@ -1707,8 +1712,8 @@ function App() {
                   >
                     <ChannelTags.Root
                       horizontal
-                      activeTag={channel()}
-                      onActiveTagChange={(t) => channel.set(t)}
+                      value={channel()}
+                      onValueChange={(t) => channel.set(t)}
                       contentClass="flex-row gap-2"
                     >
                       <Each of={CHANNELS} key={(c) => c}>

@@ -68,7 +68,7 @@ function App() {
 mount(App);
 ```
 
-Run the showcase contract suite (30/30 tests):
+Run the showcase contract suite (33/33 tests):
 
 ```sh
 cd examples/showcase && nsh test

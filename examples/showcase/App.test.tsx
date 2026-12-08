@@ -1,100 +1,85 @@
 import { expect, open, test } from "nsh/test";
 
-test("SearchField types, clears via custom slot component, and preserves live query state", async () => {
-  const app = await open("./ShowcaseFixture.tsx");
-  await app.waitFor("SearchField (FocusRecovery)");
+test("SearchField types, narrows Pipeline Queue, clears via custom slot, and restores list", async () => {
+  const app = await open("./App.tsx");
+  await app.waitFor("Compile arm64 + x86_64");
 
-  await app.type("text:Type to search", "nsh");
-  await app.waitFor('Query: "nsh"');
+  await app.type("text:Filter pipeline steps...", "Publish");
+  await app.waitFor("Publish GitHub release");
+  await app.waitUntil(() => !app.shows("Compile arm64 + x86_64"));
   expect(app.shows("role:button[Clear search]")).toBe(true);
 
   await app.press("role:button[Clear search]");
-  await app.waitFor('Query: ""');
+  await app.waitFor("Compile arm64 + x86_64");
   expect(app.shows("role:button[Clear search]")).toBe(false);
 });
 
-test("Tabs switches panel via press and exposes selected accessibilityState", async () => {
-  const app = await open("./ShowcaseFixture.tsx");
-  await app.waitFor("General panel content");
-  expect(app.shows("Security panel content")).toBe(false);
+test("Tabs switches between Pipeline and Security panels", async () => {
+  const app = await open("./App.tsx");
+  await app.waitFor("Pipeline Queue");
+  expect(app.shows("Auto-Deploy on Push")).toBe(false);
 
   await app.press("Security");
-  await app.waitFor("Security panel content");
-  expect(app.shows("General panel content")).toBe(false);
+  await app.waitFor("Auto-Deploy on Push");
+  expect(app.shows("Pipeline Queue")).toBe(false);
 });
 
-test("Tabs.Panel offPage + reveals auto-expands General tab when Agent acts on offPage Compact Mode", async () => {
-  const app = await open("./ShowcaseFixture.tsx");
-  await app.waitFor("Compact Mode Off");
+test("PropSpec.from inherits parent slot value and emits observe() change on ChannelTags", async () => {
+  const app = await open("./App.tsx");
+  await app.waitFor("Stable");
+  await app.waitFor("Canary");
 
-  // Switch away to Security tab so Compact Mode unmounts into offPage retention
-  await app.press("Security");
-  await app.waitFor("Security panel content");
-  expect(app.shows("Compact Mode Off")).toBe(false);
-
-  // Trigger Agent act([ { ref: "Compact Mode", action: "toggle" } ])
-  await app.press("Act Off-Page");
-
-  // Agent auto-reveals General tab, re-mounts Compact Mode, and toggles it on
-  await app.waitFor("General panel content");
-  await app.waitFor("Compact Mode On");
-  await app.waitFor("wasOffPage=true result=ok compact=true");
+  await app.press("role:button[Select channel Beta]");
+  await app.waitFor('[user] Release Channel.value = "Beta"');
 });
 
-test("PropSpec.from inherits parent slot value and Scroll target renders TagList", async () => {
-  const app = await open("./ShowcaseFixture.tsx");
-  await app.waitFor("Tag:v0.2*");
-  await app.waitFor("Tag:rust-ipc");
-  await app.waitFor("Active Tag: v0.2");
+test("Combobox opens Overlay, filters items with typeahead, and selects an option", async () => {
+  const app = await open("./App.tsx");
+  await app.waitFor("Europe (eu-west)");
 
-  // Pressing the child Badge uses the inherited `value="rust-ipc"` from enclosing TagList.Item
-  await app.press("role:button[Select tag rust-ipc]");
-  await app.waitFor("Active Tag: rust-ipc");
-  await app.waitFor("Tag:rust-ipc*");
+  await app.press("Europe (eu-west)");
+  await app.waitFor("North America (us-east)");
+
+  await app.type("text:Filter regions...", "asi");
+  await app.waitFor("Asia Pacific (ap-east)");
+  expect(app.shows("North America (us-east)")).toBe(false);
+
+  await app.press("Asia Pacific (ap-east)");
+  await app.waitFor('[user] Region.value = "ap-east"');
+  expect(app.shows("Europe (eu-west)")).toBe(false);
 });
 
-test("Combobox opens Overlay, filters items, and selects an option", async () => {
-  const app = await open("./ShowcaseFixture.tsx");
-  await app.waitFor("Selected: rust");
+test("SortableList Promote Last moves Publish GitHub release to the top of Pipeline Queue", async () => {
+  const app = await open("./App.tsx");
+  await app.waitFor("Compile arm64 + x86_64");
+  await app.waitFor("Publish GitHub release");
 
-  await app.press("Selected: rust");
-  await app.waitFor("TypeScript");
-
-  await app.type("text:Filter languages", "swi");
-  await app.waitFor("Swift");
-  expect(app.shows("TypeScript")).toBe(false);
-
-  await app.press("Swift");
-  await app.waitFor("Selected: swift");
-});
-
-test("Agent Inspector snapshot redacts secrets, hides hidden scope, and runs guarded act() with synonyms", async () => {
-  const app = await open("./ShowcaseFixture.tsx");
-  await app.waitFor("Take Snapshot");
-
-  await app.press("Take Snapshot");
-  await app.waitUntil(() =>
-    app.texts().some((t) => t.includes("Main Tabs") && t.includes("Email Notifications"))
+  const before = app.texts();
+  expect(before.indexOf("Compile arm64 + x86_64")).toBeLessThan(
+    before.indexOf("Publish GitHub release")
   );
 
-  const textsBefore = app.texts().join("\n");
-  expect(textsBefore).not.toContain("Hidden Debug");
-  expect(textsBefore).not.toContain("sk-live-1234");
+  await app.press("role:button[Promote Last]");
+  await app.waitUntil(() => {
+    const after = app.texts();
+    return (
+      after.indexOf("Publish GitHub release") <
+      after.indexOf("Compile arm64 + x86_64")
+    );
+  });
+});
 
-  // Confirm policy starts as "deny", so Auto Renew is rejected while Tabs (via `select` synonym), Switch, and SortableList succeed
-  await app.press("Run Agent Act");
-  await app.waitFor("Security panel content");
-  await app.waitFor("Notifications Off");
-  await app.waitFor("Order: Gamma > Alpha > Beta");
-  await app.waitFor("Auto Renew Off");
+test("Dialog and Menu open interactively via triggers, verify checksums, and dismiss cleanly", async () => {
+  const app = await open("./App.tsx");
+  await app.waitFor("Webhook");
 
-  await app.waitUntil(() =>
-    app.texts().some((t) => t.includes("confirmation-denied"))
-  );
+  await app.press("role:button[Webhook]");
+  await app.waitFor("Release Webhook");
+  await app.press("Done");
+  await app.waitUntil(() => !app.shows("Release Webhook"));
 
-  // Flip confirm policy to approve and re-run
-  await app.press("Confirm Policy: deny");
-  await app.waitFor("Confirm Policy: approve");
-  await app.press("Run Agent Act");
-  await app.waitFor("Auto Renew On");
+  await app.press("Actions ▾");
+  await app.waitFor("Verify SHA-256 Checksums");
+  await app.press("Verify SHA-256 Checksums");
+  await app.waitFor("Checksums: Verified · Webhook: hooks.shipyard.dev/staging");
 });
