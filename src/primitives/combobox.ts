@@ -1,4 +1,6 @@
+import type { Align, Placement } from "nsh";
 import {
+  type LayerStack,
   type PopupOpenChangeReason,
   createPopup,
 } from "../behaviors/popup";
@@ -63,6 +65,11 @@ export interface ComboboxOptions<T extends string = string> {
   placeholder?: string;
   disabled?: boolean;
   accessibilityLabel?: string;
+  stack?: LayerStack;
+  placement?: Placement;
+  align?: Align;
+  offset?: number;
+  margin?: number;
   controller?: ComboboxController<T>;
 }
 
@@ -99,6 +106,11 @@ export const combobox = definePrimitive({
     onQueryChange: "callback",
     placeholder: "string",
     disabled: "boolean",
+    stack: "value",
+    placement: "string",
+    align: "string",
+    offset: "number",
+    margin: "number",
     controller: "value",
   },
   state: (options: ComboboxOptions): ComboboxState => ({
@@ -125,6 +137,7 @@ export const combobox = definePrimitive({
     const popup = createPopup(context, {
       triggerSlot: "trigger",
       restoreFocusOnClose: true,
+      stack: context.options().stack,
     });
 
     const itemOrder = createOrder<{
@@ -208,7 +221,29 @@ export const combobox = definePrimitive({
       },
     });
 
+    const syncHighlightedToVisible = () => {
+      const visible = visibleItems().filter((i) => !i.props.disabled);
+      const cur = context.store.get().highlighted;
+      if (!cur || !visible.some((i) => i.key === cur)) {
+        context.store.set({ highlighted: visible[0]?.key ?? null });
+      }
+    };
+
+    const unsubStore = context.store.subscribe((changedKeys) => {
+      if (changedKeys.includes("open") && !context.store.get().open) {
+        if (context.store.get().query !== "") {
+          setQuery("");
+        }
+        context.store.set({ highlighted: context.store.get().value });
+        return;
+      }
+      if (changedKeys.includes("query") && context.store.get().open) {
+        syncHighlightedToVisible();
+      }
+    });
+
     context.onDestroy(() => {
+      unsubStore();
       itemOrder.clear();
     });
 
@@ -227,6 +262,7 @@ export const combobox = definePrimitive({
         visibleItems,
         moveHighlight,
         typeahead,
+        options: () => context.options(),
       },
     };
   },
@@ -284,10 +320,21 @@ export const combobox = definePrimitive({
       bindings: (state, part) => ({
         role: "textbox",
         value: state.query,
+        captureKeys: ["up", "down", "enter", "escape"],
         onChange: ({ value }) => {
           part.api.setQuery(value);
           if (!state.open) {
             part.api.setOpen(true, { reason: "input-change" });
+          }
+        },
+        onSubmit: () => {
+          if (!part.store.get().open) return;
+          const hi = part.store.get().highlighted;
+          if (hi) {
+            part.api.internal.selection.replace(hi, {
+              reason: "keyboard",
+            });
+            part.api.setOpen(false, { reason: "select" });
           }
         },
         onKeyDown: (event) => {
@@ -318,16 +365,19 @@ export const combobox = definePrimitive({
     content: slot<{}, { open: boolean }>({
       present: (state) => state.open,
       state: (state) => ({ open: state.open }),
-      bindings: (_, part) => ({
-        role: "listbox",
-        anchor: part.api.internal.popup.anchor(),
-        placement: "bottom",
-        align: "start",
-        offset: 6,
-        margin: 8,
-        onPressOutside: () => part.api.internal.popup.onPressOutside(),
-        onCancel: () => part.api.internal.popup.onCancel(),
-      }),
+      bindings: (_, part) => {
+        const opts = part.api.internal.options();
+        return {
+          role: "listbox",
+          anchor: part.api.internal.popup.anchor(),
+          placement: opts.placement ?? "bottom",
+          align: opts.align ?? "start",
+          offset: opts.offset ?? 6,
+          margin: opts.margin ?? 8,
+          onPressOutside: () => part.api.internal.popup.onPressOutside(),
+          onCancel: () => part.api.internal.popup.onCancel(),
+        };
+      },
     }),
     item: slot<
       ComboboxItemSlotProps,

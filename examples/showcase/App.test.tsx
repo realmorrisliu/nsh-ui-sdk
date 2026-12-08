@@ -47,6 +47,11 @@ test("Combobox opens Overlay, filters items with typeahead, and selects an optio
   await app.press("Asia Pacific (ap-east)");
   await app.waitFor('[user] Region.value = "ap-east"');
   expect(app.shows("Europe (eu-west)")).toBe(false);
+
+  // Re-opening Combobox shows all options because query resets cleanly on close
+  await app.press("Asia Pacific (ap-east)");
+  await app.waitFor("Europe (eu-west)");
+  await app.waitFor("North America (us-east)");
 });
 
 test("SortableList Promote Last moves Publish GitHub release to the top of Pipeline Queue", async () => {
@@ -82,4 +87,24 @@ test("Dialog and Menu open interactively via triggers, verify checksums, and dis
   await app.waitFor("Verify SHA-256 Checksums");
   await app.press("Verify SHA-256 Checksums");
   await app.waitFor("Checksums: Verified · Webhook: hooks.shipyard.dev/staging");
+
+  // Promote last item, then reset queue order via 3rd Menu item (must be clickable above Release Channel)
+  await app.press("role:button[Promote Last]");
+  await app.waitUntil(() => {
+    const mid = app.texts();
+    return (
+      mid.indexOf("Publish GitHub release") <
+      mid.indexOf("Compile arm64 + x86_64")
+    );
+  });
+  await app.press("Actions ▾");
+  await app.waitFor("Reset Queue Order");
+  await app.press("Reset Queue Order");
+  await app.waitUntil(() => {
+    const restored = app.texts();
+    return (
+      restored.indexOf("Compile arm64 + x86_64") <
+      restored.indexOf("Publish GitHub release")
+    );
+  });
 });

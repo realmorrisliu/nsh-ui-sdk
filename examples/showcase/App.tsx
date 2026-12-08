@@ -101,6 +101,12 @@ const channelSegmented = definePrimitive({
         accessibilityState: {
           selected: state.value === part.props.value,
         },
+        captureKeys: ["enter", "space"],
+        onKeyDown: (event) => {
+          if ((event.key === "Enter" || event.key === " ") && part.props.value) {
+            part.api.selectTag(part.props.value, "item-press");
+          }
+        },
       }),
       press: (part) => {
         if (part.props.value) {
@@ -123,8 +129,8 @@ const Tabs = createParts(tabs);
 const Combobox = createParts(combobox, { input: "input", content: "overlay" });
 const ChannelTags = createParts(channelSegmented, { root: "scroll" });
 const SortableList = createParts(sortableList);
-const Menu = createParts(menu);
-const Dialog = createParts(dialog);
+const Menu = createParts(menu, { content: "overlay" });
+const Dialog = createParts(dialog, { content: "overlay" });
 
 const REGIONS = [
   { value: "europe", label: "Europe (eu-west)" },
@@ -242,7 +248,7 @@ function FocusSection(props: {
               ? "transparent"
               : tk(props.skin).accentWash
           : tk(props.skin).groupBg,
-        padding: 12,
+        padding: props.active() ? 11 : 12,
         gap: 8,
       }}
     >
@@ -346,8 +352,18 @@ function AutoDeployRow(props: {
           }
         }}
         class="shrink-0 flex-row items-center gap-2"
-        trackClass="w-11 rounded-full bg-muted p-0.5 checked:bg-primary"
-        thumbClass="size-5 rounded-full bg-card checked:translate-x-5"
+        trackClass="w-11 rounded-full p-0.5"
+        trackStyle={{
+          backgroundColor: props.checked()
+            ? tk(props.skin).ed
+              ? tk(props.skin).accent
+              : tk(props.skin).ok
+            : tk(props.skin).dark
+              ? "#3A3A3C"
+              : "#D1D1D6",
+        }}
+        thumbClass="size-5 rounded-full checked:translate-x-5"
+        thumbStyle={{ backgroundColor: "#FFFFFF" }}
       >
         <Text style={{ fontSize: 12, fontWeight: "600", color: tk(props.skin).text }}>
           {props.checked() ? "Auto-Deploy ON" : "OFF"}
@@ -503,6 +519,43 @@ function formatObserveVal(v: unknown): string {
     return v.length > 0 ? `[top: "${String(v[0])}"]` : "[]";
   }
   return JSON.stringify(v);
+}
+
+function MenuOptionLabel(props: {
+  skin: () => SkinMode;
+  focused: () => boolean;
+  text: string;
+}): JSX.Element {
+  return (
+    <View
+      style={{
+        borderRadius: tk(props.skin).btnRadius,
+        paddingLeft: 10,
+        paddingRight: 10,
+        paddingTop: 6,
+        paddingBottom: 6,
+        backgroundColor: props.focused()
+          ? tk(props.skin).ed
+            ? tk(props.skin).text
+            : tk(props.skin).accent
+          : "transparent",
+      }}
+    >
+      <Text
+        style={{
+          fontSize: 12.5,
+          fontWeight: props.focused() ? "600" : "400",
+          color: props.focused()
+            ? tk(props.skin).ed
+              ? tk(props.skin).mainBg
+              : "#FFFFFF"
+            : tk(props.skin).text,
+        }}
+      >
+        {props.text}
+      </Text>
+    </View>
+  );
 }
 
 function App() {
@@ -667,6 +720,8 @@ function App() {
 
     const stepMs = handsFreeTour ? 1550 : 340;
     const dialogPauseMs = handsFreeTour ? 1850 : 480;
+    const overlayHoldMs = handsFreeTour ? 750 : 60;
+    const overlayGapMs = handsFreeTour ? 750 : 0;
 
     const at = (ms: number, fn: () => void | Promise<void>) => {
       const id = setTimeout(() => {
@@ -674,6 +729,12 @@ function App() {
       }, ms);
       timers.push(id);
     };
+
+    const pause = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const id = setTimeout(resolve, ms);
+        timers.push(id);
+      });
 
     // Act 1: Snapshot, hidden debug isolation, SearchField + FocusRecovery, Combobox, TagList, SortableList
     let cursor = 120;
@@ -718,7 +779,8 @@ function App() {
     at(cursor, async () => {
       activeField.set("Region");
       await agent.act([{ ref: "Region", action: "open" }]);
-      await new Promise((r) => setTimeout(r, 60));
+      await pause(overlayHoldMs);
+      if (!running()) return;
       await agent.act([
         { ref: "Region", action: "setValue", args: ["ap-east"] },
         { ref: "Region", action: "close" },
@@ -731,13 +793,17 @@ function App() {
       });
     });
 
-    cursor += stepMs;
+    cursor += stepMs + overlayGapMs;
     at(cursor, async () => {
       activeField.set("Channel");
       await agent.act([
         { ref: "Release Channel", action: "selectTag", args: ["Canary"] },
       ]);
       markDone("Channel");
+      if (handsFreeTour) {
+        await pause(650);
+        if (!running()) return;
+      }
       activeField.set("Queue");
       await agent.act([
         { ref: "Pipeline Queue", action: "move", args: ["Publish GitHub release", 0] },
@@ -751,12 +817,13 @@ function App() {
     });
 
     // Act 2: Menu + Cold-Start Dialog offPage auto-reveal
-    cursor += stepMs;
+    cursor += stepMs + (handsFreeTour ? 650 : 0);
     at(cursor, async () => {
       currentAct.set(2);
       activeField.set("Menu");
       await agent.act([{ ref: "Release Menu", action: "setOpen", args: [true] }]);
-      await new Promise((r) => setTimeout(r, 60));
+      await pause(overlayHoldMs);
+      if (!running()) return;
       await agent.act([
         { ref: "Release Menu", action: "selectItem", args: ["verify-checksums"] },
       ]);
@@ -768,7 +835,7 @@ function App() {
       });
     });
 
-    cursor += stepMs;
+    cursor += stepMs + overlayGapMs;
     at(cursor, async () => {
       activeField.set("Webhook");
       const [res] = await agent.act([
@@ -1429,9 +1496,11 @@ function App() {
                   skin() === "macos" && activeTab() === "pipeline"
                     ? tk(skin).mainBg
                     : "transparent",
-                borderBottomWidth:
-                  skin() === "editorial" && activeTab() === "pipeline" ? 2 : 0,
-                borderColor: tk(skin).text,
+                borderBottomWidth: skin() === "editorial" ? 2 : 0,
+                borderColor:
+                  skin() === "editorial" && activeTab() === "pipeline"
+                    ? tk(skin).text
+                    : "transparent",
                 paddingLeft: skin() === "editorial" ? 2 : 12,
                 paddingRight: skin() === "editorial" ? 2 : 12,
                 paddingTop: 6,
@@ -1459,9 +1528,11 @@ function App() {
                   skin() === "macos" && activeTab() === "security"
                     ? tk(skin).mainBg
                     : "transparent",
-                borderBottomWidth:
-                  skin() === "editorial" && activeTab() === "security" ? 2 : 0,
-                borderColor: tk(skin).text,
+                borderBottomWidth: skin() === "editorial" ? 2 : 0,
+                borderColor:
+                  skin() === "editorial" && activeTab() === "security"
+                    ? tk(skin).text
+                    : "transparent",
                 paddingLeft: skin() === "editorial" ? 2 : 12,
                 paddingRight: skin() === "editorial" ? 2 : 12,
                 paddingTop: 6,
@@ -1483,11 +1554,12 @@ function App() {
           </Tabs.List>
 
           {/* Menu + Dialog Trigger */}
-          <View class="relative flex-row items-center gap-2">
+          <View class="flex-row items-center gap-2">
             <Menu.Root
               accessibilityLabel="Release Menu"
               controller={menuCtrl}
               stack={layerStack}
+              align="end"
               onSelect={handleMenuSelect}
             >
               <Menu.Trigger
@@ -1499,10 +1571,10 @@ function App() {
                       ? tk(skin).accent
                       : tk(skin).hairline,
                   backgroundColor: tk(skin).mainBg,
-                  paddingLeft: 11,
-                  paddingRight: 11,
-                  paddingTop: 6,
-                  paddingBottom: 6,
+                  paddingLeft: activeField() === "Menu" ? 10 : 11,
+                  paddingRight: activeField() === "Menu" ? 10 : 11,
+                  paddingTop: activeField() === "Menu" ? 5 : 6,
+                  paddingBottom: activeField() === "Menu" ? 5 : 6,
                 }}
               >
                 <Text style={{ fontSize: 12.5, fontWeight: "500", color: tk(skin).text }}>
@@ -1511,11 +1583,7 @@ function App() {
               </Menu.Trigger>
               <Menu.Content
                 style={{
-                  position: "absolute",
-                  top: 36,
-                  right: 0,
-                  width: 210,
-                  zIndex: 35,
+                  width: 220,
                   borderRadius: tk(skin).radius,
                   borderWidth: 1,
                   borderColor: tk(skin).strongBorder,
@@ -1530,52 +1598,37 @@ function App() {
                 <Menu.Item
                   value="verify-checksums"
                   label="Verify SHA-256 Checksums"
-                  class="rounded px-2.5 py-1.5"
                 >
                   {(st) => (
-                    <Text
-                      style={{
-                        fontSize: 12.5,
-                        fontWeight: st().focused ? "600" : "400",
-                        color: tk(skin).text,
-                      }}
-                    >
-                      Verify SHA-256 Checksums
-                    </Text>
+                    <MenuOptionLabel
+                      skin={skin}
+                      focused={() => st().focused}
+                      text="Verify SHA-256 Checksums"
+                    />
                   )}
                 </Menu.Item>
                 <Menu.Item
                   value="open-webhook"
                   label="Configure Webhook"
-                  class="rounded px-2.5 py-1.5"
                 >
                   {(st) => (
-                    <Text
-                      style={{
-                        fontSize: 12.5,
-                        fontWeight: st().focused ? "600" : "400",
-                        color: tk(skin).text,
-                      }}
-                    >
-                      Configure Webhook
-                    </Text>
+                    <MenuOptionLabel
+                      skin={skin}
+                      focused={() => st().focused}
+                      text="Configure Webhook"
+                    />
                   )}
                 </Menu.Item>
                 <Menu.Item
                   value="reset-order"
                   label="Reset Queue Order"
-                  class="rounded px-2.5 py-1.5"
                 >
                   {(st) => (
-                    <Text
-                      style={{
-                        fontSize: 12.5,
-                        fontWeight: st().focused ? "600" : "400",
-                        color: tk(skin).text,
-                      }}
-                    >
-                      Reset Queue Order
-                    </Text>
+                    <MenuOptionLabel
+                      skin={skin}
+                      focused={() => st().focused}
+                      text="Reset Queue Order"
+                    />
                   )}
                 </Menu.Item>
               </Menu.Content>
@@ -1595,10 +1648,10 @@ function App() {
                     ? tk(skin).accent
                     : tk(skin).hairline,
                 backgroundColor: tk(skin).mainBg,
-                paddingLeft: 11,
-                paddingRight: 11,
-                paddingTop: 6,
-                paddingBottom: 6,
+                paddingLeft: activeField() === "Webhook" ? 10 : 11,
+                paddingRight: activeField() === "Webhook" ? 10 : 11,
+                paddingTop: activeField() === "Webhook" ? 5 : 6,
+                paddingBottom: activeField() === "Webhook" ? 5 : 6,
               }}
             >
               <Text style={{ fontSize: 12.5, fontWeight: "500", color: tk(skin).text }}>
@@ -1634,6 +1687,7 @@ function App() {
                   >
                     <Combobox.Root
                       accessibilityLabel="Region"
+                      stack={layerStack}
                       value={region()}
                       onValueChange={(v) => region.set(v)}
                       class="gap-1.5"
@@ -1665,35 +1719,89 @@ function App() {
                         </Text>
                       </Combobox.Trigger>
                       <Combobox.Content
-                        class="w-72 gap-1 p-2"
                         style={{
+                          width: 340,
                           borderRadius: tk(skin).radius,
                           borderWidth: 1,
                           borderColor: tk(skin).strongBorder,
                           backgroundColor: tk(skin).mainBg,
+                          padding: 6,
+                          gap: 4,
+                          ...(tk(skin).modalShadow
+                            ? { boxShadow: tk(skin).modalShadow }
+                            : {}),
                         }}
                       >
                         <Combobox.Input
                           placeholder="Filter regions..."
-                          class="rounded border border-input bg-background px-2.5 py-1.5 text-sm text-foreground"
+                          class="text-sm text-foreground"
+                          style={{
+                            borderRadius: tk(skin).btnRadius,
+                            borderWidth: 1,
+                            borderColor: tk(skin).hairline,
+                            backgroundColor: tk(skin).inputBg,
+                            paddingLeft: 10,
+                            paddingRight: 10,
+                            paddingTop: 6,
+                            paddingBottom: 6,
+                          }}
                         />
                         <Each of={REGIONS} key={(item) => item.value}>
                           {(item) => (
                             <Combobox.Item
                               value={item().value}
                               label={item().label}
-                              class="rounded px-2.5 py-1.5 selected:bg-primary"
                             >
                               {(st) => (
-                                <Text
-                                  class={
-                                    st().selected
-                                      ? "text-sm font-medium text-primary-foreground"
-                                      : "text-sm text-foreground"
-                                  }
+                                <View
+                                  class="flex-row items-center justify-between"
+                                  style={{
+                                    borderRadius: tk(skin).btnRadius,
+                                    paddingLeft: 10,
+                                    paddingRight: 10,
+                                    paddingTop: 7,
+                                    paddingBottom: 7,
+                                    backgroundColor: st().highlighted
+                                      ? tk(skin).ed
+                                        ? tk(skin).text
+                                        : tk(skin).accent
+                                      : st().selected
+                                        ? tk(skin).surfaceBg
+                                        : "transparent",
+                                  }}
                                 >
-                                  {item().label}
-                                </Text>
+                                  <Text
+                                    style={{
+                                      fontSize: 13,
+                                      fontWeight:
+                                        st().highlighted || st().selected
+                                          ? "600"
+                                          : "400",
+                                      color: st().highlighted
+                                        ? tk(skin).ed
+                                          ? tk(skin).mainBg
+                                          : "#FFFFFF"
+                                        : tk(skin).text,
+                                    }}
+                                  >
+                                    {item().label}
+                                  </Text>
+                                  {st().selected ? (
+                                    <Text
+                                      style={{
+                                        fontSize: 12,
+                                        fontWeight: "600",
+                                        color: st().highlighted
+                                          ? tk(skin).ed
+                                            ? tk(skin).mainBg
+                                            : "#FFFFFF"
+                                          : tk(skin).accentText,
+                                      }}
+                                    >
+                                      ✓
+                                    </Text>
+                                  ) : null}
+                                </View>
                               )}
                             </Combobox.Item>
                           )}
@@ -1858,6 +1966,7 @@ function App() {
                     order={queueOrder()}
                     onOrderChange={(next) => queueOrder.set(next)}
                     style={{
+                      minHeight: 132,
                       borderTopWidth: 1,
                       borderColor: tk(skin).hairline,
                     }}
@@ -1867,43 +1976,67 @@ function App() {
                         <SortableList.Item
                           value={step()}
                           label={step()}
-                          class="flex-row items-center justify-between gap-3 py-2.5"
                           style={{
                             borderBottomWidth: 1,
                             borderColor: tk(skin).hairline,
                           }}
                         >
-                          <View class="flex-1 min-w-0 flex-row items-center gap-3">
-                            <Text
+                          {(st) => (
+                            <View
+                              class="flex-row items-center justify-between gap-3 px-1.5 py-2.5"
                               style={{
-                                fontFamily: "Menlo",
-                                fontSize: 11.5,
-                                color: tk(skin).muted,
+                                backgroundColor: st().grabbed
+                                  ? tk(skin).accentWash
+                                  : "transparent",
                               }}
                             >
-                              {`0${idx() + 1}`}
-                            </Text>
-                            <Text
-                              class="flex-1 min-w-0"
-                              style={{
-                                fontSize: 13.5,
-                                fontWeight: "500",
-                                color: tk(skin).text,
-                              }}
-                            >
-                              {step()}
-                            </Text>
-                          </View>
-                          <Text
-                            class="shrink-0"
-                            style={{
-                              fontFamily: "Menlo",
-                              fontSize: 11,
-                              color: tk(skin).muted,
-                            }}
-                          >
-                            {QUEUE_NOTES[step()] ?? "step"}
-                          </Text>
+                              <View class="flex-1 min-w-0 flex-row items-center gap-2.5">
+                                <Text
+                                  style={{
+                                    fontFamily: "Menlo",
+                                    fontSize: 11,
+                                    color: st().grabbed
+                                      ? tk(skin).accentText
+                                      : tk(skin).muted,
+                                  }}
+                                >
+                                  ⋮⋮
+                                </Text>
+                                <Text
+                                  style={{
+                                    fontFamily: "Menlo",
+                                    fontSize: 11.5,
+                                    fontWeight: st().grabbed ? "700" : "400",
+                                    color: st().grabbed
+                                      ? tk(skin).accentText
+                                      : tk(skin).muted,
+                                  }}
+                                >
+                                  {`0${(st().index >= 0 ? st().index : idx()) + 1}`}
+                                </Text>
+                                <Text
+                                  class="flex-1 min-w-0"
+                                  style={{
+                                    fontSize: 13.5,
+                                    fontWeight: st().grabbed ? "600" : "500",
+                                    color: tk(skin).text,
+                                  }}
+                                >
+                                  {step()}
+                                </Text>
+                              </View>
+                              <Text
+                                class="shrink-0"
+                                style={{
+                                  fontFamily: "Menlo",
+                                  fontSize: 11,
+                                  color: tk(skin).muted,
+                                }}
+                              >
+                                {QUEUE_NOTES[step()] ?? "step"}
+                              </Text>
+                            </View>
+                          )}
                         </SortableList.Item>
                       )}
                     </Each>
@@ -1999,7 +2132,16 @@ function App() {
   );
 
   const renderDialogNodes = () => (
-    <>
+    <Dialog.Content
+      style={{
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        alignItems: "center",
+        justifyContent: "center",
+      }}
+    >
       <Dialog.Backdrop
         style={{
           position: "absolute",
@@ -2008,102 +2150,102 @@ function App() {
           right: 0,
           bottom: 0,
           backgroundColor: "#00000058",
-          zIndex: 40,
         }}
       />
-      <Dialog.Content
+      <View
         style={{
-          position: "absolute",
-          top: 190,
-          left: 0,
-          right: 0,
-          alignItems: "center",
-          zIndex: 50,
+          width: isDesktop ? 460 : 340,
+          borderRadius: tk(skin).modalRadius,
+          borderWidth: 1,
+          borderColor: tk(skin).strongBorder,
+          backgroundColor: tk(skin).mainBg,
+          padding: 20,
+          gap: 14,
+          ...(tk(skin).modalShadow
+            ? { boxShadow: tk(skin).modalShadow }
+            : {}),
         }}
       >
-        <View
-          style={{
-            width: isDesktop ? 460 : 340,
-            borderRadius: tk(skin).modalRadius,
-            borderWidth: 1,
-            borderColor: tk(skin).strongBorder,
-            backgroundColor: tk(skin).mainBg,
-            padding: 20,
-            gap: 14,
-            ...(tk(skin).modalShadow
-              ? { boxShadow: tk(skin).modalShadow }
-              : {}),
-          }}
-        >
-          <View class="flex-row items-center justify-between gap-2">
-            <Text style={{ fontSize: 15, fontWeight: "700", color: tk(skin).text }}>
-              Release Webhook
-            </Text>
-            <Text style={{ fontFamily: "Menlo", fontSize: 11, color: tk(skin).muted }}>
-              Esc to close
-            </Text>
-          </View>
-          <Text style={{ fontSize: 12.5, color: tk(skin).muted }}>
-            Off-page control: when Agent sets Webhook URL while closed, Dialog
-            opens via LayerStack automatically.
+        <View class="flex-row items-center justify-between gap-2">
+          <Text style={{ fontSize: 15, fontWeight: "700", color: tk(skin).text }}>
+            Release Webhook
           </Text>
-          <AgentScope
-            section="Webhook"
-            revealBy="Webhook Dialog"
-            revealValue={true}
+          <Text style={{ fontFamily: "Menlo", fontSize: 11, color: tk(skin).muted }}>
+            Esc to close
+          </Text>
+        </View>
+        <Text style={{ fontSize: 12.5, color: tk(skin).muted }}>
+          Off-page control: when Agent sets Webhook URL while closed, Dialog
+          opens via LayerStack automatically.
+        </Text>
+        <AgentScope
+          section="Webhook"
+          revealBy="Webhook Dialog"
+          revealValue={true}
+        >
+          <SearchField.Root
+            accessibilityLabel="Webhook URL"
+            value={webhookUrl()}
+            onValueChange={(v) => webhookUrl.set(v)}
+            class="gap-1.5"
           >
-            <SearchField.Root
-              accessibilityLabel="Webhook URL"
-              value={webhookUrl()}
-              onValueChange={(v) => webhookUrl.set(v)}
-              class="gap-1.5"
-            >
-              <Text style={{ fontSize: 12, fontWeight: "600", color: tk(skin).text }}>
-                Webhook URL
-              </Text>
-              <SearchField.Input
-                placeholder="https://hooks.shipyard.dev/..."
-                class="text-sm text-foreground"
-                style={{
-                  fontFamily: "Menlo",
-                  borderRadius: tk(skin).btnRadius,
-                  borderWidth: 1,
-                  borderColor: tk(skin).accent,
-                  backgroundColor: tk(skin).inputBg,
-                  paddingLeft: 11,
-                  paddingRight: 11,
-                  paddingTop: 8,
-                  paddingBottom: 8,
-                }}
-              />
-            </SearchField.Root>
-          </AgentScope>
-          <View class="flex-row justify-end pt-1">
-            <Dialog.Close
+            <Text style={{ fontSize: 12, fontWeight: "600", color: tk(skin).text }}>
+              Webhook URL
+            </Text>
+            <SearchField.Input
+              placeholder="https://hooks.shipyard.dev/..."
+              class="text-sm text-foreground"
               style={{
+                fontFamily: "Menlo",
                 borderRadius: tk(skin).btnRadius,
-                backgroundColor: tk(skin).text,
-                paddingLeft: 14,
-                paddingRight: 14,
-                paddingTop: 6,
-                paddingBottom: 6,
+                borderWidth: 1,
+                borderColor: tk(skin).accent,
+                backgroundColor: tk(skin).inputBg,
+                paddingLeft: 11,
+                paddingRight: 11,
+                paddingTop: 8,
+                paddingBottom: 8,
+              }}
+            />
+          </SearchField.Root>
+        </AgentScope>
+        <View class="flex-row justify-end pt-1">
+          <Dialog.Close
+            style={{
+              borderRadius: tk(skin).btnRadius,
+              backgroundColor: tk(skin).text,
+              paddingLeft: 14,
+              paddingRight: 14,
+              paddingTop: 6,
+              paddingBottom: 6,
+            }}
+          >
+            <Text
+              style={{
+                fontSize: 12,
+                fontWeight: "600",
+                color: tk(skin).mainBg,
               }}
             >
-              <Text
-                style={{
-                  fontSize: 12,
-                  fontWeight: "600",
-                  color: tk(skin).mainBg,
-                }}
-              >
-                Done
-              </Text>
-            </Dialog.Close>
-          </View>
+              Done
+            </Text>
+          </Dialog.Close>
         </View>
-      </Dialog.Content>
-    </>
+      </View>
+    </Dialog.Content>
   );
+
+  const handleRootShortcut = (e: {
+    key: string;
+    modifiers: { platform: boolean; control: boolean };
+  }) => {
+    if (
+      (e.modifiers.platform || e.modifiers.control) &&
+      e.key.toLowerCase() === "k"
+    ) {
+      dialogOpen.set(!dialogOpen());
+    }
+  };
 
   if (!isDesktop) {
     return (
@@ -2113,6 +2255,8 @@ function App() {
         stack={layerStack}
         open={dialogOpen()}
         onOpenChange={(next) => dialogOpen.set(next)}
+        captureKeys={["mod+k"]}
+        onKeyDown={handleRootShortcut}
         class="relative flex-1"
         style={{ backgroundColor: tk(skin).mainBg }}
       >
@@ -2133,6 +2277,8 @@ function App() {
       stack={layerStack}
       open={dialogOpen()}
       onOpenChange={(next) => dialogOpen.set(next)}
+      captureKeys={["mod+k"]}
+      onKeyDown={handleRootShortcut}
       class="relative flex-1"
       style={{ backgroundColor: tk(skin).mainBg }}
     >

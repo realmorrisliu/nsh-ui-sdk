@@ -1546,6 +1546,16 @@ test("menu primitive coordinates popup, roving focus, typeahead, selectItem, and
   const unbindDelete = inst.bindRef(itemDelete, deleteRef);
 
   expect(inst.api.isOpen()).toBe(false);
+  const triggerBinding = inst.slots.trigger.bindings!(inst.store.get(), triggerPart);
+  expect(triggerBinding.role).toBe("button");
+  expect(triggerBinding.focusable).toBe(true);
+  expect(triggerBinding.accessibilityState?.hasPopup).toBe(true);
+  const contentPart = inst.part("content", {});
+  const contentBinding = inst.slots.content.bindings!(inst.store.get(), contentPart);
+  expect(contentBinding.anchor).toBe(triggerRef);
+  expect(contentBinding.placement).toBe("bottom");
+  expect(contentBinding.align).toBe("start");
+
   inst.api.open();
   expect(inst.api.isOpen()).toBe(true);
   expect(inst.api.isTop()).toBe(true);
@@ -1636,8 +1646,22 @@ test("dialog primitive handles layer stack Esc, focus recovery, and cold-start o
   const triggerRef = createMockViewRef("dlg-trigger");
   const contentRef = createMockViewRef("dlg-content");
 
-  const unbindTrigger = dlg.bindRef(dlg.part("trigger", {}), triggerRef);
-  const unbindContent = dlg.bindRef(dlg.part("content", {}), contentRef);
+  const dlgTriggerPart = dlg.part("trigger", {});
+  const dlgContentPart = dlg.part("content", {});
+  const dlgClosePart = dlg.part("close", {});
+  const unbindTrigger = dlg.bindRef(dlgTriggerPart, triggerRef);
+  const unbindContent = dlg.bindRef(dlgContentPart, contentRef);
+
+  const dlgTriggerBinding = dlg.slots.trigger.bindings!(dlg.store.get(), dlgTriggerPart);
+  expect(dlgTriggerBinding.role).toBe("button");
+  expect(dlgTriggerBinding.focusable).toBe(true);
+  const dlgCloseBinding = dlg.slots.close.bindings!(dlg.store.get(), dlgClosePart);
+  expect(dlgCloseBinding.role).toBe("button");
+  expect(dlgCloseBinding.focusable).toBe(true);
+  const dlgContentBinding = dlg.slots.content.bindings!(dlg.store.get(), dlgContentPart);
+  expect(dlgContentBinding.role).toBe("dialog");
+  expect(dlgContentBinding.focusable).toBe(true);
+  expect(dlgContentBinding.captureKeys).toContain("escape");
 
   // Cold-start offPage stub visible before opening
   const coldSnap = agent.snapshot({ includeOffPage: true });
@@ -1666,4 +1690,39 @@ test("dialog primitive handles layer stack Esc, focus recovery, and cold-start o
   unbindTrigger();
   stopInner();
   dlg.destroy();
+});
+
+test("combobox updates highlighted on filter and resets query on close", () => {
+  const combo = combobox.create({
+    id: "combo-filter-reset",
+    defaultValue: "eu",
+  });
+  const unbindEu = combo.bindRef(
+    combo.part("item", { value: "eu", label: "Europe" }),
+    createMockViewRef("eu")
+  );
+  const unbindUs = combo.bindRef(
+    combo.part("item", { value: "us", label: "North America" }),
+    createMockViewRef("us")
+  );
+  const unbindAp = combo.bindRef(
+    combo.part("item", { value: "ap", label: "Asia Pacific" }),
+    createMockViewRef("ap")
+  );
+
+  combo.api.setOpen(true);
+  expect(combo.store.get().highlighted).toBe("eu");
+
+  combo.api.setQuery("asi");
+  expect(combo.store.get().highlighted).toBe("ap");
+
+  combo.api.setValue("ap");
+  combo.api.setOpen(false);
+  expect(combo.api.getQuery()).toBe("");
+  expect(combo.store.get().highlighted).toBe("ap");
+
+  unbindEu();
+  unbindUs();
+  unbindAp();
+  combo.destroy();
 });

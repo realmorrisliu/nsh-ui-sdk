@@ -1,3 +1,4 @@
+import type { Align, Placement } from "nsh";
 import {
   type LayerStack,
   type PopupOpenChangeReason,
@@ -48,6 +49,10 @@ export interface MenuOptions {
   accessibilityLabel?: string;
   onSelect?: (value: string) => void;
   stack?: LayerStack;
+  placement?: Placement;
+  align?: Align;
+  offset?: number;
+  margin?: number;
   controller?: MenuController;
 }
 
@@ -73,6 +78,10 @@ export const menu = definePrimitive({
     accessibilityLabel: "string",
     onSelect: "callback",
     stack: "value",
+    placement: "string",
+    align: "string",
+    offset: "number",
+    margin: "number",
     controller: "value",
   },
   state: (options: MenuOptions): MenuState => ({
@@ -142,6 +151,7 @@ export const menu = definePrimitive({
         roving,
         typeahead,
         accessibilityLabel: () => context.options().accessibilityLabel,
+        options: () => context.options(),
       },
     };
   },
@@ -150,11 +160,14 @@ export const menu = definePrimitive({
     trigger: slot<{}, { open: boolean }>({
       state: (state) => ({ open: state.open }),
       bindings: (state, part) => ({
-        accessibilityRole: "button",
+        role: "button",
+        focusable: true,
         accessibilityState: {
           expanded: state.open,
+          hasPopup: true,
         },
         accessibilityLabel: part.api.internal.accessibilityLabel(),
+        captureKeys: ["down", "enter", "space"],
         onKeyDown: (event) => {
           if (event.key === "ArrowDown" || event.key === "Enter" || event.key === " ") {
             part.api.open({ reason: "trigger-press", event });
@@ -168,20 +181,28 @@ export const menu = definePrimitive({
     content: slot<{}, { open: boolean }>({
       present: (state) => state.open,
       state: (state) => ({ open: state.open }),
-      bindings: (_state, part) => ({
-        role: "menu",
-        onPressOutside: () => part.api.internal.popup.onPressOutside(),
-        onCancel: () => part.api.internal.popup.onCancel(),
-        onKeyDown: (event) => {
-          if (event.key === "Escape") {
-            part.api.internal.popup.onCancel();
-            return;
-          }
-          if (isTypeaheadKey(event)) {
-            part.api.internal.typeahead.onKeyDown(event);
-          }
-        },
-      }),
+      bindings: (_state, part) => {
+        const opts = part.api.internal.options();
+        return {
+          role: "menu",
+          anchor: part.api.internal.popup.anchor(),
+          placement: opts.placement ?? "bottom",
+          align: opts.align ?? "start",
+          offset: opts.offset ?? 6,
+          margin: opts.margin ?? 8,
+          onPressOutside: () => part.api.internal.popup.onPressOutside(),
+          onCancel: () => part.api.internal.popup.onCancel(),
+          onKeyDown: (event) => {
+            if (event.key === "Escape") {
+              part.api.internal.popup.onCancel();
+              return;
+            }
+            if (isTypeaheadKey(event)) {
+              part.api.internal.typeahead.onKeyDown(event);
+            }
+          },
+        };
+      },
     }),
     item: slot<MenuItemSlotProps, { focused: boolean }>({
       props: {
@@ -210,6 +231,11 @@ export const menu = definePrimitive({
         },
         onFocus: () => {
           part.api.internal.roving.setStop(part.key);
+        },
+        onMouseEnter: () => {
+          if (!part.props.disabled) {
+            part.api.internal.roving.setStop(part.key);
+          }
         },
         onKeyDown: (event) => {
           if (event.key === "Escape") {

@@ -115,9 +115,11 @@ export const dialog = definePrimitive({
     trigger: slot<{}, { open: boolean }>({
       state: (state) => ({ open: state.open }),
       bindings: (state, part) => ({
-        accessibilityRole: "button",
+        role: "button",
+        focusable: true,
         accessibilityState: {
           expanded: state.open,
+          hasPopup: true,
         },
         accessibilityLabel: part.api.internal.accessibilityLabel(),
       }),
@@ -137,8 +139,9 @@ export const dialog = definePrimitive({
       state: (state) => ({ open: state.open }),
       bindings: (_state, part) => ({
         role: "dialog",
-        accessibilityModal: true,
+        focusable: true,
         accessibilityLabel: part.api.internal.accessibilityLabel(),
+        captureKeys: ["escape"],
         onCancel: () => part.api.internal.popup.onCancel(),
         onKeyDown: (event) => {
           if (event.key === "Escape") {
@@ -151,7 +154,8 @@ export const dialog = definePrimitive({
     }),
     close: slot({
       bindings: () => ({
-        accessibilityRole: "button",
+        role: "button",
+        focusable: true,
         accessibilityLabel: "Close",
       }),
       press: (part, event) => {
