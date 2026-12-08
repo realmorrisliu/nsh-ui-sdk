@@ -9,7 +9,15 @@ Composable headless UI primitives, behaviors, contract testing, and a semantic r
 
 ## Showcase & Live Demo
 
-Real macOS screenshots of [`examples/showcase`](examples/showcase) (**Shipyard**) running natively via NSH (`nsh run`) — featuring **two live-switchable visual worlds** (`Editorial` Swiss blueprint & `macOS` native utility) built on the exact same headless primitives and driven end-to-end across a **4-Act Agent Bridge (`nsh-agent/0.3`) workflow** (`SearchField` FocusRecovery, `Combobox`, custom `TagList` `PropSpec.from`, `SortableList`, `Menu`, cold-start `Dialog` & `Tabs` `offPage` auto-reveal, `[redacted]` secret scope, `hidden` debug isolation, fail-closed HMAC `confirmToken`, `expect` assertions, and live `observe()`):
+Real macOS screen recording & Retina captures of [`examples/showcase`](examples/showcase) (**Shipyard**) running natively via NSH (`nsh run`) — featuring **two live-switchable visual worlds** (`Editorial` Swiss blueprint & `macOS` native utility, Light & Dark) built on the exact same headless primitives and driven end-to-end across a **4-Act Agent Bridge (`nsh-agent/0.3`) workflow** (`SearchField` FocusRecovery, `Combobox`, custom `TagList` `PropSpec.from`, `SortableList`, `Menu`, cold-start `Dialog` & `Tabs` `offPage` auto-reveal, `[redacted]` secret scope, `hidden` debug isolation, fail-closed HMAC `confirmToken`, `expect` assertions, and live `observe()`):
+
+<p align="center">
+  <img src="docs/assets/showcase-demo.gif" alt="Recorded macOS walkthrough of nsh-ui-sdk Shipyard showcase: live 4-Act Agent Bridge execution, Combobox & Menu overlays, cold-start offPage Dialog & Security tab reveal, fail-closed HMAC confirmToken gate, and Editorial to macOS Dark live skin switch" width="100%" />
+</p>
+
+<p align="center">
+  <a href="docs/assets/showcase-demo.mp4">Watch HD MP4 recording (1280×820)</a>
+</p>
 
 <p align="center">
   <img src="docs/assets/showcase-light.png" alt="NSH UI SDK Shipyard Showcase in Editorial Light skin showing Swiss blueprint styling, Cobalt active command trace, and auto-opened offPage Release Webhook Dialog on macOS" width="49%" />
@@ -68,7 +76,7 @@ function App() {
 mount(App);
 ```
 
-Run the showcase contract suite (33/33 tests):
+Run the showcase contract suite (34/34 tests):
 
 ```sh
 cd examples/showcase && nsh test
