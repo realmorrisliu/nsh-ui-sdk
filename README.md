@@ -9,14 +9,14 @@ Composable headless UI primitives, behaviors, contract testing, and a semantic r
 
 ## Showcase & Live Demo
 
-Real macOS screenshots of [`examples/showcase`](examples/showcase) running natively via NSH (`nsh run`), pairing composable headless primitives (`SearchField`, `Tabs`, `Combobox`, `SortableList`, `TagList`, `nsh/base` `Switch`) with a live `Agent Inspector` (`nsh-agent/0.3`):
+Real macOS screenshots of the [`examples/showcase`](examples/showcase) **Release Console** running natively via NSH (`nsh run`) — zero screenshots and zero pixel coordinates, pairing composable headless primitives (`SearchField`, `Combobox`, `TagList`, `SortableList`, `Tabs`, `nsh/base Switch`) with a live `nsh-agent/0.3` MCP panel (cold-start `offPage` auto-reveal, `[redacted]` secret masking, fail-closed HMAC `confirmToken` human gate, and live `observe()` audit trail):
 
 <p align="center">
-  <img src="docs/assets/showcase-light.png" alt="NSH UI SDK Showcase in Light mode showing headless primitives and live Agent Inspector with redacted secrets" width="49%" />
-  <img src="docs/assets/showcase-agent-act.png" alt="NSH UI SDK Showcase in Dark mode showing offPage auto-reveal, fail-closed confirm denial, and live Observe event stream" width="49%" />
+  <img src="docs/assets/showcase-light.png" alt="NSH UI SDK Release Console Showcase in Light mode showing native headless primitives alongside the Live AI Agent semantic tree with offPage Settings and redacted secrets" width="49%" />
+  <img src="docs/assets/showcase-agent-act.png" alt="NSH UI SDK Release Console Showcase in Dark mode showing AI auto-revealing offPage Settings, keeping Signing API Key redacted, and blocking on the HMAC confirmToken human approval gate" width="49%" />
 </p>
 
-Run the interactive macOS showcase yourself and click **`Play Demo`** in the top bar for a hands-free walkthrough:
+Run the interactive macOS showcase yourself and click **`Play Story`** in the top bar for a hands-free 16-second walkthrough:
 
 ```sh
 cd examples/showcase && nsh run

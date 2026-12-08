@@ -1,7 +1,7 @@
 import { expect, open, test } from "nsh/test";
 
 test("SearchField types, clears via custom slot component, and preserves live query state", async () => {
-  const app = await open("./App.tsx");
+  const app = await open("./ShowcaseFixture.tsx");
   await app.waitFor("SearchField (FocusRecovery)");
 
   await app.type("text:Type to search", "nsh");
@@ -14,7 +14,7 @@ test("SearchField types, clears via custom slot component, and preserves live qu
 });
 
 test("Tabs switches panel via press and exposes selected accessibilityState", async () => {
-  const app = await open("./App.tsx");
+  const app = await open("./ShowcaseFixture.tsx");
   await app.waitFor("General panel content");
   expect(app.shows("Security panel content")).toBe(false);
 
@@ -24,7 +24,7 @@ test("Tabs switches panel via press and exposes selected accessibilityState", as
 });
 
 test("Tabs.Panel offPage + reveals auto-expands General tab when Agent acts on offPage Compact Mode", async () => {
-  const app = await open("./App.tsx");
+  const app = await open("./ShowcaseFixture.tsx");
   await app.waitFor("Compact Mode Off");
 
   // Switch away to Security tab so Compact Mode unmounts into offPage retention
@@ -42,7 +42,7 @@ test("Tabs.Panel offPage + reveals auto-expands General tab when Agent acts on o
 });
 
 test("PropSpec.from inherits parent slot value and Scroll target renders TagList", async () => {
-  const app = await open("./App.tsx");
+  const app = await open("./ShowcaseFixture.tsx");
   await app.waitFor("Tag:v0.2*");
   await app.waitFor("Tag:rust-ipc");
   await app.waitFor("Active Tag: v0.2");
@@ -54,7 +54,7 @@ test("PropSpec.from inherits parent slot value and Scroll target renders TagList
 });
 
 test("Combobox opens Overlay, filters items, and selects an option", async () => {
-  const app = await open("./App.tsx");
+  const app = await open("./ShowcaseFixture.tsx");
   await app.waitFor("Selected: rust");
 
   await app.press("Selected: rust");
@@ -69,7 +69,7 @@ test("Combobox opens Overlay, filters items, and selects an option", async () =>
 });
 
 test("Agent Inspector snapshot redacts secrets, hides hidden scope, and runs guarded act() with synonyms", async () => {
-  const app = await open("./App.tsx");
+  const app = await open("./ShowcaseFixture.tsx");
   await app.waitFor("Take Snapshot");
 
   await app.press("Take Snapshot");
