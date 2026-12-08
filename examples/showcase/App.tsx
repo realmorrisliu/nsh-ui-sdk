@@ -572,7 +572,7 @@ function App() {
   const channel = signal("Stable");
   const queueOrder = signal<string[]>([...INITIAL_QUEUE]);
   const checksumStatus = signal("Pending");
-  const webhookUrl = signal("https://hooks.shipyard.dev/staging");
+  const webhookUrl = signal("https://hooks.example.com/staging");
   const dialogOpen = signal(false);
 
   const autoDeploy = signal(false);
@@ -694,7 +694,7 @@ function App() {
     channel.set("Stable");
     queueOrder.set([...INITIAL_QUEUE]);
     checksumStatus.set("Pending");
-    webhookUrl.set("https://hooks.shipyard.dev/staging");
+    webhookUrl.set("https://hooks.example.com/staging");
     dialogOpen.set(false);
     autoDeploy.set(false);
     keyVer.set(1);
@@ -842,13 +842,13 @@ function App() {
         {
           ref: "Webhook URL",
           action: "setValue",
-          args: ["https://hooks.shipyard.dev/v0.9"],
+          args: ["https://hooks.example.com/v0.9"],
         },
       ]);
       if (res.ok) {
         markDone("Webhook");
         pushTrace({
-          code: 'act("Webhook URL", "setValue", ["https://hooks.shipyard.dev/v0.9"])',
+          code: 'act("Webhook URL", "setValue", ["https://hooks.example.com/v0.9"])',
           note: "Auto-opened offPage Webhook Dialog via LayerStack",
           state: "active",
         });
@@ -2193,7 +2193,7 @@ function App() {
               Webhook URL
             </Text>
             <SearchField.Input
-              placeholder="https://hooks.shipyard.dev/..."
+              placeholder="https://hooks.example.com/..."
               class="text-sm text-foreground"
               style={{
                 fontFamily: "Menlo",

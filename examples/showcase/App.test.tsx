@@ -86,7 +86,7 @@ test("Dialog and Menu open interactively via triggers, verify checksums, and dis
   await app.press("Actions ▾");
   await app.waitFor("Verify SHA-256 Checksums");
   await app.press("Verify SHA-256 Checksums");
-  await app.waitFor("Checksums: Verified · Webhook: hooks.shipyard.dev/staging");
+  await app.waitFor("Checksums: Verified · Webhook: hooks.example.com/staging");
 
   // Promote last item, then reset queue order via 3rd Menu item (must be clickable above Release Channel)
   await app.press("role:button[Promote Last]");
