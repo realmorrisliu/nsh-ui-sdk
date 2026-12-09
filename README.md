@@ -2,7 +2,7 @@
 
 Composable headless UI primitives, behaviors, contract testing, and a semantic runtime Agent Bridge (`nsh-agent/0.3`) for [Native Shell (NSH)](https://nsh.dev), inspired by [`vercel-labs/ui`](https://github.com/vercel-labs/ui).
 
-- **TSX-first package at the repo root**: `nsh.json` only, zero DOM globals, and zero Rust toolchain required for TSX users.
+- **TSX-first package at the repo root**: `nsh.json` only, **10 headless TSX primitives** on top of `nsh` / `nsh/base`, zero DOM globals, and zero Rust toolchain required for TSX users.
 - **Native Rust workspace under `crates/` (`v0.9.0`, `nsh-core 0.8.0`)**: 10 modular Headless Parts, ambient `use_part` lookup with lazy `offPage` scope flushing, fail-closed two-phase HMAC `confirmToken` IPC, and the universal `nsh-agent-mcp` server.
 
 ---
@@ -76,11 +76,13 @@ function App() {
 mount(App);
 ```
 
-Run the showcase contract suite (34/34 tests):
+Run the showcase & primitive contract suite:
 
 ```sh
 cd examples/showcase && nsh test
 ```
+
+> **AI coding agents:** Install or point your agent at [`skills/nsh-ui-sdk/SKILL.md`](skills/nsh-ui-sdk/SKILL.md) for hardened NSH TSX rules, all 10 headless primitives, and `nsh-agent/0.3` integration patterns.
 
 ### Rust (`nsh-core 0.8.0` + `nsh-agent-mcp 0.9.0`)
 
@@ -139,7 +141,7 @@ nsh add github:realmorrisliu/nsh-ui-sdk
 - `nsh-ui-sdk/behaviors`: `createSelection`, `createRovingFocus`, `createTypeahead`, `createFocusRecovery`, `createPopup`, `createLayerStack`, `defaultLayerStack`, `createReorder`, `computeDragDelta`, `arrayMove`
 - `nsh-ui-sdk/agent`: `createAgent`, `AgentScope`, `WithAgent`, `useAgentBinding`, `REDACTED`
 - `nsh-ui-sdk/observe`: `observe`
-- `nsh-ui-sdk/primitives`: `searchField`, `tabs`, `combobox`, `sortableList`, `menu`, `dialog`
+- `nsh-ui-sdk/primitives` (10 headless primitives): `searchField`, `tabs`, `combobox`, `sortableList`, `menu`, `dialog`, `switchControl` (also exported as `switch`), `select`, `disclosure`, `status`
 - `nsh-ui-sdk/testing`: `checkPattern`, `assertPattern`, `checkRovingFocus`, `checkEscapeDismissal`, `checkSelectsIsolation`, `createMockViewRef`, `createKeyEvent`, `createPanEvent`
 
 ---

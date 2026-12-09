@@ -49,3 +49,37 @@ export {
   type DialogOptions,
   type DialogState,
 } from "./dialog";
+export {
+  switchControl,
+  switchControl as switch,
+  createSwitchController,
+  type SwitchCheckedChangeReason,
+  type SwitchController,
+  type SwitchOptions,
+  type SwitchState,
+} from "./switch";
+export {
+  select,
+  createSelectController,
+  type SelectController,
+  type SelectOptions,
+  type SelectOptionSlotProps,
+  type SelectState,
+  type SelectValueChangeReason,
+} from "./select";
+export {
+  disclosure,
+  createDisclosureController,
+  type DisclosureController,
+  type DisclosureOpenChangeReason,
+  type DisclosureOptions,
+  type DisclosureState,
+} from "./disclosure";
+export {
+  status,
+  createStatusController,
+  type StatusController,
+  type StatusLiveRegion,
+  type StatusOptions,
+  type StatusState,
+} from "./status";
