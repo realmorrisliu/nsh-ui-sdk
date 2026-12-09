@@ -4,8 +4,8 @@ use nsh_core::element::Root;
 use nsh_core::prelude::*;
 use nsh_core::{ApproxTextEngine, Core};
 use nsh_ui_nsh::{
-    FocusScopeOptions, LayerDismissReason, provide_focus_scope, provide_layer_stack,
-    use_focus_scope, use_focus_scope_context,
+    FocusDismissSource, FocusRestorePolicy, FocusScopeOptions, LayerDismissReason,
+    provide_focus_scope, provide_layer_stack, use_focus_scope, use_focus_scope_context,
 };
 use serde_json::json;
 
@@ -177,10 +177,321 @@ fn focus_scope_traps_tab_skips_disabled_and_respects_nested_layer_stack() {
     core.commit();
     assert_eq!(STEP_RESULT.with(|s| s.borrow().clone()), Some("o3".into()));
 
-    // 6. Close outer calls focus_back cleanly and disables trap.
+    // 6. Close outer calls restore_focus cleanly and disables trap.
     core.host_event("cmd", &json!("close_outer"));
     core.commit();
     core.host_event("cmd", &json!("step_outer_next"));
     core.commit();
     assert_eq!(STEP_RESULT.with(|s| s.borrow().clone()), None);
+}
+
+thread_local! {
+    static FOCUS_EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static LAST_RESTORE_OK: RefCell<Option<bool>> = const { RefCell::new(None) };
+    static ACTIVE_KEY_SNAP: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn push_focus_event(label: &str) {
+    FOCUS_EVENTS.with(|log| log.borrow_mut().push(label.to_string()));
+}
+
+#[component]
+fn FallbackTriggerDemo() -> impl IntoElement {
+    let show_trigger = signal(true);
+    let open = signal(false);
+    let trigger_ref = element_ref();
+    let fallback_ref = element_ref();
+    let container_ref = element_ref();
+
+    let scope = use_focus_scope(
+        open,
+        container_ref,
+        Some(trigger_ref),
+        FocusScopeOptions::new().auto_focus_first(false),
+    );
+    scope.set_fallback_focus(fallback_ref);
+
+    let scope_ev = scope.clone();
+    on_host_event("cmd", move |data| match data.as_str() {
+        Some("open") => open.set(true),
+        Some("unmount_trigger") => show_trigger.set(false),
+        Some("close") => open.set(false),
+        Some("check_trigger_mounted") => {
+            LAST_RESTORE_OK.with(|c| *c.borrow_mut() = Some(trigger_ref.node().is_some()));
+        }
+        Some("manual_restore") => {
+            let ok = scope_ev.restore_focus();
+            LAST_RESTORE_OK.with(|c| *c.borrow_mut() = Some(ok));
+        }
+        _ => {}
+    });
+
+    view()
+        .child(when(show_trigger, move || {
+            view()
+                .focusable(true)
+                .element_ref(&trigger_ref)
+                .on_focus(|| push_focus_event("trigger"))
+        }))
+        .child(
+            view()
+                .focusable(true)
+                .element_ref(&fallback_ref)
+                .on_focus(|| push_focus_event("fallback")),
+        )
+        .child(view().element_ref(&container_ref))
+}
+
+#[test]
+fn focus_scope_falls_back_when_original_trigger_unmounts() {
+    FOCUS_EVENTS.with(|l| l.borrow_mut().clear());
+    LAST_RESTORE_OK.with(|c| *c.borrow_mut() = None);
+
+    let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+    core.mount_root(&Root::new::<FallbackTriggerDemo>(|| ()));
+    core.commit().expect("initial commit");
+
+    // Open while trigger is mounted, then unmount trigger, then close.
+    core.host_event("cmd", &json!("open"));
+    core.commit();
+    core.host_event("cmd", &json!("unmount_trigger"));
+    core.commit();
+    core.host_event("cmd", &json!("check_trigger_mounted"));
+    core.commit();
+    assert_eq!(LAST_RESTORE_OK.with(|c| *c.borrow()), Some(false));
+
+    // Closing must fall back to fallback_ref (not panic or drop focus).
+    core.host_event("cmd", &json!("close"));
+    core.commit();
+    core.host_event("cmd", &json!("manual_restore"));
+    core.commit();
+    assert_eq!(LAST_RESTORE_OK.with(|c| *c.borrow()), Some(true));
+}
+
+#[component]
+fn KeyboardOnlyPolicyDemo() -> impl IntoElement {
+    let open = signal(false);
+    let trigger_ref = element_ref();
+    let container_ref = element_ref();
+
+    let scope = use_focus_scope(
+        open,
+        container_ref,
+        Some(trigger_ref),
+        FocusScopeOptions::new()
+            .auto_focus_first(false)
+            .restore_policy(FocusRestorePolicy::KeyboardOnly),
+    );
+
+    let scope_ev = scope.clone();
+    on_host_event("cmd", move |data| match data.as_str() {
+        Some("open") => open.set(true),
+        Some("dismiss_pointer") => {
+            scope_ev.mark_dismiss_source(FocusDismissSource::Pointer);
+            let ok = scope_ev.restore_focus();
+            LAST_RESTORE_OK.with(|c| *c.borrow_mut() = Some(ok));
+            open.set(false);
+        }
+        Some("dismiss_keyboard") => {
+            scope_ev.mark_dismiss_source(FocusDismissSource::Keyboard);
+            let ok = scope_ev.restore_focus();
+            LAST_RESTORE_OK.with(|c| *c.borrow_mut() = Some(ok));
+            open.set(false);
+        }
+        _ => {}
+    });
+
+    view()
+        .child(view().focusable(true).element_ref(&trigger_ref))
+        .child(view().element_ref(&container_ref))
+}
+
+#[test]
+fn focus_scope_keyboard_only_policy_skips_pointer_dismissal_and_restores_on_keyboard() {
+    LAST_RESTORE_OK.with(|c| *c.borrow_mut() = None);
+
+    let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+    core.mount_root(&Root::new::<KeyboardOnlyPolicyDemo>(|| ()));
+    core.commit().expect("initial commit");
+
+    // Pointer dismissal must skip restore under KeyboardOnly policy.
+    core.host_event("cmd", &json!("open"));
+    core.commit();
+    core.host_event("cmd", &json!("dismiss_pointer"));
+    core.commit();
+    assert_eq!(LAST_RESTORE_OK.with(|c| *c.borrow()), Some(false));
+
+    // Keyboard dismissal must restore focus to mounted trigger.
+    core.host_event("cmd", &json!("open"));
+    core.commit();
+    core.host_event("cmd", &json!("dismiss_keyboard"));
+    core.commit();
+    assert_eq!(LAST_RESTORE_OK.with(|c| *c.borrow()), Some(true));
+}
+
+#[component]
+fn NestedParentFallbackDemo() -> impl IntoElement {
+    let layers = provide_layer_stack();
+    let outer_open = signal(true);
+    let inner_open = signal(false);
+
+    let outer_box = element_ref();
+    let o1_ref = element_ref();
+    let o2_ref = element_ref();
+    layers.register_layer("outer", outer_open, move |_| outer_open.set(false));
+    let outer_scope = use_focus_scope(
+        outer_open,
+        outer_box,
+        None,
+        FocusScopeOptions::new().layer_id("outer"),
+    );
+    outer_scope.register_focusable("o1", o1_ref, false);
+    outer_scope.register_focusable("o2", o2_ref, false);
+    provide_focus_scope(outer_scope.clone());
+
+    let inner_box = element_ref();
+    let i1_ref = element_ref();
+    layers.register_layer("inner", inner_open, move |_| inner_open.set(false));
+    // Inner scope has NO trigger of its own; it captures `outer_scope` from context.
+    let inner_scope = use_focus_scope(
+        inner_open,
+        inner_box,
+        None,
+        FocusScopeOptions::new().layer_id("inner"),
+    );
+    inner_scope.register_focusable("i1", i1_ref, false);
+
+    let outer_ev = outer_scope.clone();
+    let inner_ev = inner_scope.clone();
+    on_host_event("cmd", move |data| match data.as_str() {
+        Some("focus_o2") => outer_ev.mark_focused("o2"),
+        Some("open_inner") => inner_open.set(true),
+        Some("close_inner_and_restore") => {
+            inner_open.set(false);
+            let ok = inner_ev.restore_focus();
+            LAST_RESTORE_OK.with(|c| *c.borrow_mut() = Some(ok));
+            ACTIVE_KEY_SNAP.with(|s| *s.borrow_mut() = outer_ev.active_key());
+        }
+        _ => {}
+    });
+
+    view().child(
+        view()
+            .element_ref(&outer_box)
+            .child(view().focusable(true).element_ref(&o1_ref))
+            .child(view().focusable(true).element_ref(&o2_ref))
+            .child(
+                view()
+                    .element_ref(&inner_box)
+                    .child(view().focusable(true).element_ref(&i1_ref)),
+            ),
+    )
+}
+
+#[test]
+fn focus_scope_nested_overlay_restores_parent_active_item_when_inner_trigger_missing() {
+    LAST_RESTORE_OK.with(|c| *c.borrow_mut() = None);
+    ACTIVE_KEY_SNAP.with(|s| *s.borrow_mut() = None);
+
+    let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+    core.mount_root(&Root::new::<NestedParentFallbackDemo>(|| ()));
+    core.commit().expect("initial commit");
+
+    core.host_event("cmd", &json!("focus_o2"));
+    core.commit();
+    core.host_event("cmd", &json!("open_inner"));
+    core.commit();
+    core.host_event("cmd", &json!("close_inner_and_restore"));
+    core.commit();
+
+    assert_eq!(LAST_RESTORE_OK.with(|c| *c.borrow()), Some(true));
+    assert_eq!(
+        ACTIVE_KEY_SNAP.with(|s| s.borrow().clone()),
+        Some("o2".into())
+    );
+}
+
+#[component]
+fn ItemUnmountAndDisposeDemo() -> impl IntoElement {
+    let show_item_a = signal(true);
+    let show_modal = signal(true);
+    let modal_open = signal(true);
+    let trigger_ref = element_ref();
+    let container_ref = element_ref();
+    let item_b_ref = element_ref();
+
+    let scope_holder: std::rc::Rc<RefCell<Option<nsh_ui_nsh::FocusScopeHandle>>> =
+        std::rc::Rc::new(RefCell::new(None));
+    let scope_holder_ev = std::rc::Rc::clone(&scope_holder);
+
+    on_host_event("cmd", move |data| match data.as_str() {
+        Some("unmount_a") => show_item_a.set(false),
+        Some("read_active") => {
+            let active = scope_holder_ev
+                .borrow()
+                .as_ref()
+                .and_then(|s| s.active_key());
+            ACTIVE_KEY_SNAP.with(|s| *s.borrow_mut() = active);
+        }
+        Some("unmount_modal_while_open") => show_modal.set(false),
+        _ => {}
+    });
+
+    view()
+        .child(view().focusable(true).element_ref(&trigger_ref))
+        .child(when(show_modal, move || {
+            let scope = use_focus_scope(
+                modal_open,
+                container_ref,
+                Some(trigger_ref),
+                FocusScopeOptions::new(),
+            );
+            *scope_holder.borrow_mut() = Some(scope.clone());
+
+            let scope_a = scope.clone();
+            scope.register_focusable("item_b", item_b_ref, false);
+
+            view()
+                .element_ref(&container_ref)
+                .child(when(show_item_a, move || {
+                    let item_a_ref = element_ref();
+                    scope_a.register_focusable("item_a", item_a_ref, false);
+                    scope_a.mark_focused("item_a");
+                    view().focusable(true).element_ref(&item_a_ref)
+                }))
+                .child(view().focusable(true).element_ref(&item_b_ref))
+        }))
+}
+
+#[test]
+fn focus_scope_recovers_when_active_item_unmounts_and_when_scope_disposes_while_open() {
+    ACTIVE_KEY_SNAP.with(|s| *s.borrow_mut() = None);
+
+    let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+    core.mount_root(&Root::new::<ItemUnmountAndDisposeDemo>(|| ()));
+    core.commit().expect("initial commit");
+
+    core.host_event("cmd", &json!("read_active"));
+    core.commit();
+    assert_eq!(
+        ACTIVE_KEY_SNAP.with(|s| s.borrow().clone()),
+        Some("item_a".into())
+    );
+
+    // Unmounting active item_a must automatically recover focus to item_b.
+    core.host_event("cmd", &json!("unmount_a"));
+    core.commit();
+    core.host_event("cmd", &json!("read_active"));
+    core.commit();
+    assert_eq!(
+        ACTIVE_KEY_SNAP.with(|s| s.borrow().clone()),
+        Some("item_b".into())
+    );
+
+    // Unmounting the entire modal while modal_open is still true runs cleanup cleanly.
+    core.host_event("cmd", &json!("unmount_modal_while_open"));
+    core.commit();
+    core.host_event("cmd", &json!("read_active"));
+    core.commit();
+    assert_eq!(ACTIVE_KEY_SNAP.with(|s| s.borrow().clone()), None);
 }

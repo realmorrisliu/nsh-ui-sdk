@@ -62,5 +62,9 @@ export {
   type SlotElementMap,
   type SlotTarget,
 } from "./nsh/parts";
-export { createOrder, type OrderedEntry } from "./nsh/order";
+export {
+  createOrder,
+  type OrderedCollection,
+  type OrderedEntry,
+} from "./nsh/order";
 export { blurRef, focusRef, revealRef } from "./nsh/focus";

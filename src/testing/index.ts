@@ -213,7 +213,11 @@ export function checkRovingFocus(
       passed.push("roving:single-tab-stop");
     }
 
-    const enabled = mounted.filter((m) => !m.item.disabled);
+    const enabled = mounted
+      .map((m, idx) => ({ m, idx, order: m.item.order ?? idx }))
+      .filter(({ m }) => !m.item.disabled)
+      .sort((a, b) => (a.order !== b.order ? a.order - b.order : a.idx - b.idx))
+      .map(({ m }) => m);
     if (enabled.length >= 2 && initial.focusable.length === 1) {
       const activeKey = initial.focusable[0];
       const activeEntry = mounted.find((m) => m.item.value === activeKey)!;

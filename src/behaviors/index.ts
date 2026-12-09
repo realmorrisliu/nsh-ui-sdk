@@ -23,6 +23,8 @@ export {
   createFocusRecovery,
   type FocusRecovery,
   type FocusRecoveryOptions,
+  type FocusRestoreModality,
+  type FocusRestorePolicy,
 } from "./focus-recovery";
 export {
   createLayerStack,

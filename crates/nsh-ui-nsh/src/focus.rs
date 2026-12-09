@@ -1,7 +1,6 @@
-//! Declarative modal/overlay focus management (`FocusScopeHandle`) built on
-//! `nsh-core 0.7.2`'s native `ElementRef::focus_back_origin()` /
-//! `ElementRef::focus_back(from)` primitives, live shadow-tree `watch_order`,
-//! and [`AgentLayerStack`](crate::AgentLayerStack).
+//! First-class modal/overlay focus management (`FocusScopeHandle`) built purely
+//! on public `nsh-core` focus APIs (`ElementRef::node()`, `ElementRef::focus()`),
+//! live shadow-tree `watch_order`, and [`AgentLayerStack`](crate::AgentLayerStack).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -15,14 +14,39 @@ use nsh_core::prelude::{
 
 use crate::use_layer_stack;
 
+/// Controls whether pointer-initiated dismissals restore focus on close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusRestorePolicy {
+    /// Always restore focus on close regardless of dismissal modality (default).
+    #[default]
+    Always,
+    /// Restore focus for keyboard or imperative dismissals, skipping restoration
+    /// when the dismissal was explicitly marked as [`FocusDismissSource::Pointer`].
+    KeyboardOnly,
+}
+
+/// Records the interaction modality that dismissed a focus scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusDismissSource {
+    /// Keyboard dismissal (e.g. Escape key or Enter/Space on a close button).
+    #[default]
+    Keyboard,
+    /// Pointer dismissal (e.g. clicking outside on a backdrop scrim).
+    Pointer,
+    /// Programmatic / imperative dismissal.
+    Imperative,
+}
+
 /// Configuration options for [`use_focus_scope`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FocusScopeOptions {
     /// Trap `Tab` and `Shift+Tab` within registered focusable items while active.
     pub trap: bool,
-    /// Restore keyboard focus via `focus_back_origin()` / `focus_back(container)`
-    /// when `open` transitions from `true` back to `false`.
+    /// Restore focus to the trigger (or fallback / parent scope) when `open`
+    /// transitions from `true` back to `false` or when the scope unmounts while open.
     pub restore_on_close: bool,
+    /// Modality policy governing whether pointer dismissals restore focus.
+    pub restore_policy: FocusRestorePolicy,
     /// Focus `initial_focus` (or the first enabled focusable item) when opened.
     pub auto_focus_first: bool,
     /// Optional layer identifier coordinated with ambient [`AgentLayerStack`].
@@ -36,6 +60,7 @@ impl Default for FocusScopeOptions {
         Self {
             trap: true,
             restore_on_close: true,
+            restore_policy: FocusRestorePolicy::Always,
             auto_focus_first: true,
             layer_id: None,
         }
@@ -54,6 +79,11 @@ impl FocusScopeOptions {
 
     pub fn restore_on_close(mut self, restore: bool) -> Self {
         self.restore_on_close = restore;
+        self
+    }
+
+    pub fn restore_policy(mut self, policy: FocusRestorePolicy) -> Self {
+        self.restore_policy = policy;
         self
     }
 
@@ -83,9 +113,13 @@ impl FocusEntry {
 
 struct FocusScopeInner {
     open: Signal<bool>,
+    #[allow(dead_code)]
     container: ElementRef,
     trigger: Option<ElementRef>,
     initial_focus: Signal<Option<ElementRef>>,
+    fallback_focus: Signal<Option<ElementRef>>,
+    parent_scope: Option<FocusScopeHandle>,
+    dismiss_source: Cell<FocusDismissSource>,
     options: FocusScopeOptions,
     items: Rc<RefCell<Vec<FocusEntry>>>,
     active_key: Signal<Option<String>>,
@@ -95,7 +129,8 @@ struct FocusScopeInner {
 }
 
 /// Handle returned by [`use_focus_scope`] for registering focusable descendants,
-/// inspecting active state, and stepping `Tab` / `Shift+Tab` cycles cleanly.
+/// inspecting active state, stepping `Tab` / `Shift+Tab` cycles, and recovering
+/// focus cleanly on close or unmount.
 #[derive(Clone)]
 pub struct FocusScopeHandle(Rc<FocusScopeInner>);
 
@@ -106,8 +141,27 @@ impl FocusScopeHandle {
         self.0.initial_focus.try_set(Some(node));
     }
 
+    /// Sets a secondary fallback [`ElementRef`] to receive focus on close if the
+    /// primary `trigger` is absent or has unmounted (`trigger.node().is_none()`).
+    pub fn set_fallback_focus(&self, node: ElementRef) {
+        self.0.fallback_focus.try_set(Some(node));
+    }
+
+    /// Records the interaction modality for the upcoming close/unmount transition.
+    ///
+    /// When [`FocusScopeOptions::restore_policy`] is [`FocusRestorePolicy::KeyboardOnly`],
+    /// marking [`FocusDismissSource::Pointer`] suppresses automatic focus restoration
+    /// on close. Resets to [`FocusDismissSource::Keyboard`] after the transition.
+    pub fn mark_dismiss_source(&self, source: FocusDismissSource) {
+        self.0.dismiss_source.set(source);
+    }
+
     /// Registers a focusable child inside this scope for the lifetime of the
     /// current reactive `Owner`, maintaining shadow-tree order via `watch_order`.
+    ///
+    /// If the currently focused item unmounts while the scope is still active,
+    /// focus automatically recovers to the next available enabled item (or
+    /// `fallback_focus` if none remain).
     pub fn register_focusable(
         &self,
         key: impl Into<String>,
@@ -123,7 +177,7 @@ impl FocusScopeHandle {
 
         self.0.items.borrow_mut().push(FocusEntry {
             id,
-            key,
+            key: key.clone(),
             node,
             disabled: disabled_memo,
         });
@@ -132,9 +186,55 @@ impl FocusScopeHandle {
 
         let inner = Rc::downgrade(&self.0);
         cleanup(move || {
-            if let Some(inner) = inner.upgrade() {
-                inner.items.borrow_mut().retain(|item| item.id != id);
-                inner.changed.update(|n| *n += 1);
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            let removed_idx = {
+                let mut list = inner.items.borrow_mut();
+                let pos = list.iter().position(|item| item.id == id);
+                if let Some(idx) = pos {
+                    list.remove(idx);
+                }
+                pos
+            };
+            inner.changed.update(|n| *n += 1);
+
+            let was_active = untracked(|| inner.active_key.try_get())
+                .flatten()
+                .as_deref()
+                == Some(key.as_str());
+            if !was_active {
+                return;
+            }
+
+            let scope = FocusScopeHandle(inner);
+            if !scope.is_active() {
+                scope.0.active_key.try_set(None);
+                return;
+            }
+
+            // Recover focus to the nearest remaining enabled item (at or before
+            // the removed index), or fall back if the scope is now empty.
+            let replacement: Option<(String, ElementRef)> = {
+                let list = scope.0.items.borrow();
+                let start = removed_idx.unwrap_or(0);
+                list.iter()
+                    .skip(start)
+                    .find(|e| !e.is_disabled())
+                    .or_else(|| list.iter().take(start).rev().find(|e| !e.is_disabled()))
+                    .map(|e| (e.key.clone(), e.node))
+            };
+
+            if let Some((next_key, next_node)) = replacement {
+                untracked(|| next_node.focus());
+                scope.0.active_key.try_set(Some(next_key));
+            } else {
+                scope.0.active_key.try_set(None);
+                if let Some(fb) = untracked(|| scope.0.fallback_focus.try_get()).flatten()
+                    && fb.node().is_some()
+                {
+                    untracked(|| fb.focus());
+                }
             }
         });
     }
@@ -146,7 +246,7 @@ impl FocusScopeHandle {
 
     /// Returns the currently tracked focused item key inside this scope.
     pub fn active_key(&self) -> Option<String> {
-        self.0.active_key.get_untracked()
+        untracked(|| self.0.active_key.try_get()).flatten()
     }
 
     /// Returns `true` when `open` is `true` and (if `layer_id` is configured with an
@@ -178,7 +278,7 @@ impl FocusScopeHandle {
             if enabled.is_empty() {
                 None
             } else {
-                let current_key = self.0.active_key.get_untracked();
+                let current_key = self.active_key();
                 let current_idx = current_key
                     .as_deref()
                     .and_then(|cur| enabled.iter().position(|e| e.key == cur));
@@ -209,8 +309,79 @@ impl FocusScopeHandle {
         Some(key)
     }
 
+    /// Re-focuses this scope's remembered `active_key` (if still enabled and mounted)
+    /// or falls back to its first enabled mounted item.
+    ///
+    /// Useful when a nested child overlay closes and control returns to an outer scope.
+    pub fn restore_active_focus(&self) -> bool {
+        let target: Option<(String, ElementRef)> = {
+            let list = self.0.items.borrow();
+            let active = self.active_key();
+            let remembered = active.as_deref().and_then(|cur| {
+                list.iter()
+                    .find(|e| e.key == cur && !e.is_disabled() && e.node.node().is_some())
+            });
+            remembered
+                .or_else(|| {
+                    list.iter()
+                        .find(|e| !e.is_disabled() && e.node.node().is_some())
+                })
+                .map(|e| (e.key.clone(), e.node))
+        };
+
+        if let Some((key, node)) = target {
+            untracked(|| node.focus());
+            self.0.active_key.try_set(Some(key));
+            return true;
+        }
+        false
+    }
+
+    /// Restores focus using public `ElementRef::node()` + `ElementRef::focus()` APIs
+    /// in priority order:
+    /// 1. Primary `trigger` (if provided and still mounted in the shadow tree)
+    /// 2. Secondary `fallback_focus` (if set via [`Self::set_fallback_focus`] and still mounted)
+    /// 3. Ambient parent [`FocusScopeHandle`] (for nested overlays when the child trigger
+    ///    is absent or unmounted and the parent scope is still open/active)
+    ///
+    /// Respects [`FocusScopeOptions::restore_on_close`] and [`FocusScopeOptions::restore_policy`].
+    /// Returns `true` if a mounted target received focus.
+    pub fn restore_focus(&self) -> bool {
+        let dismiss_source = self.0.dismiss_source.replace(FocusDismissSource::Keyboard);
+        if !self.0.options.restore_on_close {
+            return false;
+        }
+        if self.0.options.restore_policy == FocusRestorePolicy::KeyboardOnly
+            && dismiss_source == FocusDismissSource::Pointer
+        {
+            return false;
+        }
+
+        if let Some(tr) = &self.0.trigger
+            && tr.node().is_some()
+        {
+            untracked(|| tr.focus());
+            return true;
+        }
+
+        if let Some(fb) = untracked(|| self.0.fallback_focus.try_get()).flatten()
+            && fb.node().is_some()
+        {
+            untracked(|| fb.focus());
+            return true;
+        }
+
+        if let Some(parent) = &self.0.parent_scope
+            && parent.is_active()
+        {
+            return parent.restore_active_focus();
+        }
+
+        false
+    }
+
     fn focus_initial(&self) {
-        if let Some(initial) = self.0.initial_focus.get_untracked() {
+        if let Some(initial) = untracked(|| self.0.initial_focus.try_get()).flatten() {
             untracked(|| initial.focus());
             return;
         }
@@ -237,12 +408,16 @@ pub fn use_focus_scope_context() -> Option<FocusScopeHandle> {
     use_context::<FocusScopeHandle>()
 }
 
-/// Binds declarative modal focus management (`FocusScopeHandle`) to `open`:
-/// - On open: records `trigger.focus_back_origin()` (for native NSH restoration)
-///   and optionally focuses `initial_focus` or the first enabled child.
+/// Binds declarative modal focus management (`FocusScopeHandle`) to `open` using
+/// public `nsh-core` focus APIs (`ElementRef::node()` / `ElementRef::focus()`):
+/// - On open: resets dismissal modality and optionally focuses `initial_focus`
+///   or the first enabled registered child.
 /// - While open (and top-most in [`AgentLayerStack`](crate::AgentLayerStack) when
-///   `layer_id` is set): traps `Tab` / `Shift+Tab` inside registered focusables.
-/// - On close: calls `trigger.focus_back(container)` to restore focus cleanly.
+///   `layer_id` is set): traps `Tab` / `Shift+Tab` inside registered focusables
+///   and recovers focus if the currently focused child unmounts.
+/// - On close (or reactive `Owner` disposal while still open): restores focus to
+///   `trigger` -> `fallback_focus` -> active parent scope, respecting
+///   [`FocusScopeOptions::restore_policy`].
 pub fn use_focus_scope(
     open: Signal<bool>,
     container: ElementRef,
@@ -253,6 +428,8 @@ pub fn use_focus_scope(
     let changed = signal(0u64);
     let active_key = signal(None::<String>);
     let initial_focus = signal(None::<ElementRef>);
+    let fallback_focus = signal(None::<ElementRef>);
+    let parent_scope = use_focus_scope_context();
 
     let order = {
         let listed = items.clone();
@@ -276,7 +453,6 @@ pub fn use_focus_scope(
     };
 
     let trap = options.trap;
-    let restore = options.restore_on_close;
     let auto_focus = options.auto_focus_first;
 
     let scope = FocusScopeHandle(Rc::new(FocusScopeInner {
@@ -284,6 +460,9 @@ pub fn use_focus_scope(
         container,
         trigger,
         initial_focus,
+        fallback_focus,
+        parent_scope,
+        dismiss_source: Cell::new(FocusDismissSource::Keyboard),
         options,
         items,
         active_key,
@@ -292,25 +471,34 @@ pub fn use_focus_scope(
         _order: order,
     }));
 
-    // Track open transitions: focus_back_origin + initial focus on open; focus_back on close.
+    // Track open transitions: initial focus on open; public focus recovery on close
+    // or reactive Owner disposal while open.
+    let was_open = Rc::new(Cell::new(false));
     {
         let scope = scope.clone();
-        let was_open = Cell::new(false);
+        let was_open = Rc::clone(&was_open);
         effect(move || {
             let is_open = open.get();
             let prev = was_open.replace(is_open);
             if !prev && is_open {
-                if restore && let Some(tr) = &scope.0.trigger {
-                    untracked(|| tr.focus_back_origin());
-                }
+                scope.0.dismiss_source.set(FocusDismissSource::Keyboard);
                 if auto_focus && scope.is_active() {
                     scope.focus_initial();
                 }
             } else if prev && !is_open {
                 scope.0.active_key.try_set(None);
-                if restore && let Some(tr) = &scope.0.trigger {
-                    untracked(|| tr.focus_back(scope.0.container));
-                }
+                let _ = scope.restore_focus();
+            }
+        });
+    }
+
+    {
+        let scope = scope.clone();
+        let was_open = Rc::clone(&was_open);
+        cleanup(move || {
+            if was_open.replace(false) {
+                scope.0.active_key.try_set(None);
+                let _ = scope.restore_focus();
             }
         });
     }

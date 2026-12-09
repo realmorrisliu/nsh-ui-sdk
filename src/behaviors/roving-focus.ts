@@ -29,6 +29,11 @@ export interface RovingFocusOptions<
 export interface RovingFocus<Props extends BaseSlotProps = any> {
   focusable(state: Record<string, any>, part: Part<any, any, Props>): boolean;
   setStop(key: string | null): void;
+  /**
+   * Imperatively updates an item's explicit numeric `order` (for headless callers
+   * that reorder items without updating `part.props.order`).
+   */
+  setOrder(key: string, order: number | undefined): void;
   move(step: "previous" | "next" | "first" | "last", event?: KeyEvent): string | null;
   onKeyDown(part: Part<any, any, Props>, event: KeyEvent): void;
   captureKeys(): readonly string[];
@@ -41,6 +46,14 @@ export interface RovingFocus<Props extends BaseSlotProps = any> {
  * across a collection of items, navigates with arrow keys / Home / End, skips
  * disabled items, calls `ViewRef.focus()` & `reveal()`, and falls back cleanly
  * when the current stop unmounts.
+ *
+ * ### Ordering in TSX (`order` prop)
+ * Items default to mount sequence. Whenever items are dynamically reordered
+ * (e.g. sorting/dragging inside `<Each>`) or conditionally inserted ahead of
+ * existing siblings (`<If>`), pass a finite numeric `order` prop (such as
+ * `order={index}`). `createRovingFocus` reads `part.props.order` and
+ * `part.props.disabled` live on every navigation step so in-place reorders take
+ * effect immediately without remounting `ViewRef`s.
  */
 export function createRovingFocus<
   State extends Record<string, any>,
@@ -52,8 +65,8 @@ export function createRovingFocus<
   const ordered = createOrder<{
     key: string;
     ref: ViewRef;
-    props: Props;
-    order?: number;
+    readonly props: Props;
+    readonly order?: number;
   }>();
 
   const orientation = options.orientation ?? (() => "horizontal");
@@ -186,6 +199,9 @@ export function createRovingFocus<
       return stop === part.key;
     },
     setStop,
+    setOrder(key, order) {
+      ordered.setOrder(key, order);
+    },
     move,
     onKeyDown,
     captureKeys,
@@ -193,11 +209,18 @@ export function createRovingFocus<
       return ordered.items();
     },
     bind(ref, part) {
+      // Read `part.props` and `part.props?.order` dynamically via getters so
+      // in-place prop updates (reorders, dynamic disabled toggles) take effect
+      // without requiring a ViewRef unmount/remount.
       const entry = {
         key: part.key,
         ref,
-        props: part.props,
-        order: part.props?.order,
+        get props() {
+          return part.props;
+        },
+        get order() {
+          return part.props?.order;
+        },
       };
       const unregister = ordered.register(entry);
       if (

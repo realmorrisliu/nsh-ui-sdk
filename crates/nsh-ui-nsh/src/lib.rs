@@ -56,8 +56,8 @@ pub use behaviors::{
     use_selection, use_typeahead,
 };
 pub use focus::{
-    FocusScopeHandle, FocusScopeOptions, provide_focus_scope, use_focus_scope,
-    use_focus_scope_context,
+    FocusDismissSource, FocusRestorePolicy, FocusScopeHandle, FocusScopeOptions,
+    provide_focus_scope, use_focus_scope, use_focus_scope_context,
 };
 #[allow(deprecated)]
 pub use inline::{

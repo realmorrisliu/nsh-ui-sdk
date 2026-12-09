@@ -1,50 +1,89 @@
-# Observed Upstream Gaps in `nsh 0.8.0`
+# Upstream Gaps & `nsh 0.9.0` Readiness
 
-Concrete platform findings gathered while building `nsh-ui-sdk v0.9.0` (`nsh-agent/0.3`) across both TSX (`nshm` / Hardened QuickJS) and native Rust (`nsh-core 0.8.0`), and dogfooding the Rust crates in production desktop apps on macOS (Project M3 `a622dc6`, Slowpage `8e3e638`, and `longbridge/nsh` Discussion #3236).
+Concrete platform findings gathered while building `nsh-ui-sdk v0.9.0` (`nsh-agent/0.3`) across both TSX (`nshm` / Hardened QuickJS) and native Rust (`nsh-core 0.8.0`), dogfooding the Rust crates in production macOS desktop apps (Project M3 `a622dc6`, Slowpage `8e3e638`), and aligning with upstream `longbridge/nsh` maintainers in Discussion #3236 (comment `20227295` by `@huacnlee`).
 
-## TSX vs Rust (`nsh-core 0.8.0`) Summary
+## Upstream Decision Summary (`longbridge/nsh` Discussion #3236)
 
-| Capability | TSX (`nsh` / QuickJS) | Rust (`nsh-core 0.8.0`) | Current SDK Workaround |
+| # | Proposal | Upstream Status (Comment `20227295`) | `nsh-ui-sdk` Plan |
 | --- | --- | --- | --- |
-| Live tree-order tracking (`watch_order`) | Not exposed | **Native** (`nsh_core::element::watch_order`) | TSX falls back to mount order + optional `order` props (`src/nsh/order.ts`); Rust `crates/nsh-ui-nsh/src/roving.rs` uses `watch_order` directly. |
-| Focus-owner introspection & focus restoration | `.focus()` / `.blur()`, `onFocus` / `onBlur`, `onFocusIn` / `onFocusOut`; no sync `isFocused()` / `hasFocusWithin()` | `ElementRef::focus_back` & `focus_back_origin` exist (`#[doc(hidden)]`); `has_focus_within` is `pub(super)` in `core/classes.rs` | `createFocusRecovery` (TSX) and `FocusScopeHandle` (Rust) track focus events explicitly for unmount-time focus recovery. |
-| IME composition state on key events | `KeyEvent` lacks standardized `isComposing` across all IME hosts | Window/input layer handles IME pre-edit separately | `isComposingKeyEvent` guards `isComposing === true \|\| key === "Process" \|\| keyCode === 229` in `typeahead`, `roving-focus`, `combobox`, and `sortable-list`. |
-| `Status` accessibility role | `"summary"` / `"alert"` supported | `AccessibilityRole` in `props.rs` has `Summary` and `Alert`, not `Status` | `StatusParts` (`crates/nsh-ui-nsh/src/parts/status.rs`) maps to `AccessibilityRole::Summary`. |
-| Programmatic `AccessibilityNode` inspection | `nsh-testing` only | Not exposed in-app | `<AgentScope>` / `with_agent_scope`, 10 `use_*_parts` controllers + ambient `use_part` / `use_part_in`, and `register_control`. |
+| 1 | Public `ElementRef::focus_back` / `focus_back_origin` + sync `has_focus_within` / `isFocused` | **Not for now** | Permanent first-class SDK feature using public focus APIs only: `createFocusRecovery` (TSX) and `FocusScopeHandle` (Rust, via `ElementRef::node()` + `ElementRef::focus()`). |
+| 2 | Expose `watch_order` to TSX (`ViewRef[]`) | **Not for now** | Permanent SDK design in TSX: deterministic mount order + explicit `order` props (`src/nsh/order.ts` + `createRovingFocus`). Open an upstream issue only if a concrete app case proves explicit `order` cannot work. |
+| 3 | Standardized `KeyEvent.isComposing` across desktop & mobile hosts | **Approved for `nsh 0.9.0`** ([longbridge/nsh#5104](https://github.com/longbridge/nsh/pull/5104)) | Keep `isComposingKeyEvent` preferring native `event.isComposing` with `key === "Process" \|\| keyCode === 229` fallback. |
+| 4 | `AccessibilityRole::Status` | **Approved for `nsh 0.9.0`** ([longbridge/nsh#5101](https://github.com/longbridge/nsh/pull/5101)) | Upgrade `StatusParts` (`crates/nsh-ui-nsh/src/parts/status.rs`) and TSX `status` primitive from `Summary` / `"summary"` to `Status` / `"status"` once `nsh 0.9.0` ships. |
+
+## TSX vs Rust (`nsh-core 0.8.0`) Capability Matrix
+
+| Capability | TSX (`nsh` / QuickJS) | Rust (`nsh-core 0.8.0`) | `nsh-ui-sdk` Implementation |
+| --- | --- | --- | --- |
+| Focus-owner introspection & focus restoration | `.focus()` / `.blur()`, `onFocus` / `onBlur`, `onFocusIn` / `onFocusOut` | Public `ElementRef::node()`, `ElementRef::focus()`, `ElementRef::blur()` | First-class `createFocusRecovery` (TSX) with fallback chains, modality policy (`always` / `keyboard`), and stale-unmount guards; `FocusScopeHandle` (Rust) with parent-scope fallback, unmounted-trigger fallback, item-unmount recovery, and `FocusRestorePolicy`. |
+| Tree-order tracking for roving focus | Mount order + explicit `order` prop (`src/nsh/order.ts`) | **Native** (`nsh_core::element::watch_order`) | TSX `createOrder` / `createRovingFocus` supports dynamic reorder and conditional insert via explicit `order` props; Rust `crates/nsh-ui-nsh/src/roving.rs` uses `watch_order` directly. |
+| IME composition state on key events | `KeyEvent.isComposing` approved for `nsh 0.9.0` | Window/input layer tracks IME composition internally | `isComposingKeyEvent` (`src/behaviors/typeahead.ts`) checks `isComposing === true` first, with `key === "Process" \|\| keyCode === 229` fallback in `typeahead`, `roving-focus`, `combobox`, and `sortable-list`. |
+| `Status` accessibility role | `"status"` approved for `nsh 0.9.0` (`"summary"` / `"alert"` in `0.8.0`) | `AccessibilityRole::Status` approved for `nsh 0.9.0` (`Summary` / `Alert` in `0.8.0`) | `StatusParts` (`crates/nsh-ui-nsh/src/parts/status.rs`) and TSX `status` primitive map to `Summary` / `"summary"` on `0.8.0` and will switch to `Status` / `"status"` on `0.9.0`. |
+| Programmatic `AccessibilityNode` inspection | `nsh-testing` only | Not exposed in-app | `<AgentScope>` / `with_agent_scope`, headless primitives & Parts controllers, ambient `use_part` / `use_part_in`, and `register_control`. |
 | Conditional subtree retention (`<If>` / reactive disposal) | Unmounts inactive panels | Disposes inactive `Owner` subtrees | `offPage: true` retention + `revealBy` / `use_revealed_scope` (`use_revealed_scope_unit`) with lazy scope flush (`revealed.rs` + `parts_store.rs`). |
 | Nested `<Overlay>` dismissal ordering | Per-overlay `onCancel` / `onPressOutside` | Per-overlay handlers | Shared `LayerStack` in `src/behaviors/popup.ts` and `AgentLayerStack` in `crates/nsh-ui-nsh/src/behaviors.rs`. |
 | Out-of-process `ipc-unix` server transport | No Unix socket listener in Hardened QuickJS | **Native** (`0o600` Unix socket + `IpcServer` / `IpcClient` / `IpcSession` + `fail_closed_confirm_policy` / `dispatch_ipc_request`) | Unified `nsh-agent/0.3` JSON contract + shared `spec/fixtures/*.json` golden vectors across both stacks, plus `nsh-agent-mcp 0.9.0`. |
 
 ---
 
-## Detailed Findings
+## Detailed Findings & Upstream Status
 
-1. **TSX access to `nsh_core::element::watch_order`**
-   - **Rust (`nsh-core 0.8.0`)**: `nsh_core::element::watch_order` is natively available and works cleanly. `crates/nsh-ui-nsh/src/roving.rs` subscribes to `watch_order` directly so `RovingFocus` keeps registered items sorted in live shadow-tree order even across nested groups and dynamic keyed reorders (verified in `crates/nsh-ui-nsh/tests/roving_focus.rs`).
-   - **TSX (`nsh` / QuickJS)**: `watch_order` is not exposed to JS userland, so `nsh-ui-sdk` falls back to mount registration sequence + optional `order` props (`src/nsh/order.ts`). Reordering items inside `<Each>` or dynamically inserting earlier siblings without an explicit `order` prop cannot automatically reflect shadow-tree order.
-   - **Minimal upstream gap**: Expose a lightweight tree-order subscription (mirroring `watch_order`) for `ViewRef[]` in TSX so JS/TSX roving focus reaches parity with Rust.
+1. **Focus recovery (`focus_back` / `focus_back_origin` / `has_focus_within`) — Status: Not for now (SDK-owned permanent feature)**
+   - **Upstream decision**: `@huacnlee` confirmed `focus_back`, `focus_back_origin`, and `has_focus_within` will stay internal to `nsh-core` for now; community SDKs should handle focus recovery with public focus APIs.
+   - **SDK architecture**: Focus recovery is a permanent, first-class feature in `nsh-ui-sdk` with zero reliance on `#[doc(hidden)]` APIs:
+     - **TSX (`src/behaviors/focus-recovery.ts`)**: `createFocusRecovery` tracks per-part focus, supports ordered fallback chains (`fallback` + `fallbacks`) when the original trigger unmounts, guards against stale unmount cleanups and duplicate manual/unmount focus calls, and supports `restoreOn: "always" | "keyboard"` modality semantics.
+     - **Rust (`crates/nsh-ui-nsh/src/focus.rs`)**: `FocusScopeHandle` uses only public `ElementRef::node()` and `ElementRef::focus()` APIs. On close (or `Owner` disposal while open), it respects `FocusRestorePolicy` (`Always` / `KeyboardOnly`), falls back from an unmounted trigger to `fallback_focus` or an active parent `FocusScopeHandle` for nested overlays, and recovers focus if the currently focused item unmounts while the scope is active.
 
-2. **Public `ElementRef::focus_back` / `focus_back_origin` & synchronous focus query (`has_focus_within` / `isFocused`)**
-   - **Verified in `nsh-core 0.8.0`**:
-     - `ElementRef::focus_back` (`element_ref.rs:265`) and `ElementRef::focus_back_origin` (`element_ref.rs:276`) exist and handle pointer vs. keyboard popup focus restoration, but both are `#[doc(hidden)]`.
-     - `has_focus_within` exists internally in `core/classes.rs:715` as `pub(super)`, so neither Rust `ElementRef` nor TSX `ViewRef` exposes a public synchronous focus query at unmount time.
-   - **Current SDK workaround**: `createFocusRecovery` in TSX and `FocusScopeHandle` in Rust maintain explicit focus tracking via `onFocus` / `on_focus_in` hooks.
-   - **Minimal upstream gap**: Un-hide/stabilize `ElementRef::focus_back` & `focus_back_origin`, and expose a synchronous `has_focus_within()` / `isFocused()` check on `ElementRef` and `ViewRef`.
+2. **TSX `watch_order` — Status: Not for now (SDK-owned mount order + explicit `order`)**
+   - **Upstream decision**: `@huacnlee` recommended continuing with mount order + explicit `order` props in TSX, and opening a dedicated upstream issue only if a concrete app case proves explicit `order` cannot work.
+   - **SDK architecture**:
+     - **Rust (`crates/nsh-ui-nsh/src/roving.rs`)**: Continues to subscribe to `nsh_core::element::watch_order` natively.
+     - **TSX (`src/nsh/order.ts`, `src/behaviors/roving-focus.ts`)**: `createOrder` sorts deterministically by explicit numeric `order` (with ordered items sorted before unordered ones, breaking ties by mount sequence) and supports in-place re-registration / dynamic order updates (`setOrder` / re-`register`) as well as conditional inserts so arrow-key / Home / End navigation always matches visual order when callers pass `order={index}`.
 
-3. **Standardized `KeyEvent.isComposing` in TSX**
-   - TSX `KeyEvent` does not yet guarantee a standardized `isComposing` boolean across all IME hosts.
-   - `nsh-ui-sdk v0.9.0` guards `isComposing === true || key === "Process" || keyCode === 229` via `isComposingKeyEvent` in keyboard navigation and typeahead handlers.
-   - **Minimal upstream gap**: Standardize `KeyEvent.isComposing` across TSX IME hosts so CJK composition handling requires no heuristic key checks.
+3. **Standardized `KeyEvent.isComposing` — Status: Approved for `nsh 0.9.0` ([longbridge/nsh#5104](https://github.com/longbridge/nsh/pull/5104))**
+   - **Upstream decision**: Approved as a focused PR matching W3C `KeyboardEvent.isComposing`, exposing existing internal IME composition state consistently across desktop and mobile hosts plus TSX/JS bindings and types.
+   - **SDK handling**: `isComposingKeyEvent` (`src/behaviors/typeahead.ts`) already checks `event.isComposing === true` first and retains `event.key === "Process" || event.keyCode === 229` as a defensive fallback for older hosts and synthetic test events.
 
-4. **Optional `AccessibilityRole::Status`**
-   - In `nsh-core 0.8.0` (`props.rs`), `AccessibilityRole` includes `Summary` and `Alert`, but not `Status`.
-   - `StatusParts` (`crates/nsh-ui-nsh/src/parts/status.rs`) maps read-only status/summary widgets to `AccessibilityRole::Summary`.
-   - **Minimal upstream gap**: Optionally add `AccessibilityRole::Status` (for non-urgent live status regions distinct from `Alert` and `Summary`).
+4. **`AccessibilityRole::Status` — Status: Approved for `nsh 0.9.0` ([longbridge/nsh#5101](https://github.com/longbridge/nsh/pull/5101))**
+   - **Upstream decision**: Approved as a separate focused PR matching ARIA `role="status"` and AccessKit `Role::Status`, mapped across all platforms existing roles cover.
+   - **SDK handling**: Currently `StatusParts` (`crates/nsh-ui-nsh/src/parts/status.rs`) maps to `AccessibilityRole::Summary` and TSX `status` uses `"summary"`. Both will switch to `Status` / `"status"` upon upgrading to `nsh 0.9.0`.
 
-5. **Conditional subtree unmounting (`<If>`) vs. `offPage` agent discovery (solved in SDK)**
-   - Unlike browser DOM `display: none` or `hidden` attributes that keep inactive panels inspectable in the tree, NSH `<If>` unmounts inactive panels (and disposes their reactive `Owner` in Rust).
-   - `nsh-ui-sdk v0.9.0` handles this cleanly in userland via `revealBy` / `offPage: true` retention, `use_revealed_scope` / `use_revealed_scope_unit` (`crates/nsh-ui-nsh/src/revealed.rs`), and automatic lazy scope flushes on `use_part` / `use_part_in` (`crates/nsh-ui-nsh/src/parts_store.rs`).
-
-6. **Nested `<Overlay>` dismissal & out-of-process `ipc-unix` (solved in SDK)**
+5. **Conditional subtree unmounting (`<If>`) & nested `<Overlay>` dismissal (solved in SDK)**
+   - Inactive panel retention uses `revealBy` / `offPage: true`, `use_revealed_scope` / `use_revealed_scope_unit` (`crates/nsh-ui-nsh/src/revealed.rs`), and automatic lazy scope flushes (`crates/nsh-ui-nsh/src/parts_store.rs`).
    - Nested `<Overlay>` dismissal order is coordinated in userland via `LayerStack` / `AgentLayerStack` with `PopupPresence` exit coordination.
-   - Out-of-process `0o600` Unix domain socket NDJSON IPC (`IpcServer`, `IpcClient`, `IpcSession`, `fail_closed_confirm_policy`, `dispatch_ipc_request`) and `nsh-agent-mcp 0.9.0` run cleanly in native Rust while sharing the frozen `spec/agent-protocol.md` (`nsh-agent/0.3`) contract and `spec/fixtures/*.json` golden vectors with Hardened QuickJS TSX apps.
+   - Out-of-process `0o600` Unix domain socket NDJSON IPC and `nsh-agent-mcp 0.9.0` share the frozen `spec/agent-protocol.md` (`nsh-agent/0.3`) contract and `spec/fixtures/*.json` golden vectors with Hardened QuickJS TSX apps.
+
+---
+
+## `nsh 0.9.0` Upgrade & `v1.0.0` Readiness Checklist
+
+Use this checklist when bumping `nsh` / `nsh-core` from `0.8.0` to `0.9.0` and preparing `nsh-ui-sdk v1.0.0`:
+
+### 1. Adopt `AccessibilityRole::Status` (`nsh 0.9.0`)
+- [ ] Bump `nsh-core` in `crates/Cargo.toml` (and `nsh` peer/runtime version in `nsh.json` / `examples/showcase/nsh.json`) to `0.9.0`.
+- [ ] Update `StatusParts::bind_status` in `crates/nsh-ui-nsh/src/parts/status.rs` from `AccessibilityRole::Summary` to `AccessibilityRole::Status`, and update its doc comment and unit tests.
+- [ ] Update the TSX `status` primitive (`src/primitives/status.ts`) from `accessibilityRole: "summary"` / `role: "summary"` to `"status"`, and update its contract tests.
+
+### 2. Verify Native `KeyEvent.isComposing` (`nsh 0.9.0`)
+- [ ] Confirm `nsh` `0.9.0` TypeScript definitions expose `readonly isComposing?: boolean` (or `boolean`) on `KeyEvent`.
+- [ ] In `src/behaviors/typeahead.ts`, keep `isComposingKeyEvent` preferring native `event.isComposing === true` (and if `typeof event.isComposing === "boolean"`, trust it directly while keeping the `key === "Process" || keyCode === 229` fallback when `isComposing` is `undefined` for backward compatibility with older hosts/mocks).
+- [ ] Update `createKeyEvent` in `src/testing/index.ts` if `nsh 0.9.0` makes `isComposing: boolean` required on `KeyEvent`.
+
+### 3. Remove `#[deprecated(since = "0.9.0")]` Legacy `inline.rs` Helpers (Toward `v1.0.0`)
+The following 11 legacy helpers in `crates/nsh-ui-nsh/src/inline.rs` were deprecated in `0.9.0` in favor of modular `use_*_parts` + `use_part` + `use_revealed_scope`:
+- [ ] `use_agent_disclosure_layer` -> `use_dialog_parts` / `use_disclosure_parts`
+- [ ] `use_agent_select` -> `use_select_parts`
+- [ ] `use_agent_tabs` -> `use_tabs_parts`
+- [ ] `use_agent_toggle` -> `use_switch_parts`
+- [ ] `use_agent_text` -> `use_input_parts`
+- [ ] `use_agent_action_ctl` -> `use_button_parts`
+- [ ] `use_agent_combobox_ctl` -> `use_combobox_parts`
+- [ ] `use_agent_list` -> `use_list_parts`
+- [ ] `use_agent_status` -> `use_status_parts`
+- [ ] `use_agent_command_palette` -> `use_dialog_parts` + `use_input_parts` + `use_list_parts` + `use_revealed_scope`
+- [ ] `use_agent_tabs_group` -> `use_tabs_parts`
+- [ ] Remove their re-exports from `crates/nsh-ui-nsh/src/lib.rs`, prune internal-only `Agent*Binding` structs no longer needed by `parts/`, and verify zero deprecation warnings across workspace tests and dogfood apps (`m3-nsh`, `slowpage`).
+
+### 4. Final Verification Gate
+- [ ] Run `cargo test --manifest-path crates/Cargo.toml --all-features` and `cargo clippy --manifest-path crates/Cargo.toml --all-targets --all-features -- -D warnings`.
+- [ ] Run `cd examples/showcase && nsh test`.
