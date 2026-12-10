@@ -41,8 +41,9 @@ function normalizeText(text: string | readonly string[] | undefined): readonly s
  * Read-only headless Status region primitive for live status summaries,
  * progress banners, and semantic Agent Bridge observation (`actions: []`).
  *
- * Uses `role: "summary"` on `nsh 0.8.x`; once `nsh 0.9.0` adds native
- * `AccessibilityRole::Status` (`"status"`), this slot can switch to `"status"`.
+ * Uses `role: "summary"` on `nsh 0.9.0`; once a post-`0.9.0` release
+ * (`v0.9.1` / `v0.10.0`) ships `AccessibilityRole::Status` (`"status"`,
+ * merged in `longbridge/nsh#5101`), this slot can switch to `"status"`.
  */
 export const status = definePrimitive({
   name: "status",
@@ -92,8 +93,8 @@ export const status = definePrimitive({
       bindings: (state, part) => {
         const opts = part.api.internal.options();
         return {
-          // NOTE: Using accessibilityRole "summary" on nsh 0.8.x until
-          // upcoming nsh 0.9.0 ships native AccessibilityRole "status".
+          // NOTE: Using accessibilityRole "summary" on nsh 0.9.0 until a
+          // post-0.9.0 release (v0.9.1 / v0.10.0) ships native "status" (#5101).
           role: "summary",
           accessibilityLabel: opts.accessibilityLabel,
           accessibilityDescription: opts.accessibilityDescription,

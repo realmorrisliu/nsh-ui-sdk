@@ -35,7 +35,7 @@ Project any primitive into typed NSH TSX slot components with `createParts(primi
 | `switchControl` (alias `switch`) | `"switch"` | `root`, `thumb` | `role: "switch"`, `checked` ARIA state, Space/Enter toggle, `setChecked`/`toggle` |
 | `select` | `"select"` | `root`, `trigger`, `value`, `group`, `content`, `option` | Supports both inline `radiogroup` and popup `listbox` (`<Overlay>`), roving focus, typeahead, O(1) `selects`, `closed: true` |
 | `disclosure` | `"disclosure"` | `root`, `trigger`, `content` | Inline collapsible region, `expanded` + `accessibilityControls`, cold-start `offPage`, `reveals: true` |
-| `status` | `"status"` | `root`, `message` | Read-only live status region (`role: "summary"` on `nsh 0.8.x` until `nsh 0.9.0` adds `"status"`), `accessibilityLiveRegion`, `actions: []` |
+| `status` | `"status"` | `root`, `message` | Read-only live status region (`role: "summary"` on `nsh 0.9.0` until a post-`0.9.0` release ships `"status"` from `longbridge/nsh#5101`), `accessibilityLiveRegion`, `actions: []` |
 
 > **Note on `switch`:** Because `switch` is a JavaScript reserved word, prefer `import { switchControl } from "nsh-ui-sdk/primitives"` (or `import { switch as switchPrimitive } from "nsh-ui-sdk/primitives"`). Its primitive and Agent Bridge component name is `"switch"`.
 
@@ -85,11 +85,11 @@ Project any primitive into typed NSH TSX slot components with `createParts(primi
 - Run `cd examples/showcase && nsh check && nsh test` to verify TSX compilation and contract tests.
 - Keep TSX and Rust (`crates/nsh-ui-agent`) implementations aligned against `spec/agent-protocol.md` and the golden JSON vectors in `spec/fixtures/`.
 
-## Rust Crates (`crates/` — Native `nsh-core 0.8.0`)
+## Rust Crates (`crates/` — Native `nsh-core 0.9.0`)
 
-Pure-Rust NSH apps (`nsh-core 0.8.0`) use the isolated workspace at `crates/Cargo.toml` (the repo root stays pure TSX `nshm` with no root `Cargo.toml`):
+Pure-Rust NSH apps (`nsh-core 0.9.0`) use the isolated workspace at `crates/Cargo.toml` (the repo root stays pure TSX `nshm` with no root `Cargo.toml`):
 
 - **`nsh-ui-agent`** (UI-free): `nsh-agent/0.3` wire types, `AgentRegistry`, `ActionContext`, RAII `RegistrationGuard` (`offPage`/`reveals`, ref reclamation, fail-closed HMAC `confirmToken`, synonyms, `observe()`), `ipc-unix` (`0o600` NDJSON Unix socket), and optional `mcp` tool schemas.
 - **`nsh-ui-behaviors`** (UI-free): composable `SelectionModel`, `Typeahead`, `Reorder`, `PopupState`/`LayerStack`, and `UndoStack` state machines.
-- **`nsh-ui-nsh`** (`nsh-core 0.8.0` integration): `use_agent_root`, **10 modular Headless Parts** (`use_tabs_parts`, `use_select_parts`, `use_switch_parts`, `use_dialog_parts`, `use_list_parts`, `use_input_parts`, `use_button_parts`, `use_disclosure_parts`, `use_combobox_parts`, `use_status_parts`), ambient `use_part` / `use_part_in` lookup with lazy scope flushing, and `use_revealed_scope` for declarative `offPage` child mounting.
+- **`nsh-ui-nsh`** (`nsh-core 0.9.0` integration): `use_agent_root`, **10 modular Headless Parts** (`use_tabs_parts`, `use_select_parts`, `use_switch_parts`, `use_dialog_parts`, `use_list_parts`, `use_input_parts`, `use_button_parts`, `use_disclosure_parts`, `use_combobox_parts`, `use_status_parts`), ambient `use_part` / `use_part_in` lookup with lazy scope flushing, and `use_revealed_scope` for declarative `offPage` child mounting.
 - **`nsh-agent-mcp`**: Auto-reconnecting MCP stdio-to-Unix-socket server (`nsh_snapshot`, `nsh_query`, `nsh_act`).

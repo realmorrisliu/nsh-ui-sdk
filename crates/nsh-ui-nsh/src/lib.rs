@@ -1,4 +1,4 @@
-//! Native Shell (`nsh-core 0.8.0`) integration for `nsh-ui-sdk v0.9.0`.
+//! Native Shell (`nsh-core 0.9.0`) integration for `nsh-ui-sdk v0.9.0`.
 //!
 //! This crate connects the UI-agnostic [`nsh_ui_agent`] semantic Agent Bridge
 //! (`nsh-agent/0.3`) and [`nsh_ui_behaviors`] state machines to `nsh-core`'s

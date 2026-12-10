@@ -3,7 +3,7 @@ name = "nsh-ui-nsh"
 version = "0.9.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Native Shell (nsh-core 0.8.0) integration for nsh-ui-sdk v0.9.0: 10 composable Headless Parts, ambient PartsStore/AgentRegistry, lazy use_revealed_scope, and fail-closed confirmToken IPC."
+description = "Native Shell (nsh-core 0.9.0) integration for nsh-ui-sdk v0.9.0: 10 composable Headless Parts, ambient PartsStore/AgentRegistry, lazy use_revealed_scope, and fail-closed confirmToken IPC."
 repository = "https://github.com/realmorrisliu/nsh-ui-sdk"
 
 [features]
@@ -13,8 +13,8 @@ mcp = ["nsh-ui-agent/mcp"]
 base = ["dep:nsh-base"]
 
 [dependencies]
-nsh-base = { version = "0.8.0", optional = true }
-nsh-core = "0.8.0"
+nsh-base = { version = "0.9.0", optional = true }
+nsh-core = "0.9.0"
 nsh-ui-agent = { path = "../nsh-ui-agent", default-features = false }
 nsh-ui-behaviors = { path = "../nsh-ui-behaviors" }
 serde = { version = "1", features = ["derive"] }
