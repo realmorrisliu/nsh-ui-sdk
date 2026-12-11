@@ -79,6 +79,77 @@ pub(super) fn outcome_from_result(res: Result<(), String>) -> ActionOutcome {
     }
 }
 
+/// Subscribes reactive `pending_fn` / `error_fn` providers to emit normalized
+/// `pending` and `error` `ObservedChange` events whenever their backing signals change.
+pub(super) fn attach_status_observers(
+    handle: &Option<AgentControlHandle>,
+    pending_fn: Option<BoolPredicate>,
+    error_fn: Option<StringOptGetter>,
+) {
+    let Some(handle) = handle else {
+        return;
+    };
+    if let Some(pf) = pending_fn {
+        let h = handle.clone();
+        let last: std::cell::Cell<Option<bool>> = std::cell::Cell::new(None);
+        nsh_core::prelude::effect(move || {
+            let next = pf();
+            if let Some(prev) = last.replace(Some(next))
+                && prev != next
+            {
+                let source = nsh_ui_agent::current_change_source()
+                    .unwrap_or(AgentChangeSource::Programmatic);
+                let reason = if source == AgentChangeSource::Agent {
+                    "agent-action"
+                } else {
+                    "status-change"
+                };
+                h.emit_change(
+                    "pending",
+                    Value::Bool(next),
+                    Value::Bool(prev),
+                    reason,
+                    source,
+                );
+            }
+        });
+    }
+    if let Some(ef) = error_fn {
+        let h = handle.clone();
+        let last: std::cell::RefCell<Option<Option<String>>> = std::cell::RefCell::new(None);
+        nsh_core::prelude::effect(move || {
+            let next = ef().filter(|s| !s.is_empty());
+            let prior = {
+                let mut slot = last.borrow_mut();
+                match slot.as_ref() {
+                    None => {
+                        *slot = Some(next);
+                        return;
+                    }
+                    Some(existing) if *existing == next => return,
+                    Some(_) => slot.replace(next.clone()),
+                }
+            };
+            if let Some(prev) = prior {
+                let source = nsh_ui_agent::current_change_source()
+                    .unwrap_or(AgentChangeSource::Programmatic);
+                let reason = if source == AgentChangeSource::Agent {
+                    "agent-action"
+                } else {
+                    "status-change"
+                };
+                h.emit_change(
+                    "error",
+                    next.map(Value::String).unwrap_or(Value::Null),
+                    prev.map(Value::String).unwrap_or(Value::Null),
+                    reason,
+                    source,
+                );
+            }
+        });
+    }
+}
+
 pub(super) fn validate_closed_item(
     items: &[AgentItem],
     candidate: &str,

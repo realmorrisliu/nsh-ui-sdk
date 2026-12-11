@@ -1572,11 +1572,17 @@ fn write_json_line<W: Write>(
     stream.flush()
 }
 
+struct SubscriptionState {
+    active: bool,
+    overflowed: bool,
+}
+
 struct SubscriptionEntry {
     guard: ObserveGuard,
-    /// Synchronizes subscription closure with the observe callback's `try_send`
-    /// so `unobserve` cannot insert a flush barrier ahead of an in-flight enqueue.
-    active: Arc<Mutex<bool>>,
+    /// Synchronizes subscription closure and overflow reporting with the observe callback's
+    /// `try_send` so `unobserve` cannot insert a flush barrier ahead of an in-flight enqueue
+    /// or lose an overflow flag that fired just before unsubscribe.
+    state: Arc<Mutex<SubscriptionState>>,
 }
 
 enum EventWriterItem {
@@ -1780,7 +1786,7 @@ impl<W: Write + Send + 'static> IpcSession<W> {
             && self
                 .subscriptions
                 .values()
-                .any(|entry| *entry.active.lock().unwrap_or_else(|e| e.into_inner()))
+                .any(|entry| entry.state.lock().unwrap_or_else(|e| e.into_inner()).active)
     }
 
     /// Returns the number of active streaming `observe` subscriptions.
@@ -1790,7 +1796,7 @@ impl<W: Write + Send + 'static> IpcSession<W> {
         }
         self.subscriptions
             .values()
-            .filter(|entry| *entry.active.lock().unwrap_or_else(|e| e.into_inner()))
+            .filter(|entry| entry.state.lock().unwrap_or_else(|e| e.into_inner()).active)
             .count()
     }
 
@@ -1845,15 +1851,17 @@ impl<W: Write + Send + 'static> IpcSession<W> {
                         let sub_id = format!("sub-{}", self.next_sub_num);
                         self.next_sub_num += 1;
                         let event_sub_id = sub_id.clone();
-                        let active = Arc::new(Mutex::new(true));
-                        let active_cb = Arc::clone(&active);
+                        let state = Arc::new(Mutex::new(SubscriptionState {
+                            active: true,
+                            overflowed: false,
+                        }));
+                        let state_cb = Arc::clone(&state);
                         let broken_cb = Arc::clone(&self.writer_broken);
                         let dead_subs_cb = Arc::clone(&self.dead_subs);
                         let guard = registry.observe(
                             move |change| {
-                                let mut is_active =
-                                    active_cb.lock().unwrap_or_else(|e| e.into_inner());
-                                if !*is_active || broken_cb.load(Ordering::SeqCst) {
+                                let mut st = state_cb.lock().unwrap_or_else(|e| e.into_inner());
+                                if !st.active || broken_cb.load(Ordering::SeqCst) {
                                     return;
                                 }
                                 let frame = IpcEvent::change(&event_sub_id, change.clone());
@@ -1861,7 +1869,8 @@ impl<W: Write + Send + 'static> IpcSession<W> {
                                     Ok(()) => {}
                                     Err(TrySendError::Full(_))
                                     | Err(TrySendError::Disconnected(_)) => {
-                                        *is_active = false;
+                                        st.active = false;
+                                        st.overflowed = true;
                                         let mut dead =
                                             dead_subs_cb.lock().unwrap_or_else(|e| e.into_inner());
                                         dead.push(event_sub_id.clone());
@@ -1871,7 +1880,7 @@ impl<W: Write + Send + 'static> IpcSession<W> {
                             opts,
                         );
                         self.subscriptions
-                            .insert(sub_id.clone(), SubscriptionEntry { guard, active });
+                            .insert(sub_id.clone(), SubscriptionEntry { guard, state });
                         IpcResponse::ok(req.id.clone(), json!({ "subscriptionId": sub_id }))
                     }
                     Err(err) => IpcResponse::err(
@@ -1893,13 +1902,19 @@ impl<W: Write + Send + 'static> IpcSession<W> {
                 Ok(params) => {
                     if let Some(removed) = self.subscriptions.remove(&params.subscription_id) {
                         drop(removed.guard);
-                        // Synchronize closure with any in-flight listener callback BEFORE
-                        // inserting the flush barrier so no event can enqueue after the barrier.
-                        *removed.active.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                        // Synchronize closure and overflow inspection with any in-flight
+                        // listener callback BEFORE inserting the flush barrier so no event can
+                        // enqueue after the barrier and an overflow racing with `unobserve`
+                        // is never silently swallowed.
+                        let overflowed = {
+                            let mut st = removed.state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.active = false;
+                            st.overflowed
+                        };
                         // Drain queued event frames on the writer thread BEFORE writing the
                         // `unobserve` reply so clients can rely on `unobserve` as a barrier.
-                        // Report `"drained": false` if the writer could not flush within budget.
-                        let drained = self.flush_event_writer_barrier();
+                        // Report `"drained": false` if overflow occurred or flush timed out.
+                        let drained = !overflowed && self.flush_event_writer_barrier();
                         if drained {
                             IpcResponse::ok(req.id.clone(), json!({ "unsubscribed": true }))
                         } else {

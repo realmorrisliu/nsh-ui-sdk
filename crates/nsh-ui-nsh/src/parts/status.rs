@@ -215,6 +215,8 @@ pub fn use_status_parts(config: StatusPartsConfig) -> StatusParts {
     let test_id_bindings = new_test_id_slot();
     let test_id_fn_provider = test_id_provider(&test_id_bindings);
 
+    let pending_obs = config.pending_fn.clone();
+    let error_obs = config.error_fn.clone();
     let handle = with_agent_scope(scope, move || {
         let state_fn = Arc::clone(&config.state_fn);
         let mut desc = ComponentDescriptor::new(config.component)
@@ -248,6 +250,7 @@ pub fn use_status_parts(config: StatusPartsConfig) -> StatusParts {
 
         register_control(desc)
     });
+    attach_status_observers(&handle, pending_obs, error_obs);
 
     let parts = StatusParts {
         id: part_id.clone(),

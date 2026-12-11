@@ -478,17 +478,19 @@ pub fn use_input_parts(config: InputPartsConfig) -> InputParts {
         if let Some(hf) = config.hidden_fn {
             desc = desc.hidden_fn(move || hf());
         }
-        if let Some(pf) = config.pending_fn {
+        if let Some(pf) = config.pending_fn.clone() {
             desc = desc.pending_fn(move || pf());
         }
-        if let Some(ef) = config.error_fn {
+        if let Some(ef) = config.error_fn.clone() {
             desc = desc.error_fn(move || ef());
         }
         for (name, runner) in config.actions {
             desc = desc.action(name, move |args| runner(args));
         }
 
-        register_control(desc)
+        let h = register_control(desc);
+        attach_status_observers(&h, config.pending_fn, config.error_fn);
+        h
     });
 
     let parts = InputParts {

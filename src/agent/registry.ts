@@ -1,5 +1,5 @@
 import type { ChangeDetails, ChangeSource } from "../kernel/details";
-import { currentSource, withSource } from "../kernel/details";
+import { withSource } from "../kernel/details";
 import { sameSlotState, sameValue } from "../kernel/store";
 import type { AgentItem, PrimitiveInstance } from "../kernel/types";
 import { watchEarlier, watchers } from "../kernel/watchers";
@@ -843,8 +843,6 @@ let deliveringToObservers = 0;
 const activeSettleCollectors: Array<{
   collector: ObservedChange[];
   writeToken: number;
-  targetRef: string;
-  inMicrotaskFlush: boolean;
 }> = [];
 let executionTurnTail: Promise<void> = Promise.resolve();
 
@@ -992,28 +990,15 @@ function dispatchObservedChange(change: ObservedChange) {
   // active settle collectors only occur when a handler synchronously starts a nested
   // `actBatch()`. Choosing the collector with the highest `writeToken` always selects
   // the innermost nested invocation regardless of settle-entry push order.
-  const settleCandidate =
+  const settleTarget =
     deliveringToObservers === 0 &&
     !activeBatchCollector &&
-    activeSettleCollectors.length > 0
+    activeSettleCollectors.length > 0 &&
+    change.source === "agent"
       ? activeSettleCollectors.reduce((innermost, candidate) =>
           candidate.writeToken > innermost.writeToken ? candidate : innermost
         )
       : undefined;
-  const attributedMicrotaskSync =
-    Boolean(settleCandidate) &&
-    change.source !== "agent" &&
-    change.reason === "sync" &&
-    currentSource() === undefined &&
-    settleCandidate!.inMicrotaskFlush &&
-    change.ref === settleCandidate!.targetRef;
-  const settleTarget =
-    settleCandidate && (change.source === "agent" || attributedMicrotaskSync)
-      ? settleCandidate
-      : undefined;
-  if (attributedMicrotaskSync) {
-    change = { ...change, source: "agent" };
-  }
   const entry = entriesByRef.get(change.ref);
   if (entry) {
     if (deliveringToObservers > 0) {
@@ -1661,10 +1646,9 @@ function evaluateExpectStep(
   return { ok: true, ref: targetComp.ref, action: step.action };
 }
 
-async function settleTick(onMicrotasksDone?: () => void): Promise<void> {
+async function settleTick(): Promise<void> {
   await Promise.resolve();
   await Promise.resolve();
-  onMicrotasksDone?.();
   if (typeof setTimeout === "function") {
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
   }
@@ -2619,14 +2603,10 @@ async function expandRevealChain(
                 const settleEntry = {
                   collector: batchChanges,
                   writeToken: revealWriteToken,
-                  targetRef: revealer.ref,
-                  inMicrotaskFlush: true,
                 };
                 activeSettleCollectors.push(settleEntry);
                 try {
-                  await settleTick(() => {
-                    settleEntry.inMicrotaskFlush = false;
-                  });
+                  await settleTick();
                 } finally {
                   const idx = activeSettleCollectors.lastIndexOf(settleEntry);
                   if (idx >= 0) activeSettleCollectors.splice(idx, 1);
@@ -3623,6 +3603,11 @@ export function createAgentRegistryApi(): Agent {
     }
 
     const entry = liveEntry!;
+    let expectedAuthRef = authReq.ref;
+    let expectedAuthComponent = authReq.component;
+    let expectedAuthLabel = authReq.label;
+    let expectedAuthSection = authReq.section;
+    let expectedAuthRow = targetRow;
     let expectedAuthAction = authReq.action;
     let expectedAuthArgs = [...authReq.args];
     let expectedAuthConfirm = authReq.confirm;
@@ -3632,7 +3617,7 @@ export function createAgentRegistryApi(): Agent {
       const turnOutcome = await withExecutionTurn(
         async (): Promise<
           | { kind: "result"; result: AgentStepResult }
-          | { kind: "reauth"; req: AgentActionRequest }
+          | { kind: "reauth"; req: AgentActionRequest; row?: string }
         > => {
           // Revalidate mounted/visible/disabled/action/args/closed/approval at the exact start
           // of this execution turn so actions queued behind another settling batch NEVER invoke
@@ -3767,7 +3752,12 @@ export function createAgentRegistryApi(): Agent {
             };
           } else if (
             options.allow &&
-            (turnResolved.action !== expectedAuthAction ||
+            (entry.ref !== expectedAuthRef ||
+              entry.component !== expectedAuthComponent ||
+              readLabel(entry) !== expectedAuthLabel ||
+              entry.scope.section !== expectedAuthSection ||
+              entry.scope.row !== expectedAuthRow ||
+              turnResolved.action !== expectedAuthAction ||
               !deepSameValue(finalArgs, expectedAuthArgs) ||
               entry.scope.confirm !== expectedAuthConfirm)
           ) {
@@ -3798,6 +3788,7 @@ export function createAgentRegistryApi(): Agent {
                 args: [...finalArgs],
                 confirm: entry.scope.confirm,
               },
+              row: entry.scope.row,
             };
           }
 
@@ -3883,22 +3874,13 @@ export function createAgentRegistryApi(): Agent {
 
             if (ok) {
               const settleEntry = batchChanges
-                ? {
-                    collector: batchChanges,
-                    writeToken: myWriteToken,
-                    targetRef: entry.ref,
-                    inMicrotaskFlush: true,
-                  }
+                ? { collector: batchChanges, writeToken: myWriteToken }
                 : undefined;
               if (settleEntry) {
                 activeSettleCollectors.push(settleEntry);
               }
               try {
-                await settleTick(() => {
-                  if (settleEntry) {
-                    settleEntry.inMicrotaskFlush = false;
-                  }
-                });
+                await settleTick();
 
                 // Post-action settle & key-specific verification (with bounded async patience).
                 if (
@@ -4103,6 +4085,11 @@ export function createAgentRegistryApi(): Agent {
           error: "confirmation-denied",
         };
       }
+      expectedAuthRef = turnOutcome.req.ref;
+      expectedAuthComponent = turnOutcome.req.component;
+      expectedAuthLabel = turnOutcome.req.label;
+      expectedAuthSection = turnOutcome.req.section;
+      expectedAuthRow = turnOutcome.row;
       expectedAuthAction = turnOutcome.req.action;
       expectedAuthArgs = [...turnOutcome.req.args];
       expectedAuthConfirm = turnOutcome.req.confirm;
