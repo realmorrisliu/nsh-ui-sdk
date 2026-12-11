@@ -2726,8 +2726,11 @@ impl AgentRegistry {
         }
 
         // Defense-in-depth: re-scrub any captured batch event whose control is secret at batch end
-        // (early-exits with zero registry scans when no changes were captured, e.g. `expect` batches).
+        // (early-exits with zero registry scans when no changes were captured, e.g. `expect` batches),
+        // and drain any deferred observer events queued by nested batches even if an outer step
+        // returned early (e.g. denied/not-found/disabled) before invoking a handler.
         self.scrub_captured_secret_events(&HashSet::new(), 0);
+        self.flush_pending_observer_deliveries(&HashSet::new());
         let (changes, sync_touched) = collector.finish();
 
         let appeared: Vec<String> = {

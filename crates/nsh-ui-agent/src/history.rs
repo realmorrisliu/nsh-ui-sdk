@@ -1030,9 +1030,12 @@ impl AgentHistory {
                 if touched_by_undo_steps.get(&(ref_id.clone(), key.clone())) != Some(&current_val) {
                     continue;
                 }
+                // Always use the freshly validated inverse step against `comp_now` (never
+                // falling back to a stale pre-undo setter whose closed option may have been
+                // removed and could now accidentally match an unrelated option by label).
+                let _ = restore_opt;
                 let restore_step =
-                    resolve_inverse_step(&self.registry, &ref_id, &key, preserved_val, comp_now)
-                        .or(restore_opt);
+                    resolve_inverse_step(&self.registry, &ref_id, &key, preserved_val, comp_now);
                 if let Some(step) = restore_step {
                     repaired_conflict_indices.insert(c_idx);
                     made_progress = true;
