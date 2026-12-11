@@ -54,8 +54,13 @@ fn main() -> ExitCode {
         CliAction::Run {
             socket_path,
             timeout,
+            app_selector,
         } => {
-            let mut bridge = McpBridge::new(BridgeConfig::new(socket_path).with_timeout(timeout));
+            let mut config = BridgeConfig::new(socket_path).with_timeout(timeout);
+            if let Some((app, dir)) = app_selector {
+                config = config.with_app_selector(app, dir);
+            }
+            let mut bridge = McpBridge::new(config);
             let stdin = io::stdin();
             let stdout = io::stdout();
             let mut reader = stdin.lock();

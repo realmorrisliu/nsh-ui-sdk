@@ -2795,7 +2795,7 @@ impl AgentRegistry {
                 }
             }
 
-            if ok && !is_pending && still_mounted {
+            if ok && !is_pending && still_mounted && !is_hidden(&entry) {
                 let was_secret = is_secret(&entry, &before_state);
                 let before_comp = {
                     let mut tmp = serialize_entry(&entry);
@@ -2836,7 +2836,7 @@ impl AgentRegistry {
                     .get(&entry.id)
                     .is_some_and(|e| e.token == entry.token)
             };
-            if mounted {
+            if mounted && !is_hidden(&entry) {
                 let comp = serialize_entry(&entry);
                 if comp.state.is_empty() {
                     None
@@ -2935,6 +2935,7 @@ impl AgentRegistry {
                     id: revealer.id.clone(),
                 };
                 let exec_source = options.source.unwrap_or(ChangeSource::Agent);
+                let rev_before_comp = serialize_entry(&revealer);
                 let reveal_before = self.snapshot_visible_before_invoke();
                 let reveal_change_start = ACTIVE_BATCH_CHANGES
                     .with(|slot| slot.borrow().as_ref().map(|c| c.changes.len()).unwrap_or(0));
@@ -2955,14 +2956,30 @@ impl AgentRegistry {
                     return false;
                 }
                 self.run_settle(options);
-                let rev_was_secret = is_secret(&revealer, &current_state);
-                self.emit_auto_observe_diff(
-                    &revealer,
-                    &current_state,
-                    before_change,
-                    exec_source,
-                    rev_was_secret,
-                );
+                if !is_hidden(&revealer) {
+                    let rev_was_secret = is_secret(&revealer, &current_state);
+                    let _cap = CaptureScopeGuard::enter(self.instance_id());
+                    self.emit_auto_observe_diff(
+                        &revealer,
+                        &current_state,
+                        before_change,
+                        exec_source,
+                        rev_was_secret,
+                    );
+                    let rev_after_raw = read_raw_state(&revealer);
+                    let rev_secret = rev_was_secret || is_secret(&revealer, &rev_after_raw);
+                    let rev_after_comp = serialize_entry(&revealer);
+                    self.append_diff_into_batch(
+                        &revealer,
+                        &current_state,
+                        &rev_before_comp,
+                        &rev_after_raw,
+                        &rev_after_comp,
+                        rev_secret,
+                        reveal_change_start,
+                        exec_source,
+                    );
+                }
             }
         }
         true

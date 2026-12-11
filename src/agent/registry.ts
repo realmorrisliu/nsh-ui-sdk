@@ -1474,7 +1474,9 @@ function finalizeTsxInvokeChanges(
           : key in after.state
             ? after.state[key]
             : null;
-      if (sameValue(rawPrev, rawNext)) continue;
+      const serPrev = key in before.state ? before.state[key] : null;
+      const serNext = key in after.state ? after.state[key] : null;
+      if (sameValue(rawPrev, rawNext) && sameValue(serPrev, serNext)) continue;
       const prevVal = secretEvent
         ? REDACTED
         : key in before.state
@@ -1802,6 +1804,7 @@ interface HostApprovalRecord {
 // and process HMAC key (prevents cross-handle token replay).
 const sharedConsumedConfirmNonces = new Map<string, number>();
 const sharedHostApprovals = new Map<string, HostApprovalRecord>();
+const invocationEpochByRef = new Map<string, number>();
 
 function deepCloneActionRequest(req: AgentActionRequest): {
   cloned: AgentActionRequest;
@@ -2318,6 +2321,8 @@ export function createAgentRegistryApi(): Agent {
       ? snapshotVisibleRedactedStates()
       : undefined;
     const invokeChangeStart = batchChanges ? batchChanges.length : 0;
+    const myInvokeEpoch = (invocationEpochByRef.get(entry.ref) ?? 0) + 1;
+    invocationEpochByRef.set(entry.ref, myInvokeEpoch);
     const mutation = inferStateMutation(
       resolved.action,
       finalArgs,
@@ -2428,14 +2433,17 @@ export function createAgentRegistryApi(): Agent {
         }
       }
 
-      // Reconcile ONLY the target control's settled state (for controlled setters that
-      // apply updates in microtasks or `setTimeout(0)`), never sweeping unrelated controls.
-      if (ok && batchChanges && beforeVisibleStates && entriesById.get(entry.id) === entry) {
+      // Reconcile ONLY the target control's settled state if no overlapping invocation
+      // wrote this same control during our async settle window.
+      if (
+        ok &&
+        batchChanges &&
+        beforeVisibleStates &&
+        invocationEpochByRef.get(entry.ref) === myInvokeEpoch &&
+        entriesById.get(entry.id) === entry
+      ) {
         const beforeTarget = beforeVisibleStates.get(entry.ref);
         if (beforeTarget && !isHidden(entry)) {
-          const singleBefore = new Map<string, VisibleInvokeSnapshot>([
-            [entry.ref, beforeTarget],
-          ]);
           const afterRaw = readRawState(entry);
           const afterSecret = isSecret(entry);
           const afterComp = serializeEntry(entry);
@@ -2472,7 +2480,12 @@ export function createAgentRegistryApi(): Agent {
                 : key in afterState
                   ? afterState[key]
                   : null;
-            if (sameValue(rawPrev, rawNext)) continue;
+            const serPrev =
+              key in beforeTarget.state ? beforeTarget.state[key] : null;
+            const serNext = key in afterState ? afterState[key] : null;
+            if (sameValue(rawPrev, rawNext) && sameValue(serPrev, serNext)) {
+              continue;
+            }
             const prevVal = secretEvent
               ? REDACTED
               : key in beforeTarget.state
@@ -2506,7 +2519,6 @@ export function createAgentRegistryApi(): Agent {
               });
             }
           }
-          void singleBefore;
         }
       }
     }

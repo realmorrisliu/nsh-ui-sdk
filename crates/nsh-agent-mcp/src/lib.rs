@@ -34,6 +34,9 @@ const SUPPORTED_MCP_PROTOCOL: &str = "2025-03-26";
 pub struct BridgeConfig {
     pub socket_path: PathBuf,
     pub timeout: Duration,
+    /// Optional `(app_name, discovery_dir)` retained when `--app` was used (without
+    /// explicit `--socket`) so reconnects can rediscover a restarted app's new PID socket.
+    pub app_selector: Option<(String, PathBuf)>,
 }
 
 impl BridgeConfig {
@@ -41,11 +44,21 @@ impl BridgeConfig {
         Self {
             socket_path: socket_path.into(),
             timeout: DEFAULT_TIMEOUT,
+            app_selector: None,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    pub fn with_app_selector(
+        mut self,
+        app: impl Into<String>,
+        discovery_dir: impl Into<PathBuf>,
+    ) -> Self {
+        self.app_selector = Some((app.into(), discovery_dir.into()));
         self
     }
 }
@@ -187,6 +200,7 @@ pub enum CliAction {
     Run {
         socket_path: PathBuf,
         timeout: Duration,
+        app_selector: Option<(String, PathBuf)>,
     },
     List {
         discovery_dir: PathBuf,
@@ -272,9 +286,18 @@ where
     }
 
     let socket_path = resolve_socket_path_in(socket.as_deref(), app.as_deref(), &discovery_dir)?;
+    let app_selector = if socket.as_deref().map(str::trim).is_none_or(str::is_empty) {
+        app.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|a| (a.to_string(), discovery_dir))
+    } else {
+        None
+    };
     Ok(CliAction::Run {
         socket_path,
         timeout: Duration::from_millis(timeout_ms),
+        app_selector,
     })
 }
 
@@ -294,8 +317,19 @@ impl McpBridge {
         }
     }
 
+    /// If `--app` selector is configured, rediscovers the app's current live socket
+    /// (supporting PID-based socket path changes across app restarts).
+    fn refresh_socket_path_if_app_selected(&mut self) {
+        if let Some((ref app, ref dir)) = self.config.app_selector
+            && let Ok(updated) = resolve_socket_path_in(None, Some(app), dir)
+        {
+            self.config.socket_path = updated;
+        }
+    }
+
     /// Sends one `nsh-agent/0.3` request to the Unix domain socket, transparently
-    /// reconnecting once if an existing connection was closed by an app restart.
+    /// reconnecting once (and rediscovering PID-based sockets when `--app` was used)
+    /// if an existing connection was closed by an app restart.
     fn call_ipc(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let req_id = IpcId::Number(self.next_ipc_id);
         self.next_ipc_id = self.next_ipc_id.saturating_add(1);
@@ -303,13 +337,26 @@ impl McpBridge {
 
         let had_existing = self.client.is_some();
         if self.client.is_none() {
-            let client = IpcClient::connect(&self.config.socket_path, self.config.timeout)
-                .map_err(|err| {
-                    format!(
+            let client = match IpcClient::connect(&self.config.socket_path, self.config.timeout) {
+                Ok(c) => c,
+                Err(_) if self.config.app_selector.is_some() => {
+                    self.refresh_socket_path_if_app_selected();
+                    IpcClient::connect(&self.config.socket_path, self.config.timeout).map_err(
+                        |err| {
+                            format!(
+                                "Failed to connect to NSH agent socket `{}`: {err}",
+                                self.config.socket_path.display()
+                            )
+                        },
+                    )?
+                }
+                Err(err) => {
+                    return Err(format!(
                         "Failed to connect to NSH agent socket `{}`: {err}",
                         self.config.socket_path.display()
-                    )
-                })?;
+                    ));
+                }
+            };
             self.client = Some(client);
         }
 
@@ -321,8 +368,9 @@ impl McpBridge {
         let resp = match first_attempt {
             Ok(r) => r,
             Err(first_err) if had_existing => {
-                // Target app likely restarted; drop stale socket handle and reconnect once.
+                // Target app likely restarted (possibly with a new PID socket); rediscover and reconnect once.
                 self.client = None;
+                self.refresh_socket_path_if_app_selected();
                 let mut fresh = IpcClient::connect(&self.config.socket_path, self.config.timeout)
                     .map_err(|conn_err| {
                     format!(
@@ -457,6 +505,30 @@ impl McpBridge {
         // (including socket connect) so slow/saturated servers cannot exceed `timeoutMs`.
         let mut wait_client = match IpcClient::connect_until(&self.config.socket_path, deadline) {
             Ok(client) => client,
+            Err(_) if self.config.app_selector.is_some() => {
+                self.refresh_socket_path_if_app_selected();
+                match IpcClient::connect_until(&self.config.socket_path, deadline) {
+                    Ok(client) => client,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        return Ok(json!({
+                            "matched": false,
+                            "timedOut": true,
+                            "changes": []
+                        }));
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "Failed to connect to NSH agent socket `{}`: {err}",
+                            self.config.socket_path.display()
+                        ));
+                    }
+                }
+            }
             Err(err)
                 if matches!(
                     err.kind(),

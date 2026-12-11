@@ -241,20 +241,26 @@ impl AgentHistory {
                 .collect();
 
         let mut planned: Vec<(String, String, Value, AgentStep)> = Vec::new();
+        // Conflicted keys whose live user-edited values must be protected if a cascading
+        // inverse setter clobbers them during undo.
+        let mut protected_conflicts: Vec<(String, String, Value, Option<AgentStep>)> = Vec::new();
         let mut skipped = 0usize;
         let mut conflicts = 0usize;
         for (ref_id, key, prev, expected_current, broken_chain) in earliest_prev {
-            if broken_chain {
-                conflicts += 1;
-                continue;
-            }
             let Some(comp) = live_by_ref.get(ref_id.as_str()) else {
-                skipped += 1;
+                if broken_chain {
+                    conflicts += 1;
+                } else {
+                    skipped += 1;
+                }
                 continue;
             };
             let current_val = comp.state.get(&key).cloned().unwrap_or(Value::Null);
-            if current_val != expected_current {
+            if broken_chain || current_val != expected_current {
                 conflicts += 1;
+                let restore_user_step =
+                    resolve_inverse_step(&ref_id, &key, current_val.clone(), &comp.actions);
+                protected_conflicts.push((ref_id, key, current_val, restore_user_step));
                 continue;
             }
             let Some(step) = resolve_inverse_step(&ref_id, &key, prev.clone(), &comp.actions)
@@ -345,25 +351,64 @@ impl AgentHistory {
                 .collect()
         };
 
+        let find_clobbered_conflicts = || -> Vec<usize> {
+            let after_snap = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
+                include_off_page: Some(true),
+                limit: Some(0),
+                ..Default::default()
+            });
+            let after_by_ref: HashMap<&str, &crate::types::AgentComponent> =
+                after_snap.iter().map(|c| (c.r#ref.as_str(), c)).collect();
+            protected_conflicts
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, (ref_id, key, preserved_val, _))| {
+                    let current = after_by_ref
+                        .get(ref_id.as_str())
+                        .and_then(|c| c.state.get(key))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    if &current != preserved_val {
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
         let clobbered = find_unrestored();
-        if !clobbered.is_empty() && clobbered.len() < planned.len() {
-            let retry_steps: Vec<AgentStep> = clobbered
+        let clobbered_conflicts = find_clobbered_conflicts();
+        if (!clobbered.is_empty() && clobbered.len() < planned.len())
+            || !clobbered_conflicts.is_empty()
+        {
+            let mut retry_steps: Vec<AgentStep> = clobbered
                 .iter()
                 .map(|&idx| planned[idx].3.clone())
                 .collect();
-            let retry_res = run_undo_steps(&retry_steps);
-            for (pos, &orig_idx) in clobbered.iter().enumerate() {
-                if let Some(r) = retry_res.results.get(pos)
-                    && orig_idx < act_res.results.len()
-                {
-                    act_res.results[orig_idx] = r.clone();
+            for &c_idx in &clobbered_conflicts {
+                if let Some(ref restore_step) = protected_conflicts[c_idx].3 {
+                    retry_steps.push(restore_step.clone());
+                }
+            }
+            if !retry_steps.is_empty() {
+                let retry_res = run_undo_steps(&retry_steps);
+                for (pos, &orig_idx) in clobbered.iter().enumerate() {
+                    if let Some(r) = retry_res.results.get(pos)
+                        && orig_idx < act_res.results.len()
+                    {
+                        act_res.results[orig_idx] = r.clone();
+                    }
                 }
             }
         }
 
         let still_unrestored = find_unrestored();
+        let still_clobbered_conflicts = find_clobbered_conflicts();
         let applied = planned.len().saturating_sub(still_unrestored.len());
-        let ok = act_res.results.iter().all(|r| r.ok) && still_unrestored.is_empty();
+        let ok = act_res.results.iter().all(|r| r.ok)
+            && still_unrestored.is_empty()
+            && still_clobbered_conflicts.is_empty();
         Some(UndoBatchResult {
             ok,
             applied,
