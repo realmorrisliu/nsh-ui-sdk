@@ -378,6 +378,12 @@ impl AgentHistory {
                 .collect()
         };
 
+        let undo_touched_pairs: HashSet<(String, String)> = act_res
+            .changes
+            .iter()
+            .map(|c| (c.r#ref.clone(), c.key.clone()))
+            .collect();
+
         let find_clobbered_conflicts = || -> Vec<usize> {
             let after_snap = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
                 include_off_page: Some(true),
@@ -390,6 +396,11 @@ impl AgentHistory {
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, (ref_id, key, preserved_val, _))| {
+                    // Only restore keys actually touched by our inverse undo batch — never
+                    // overwrite unrelated user edits made concurrently while undo settled.
+                    if !undo_touched_pairs.contains(&(ref_id.clone(), key.clone())) {
+                        return None;
+                    }
                     let current = after_by_ref
                         .get(ref_id.as_str())
                         .and_then(|c| c.state.get(key))

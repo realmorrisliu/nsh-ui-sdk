@@ -772,6 +772,7 @@ struct RegistryInner {
     next_settle_id: u64,
     commit_seq: u64,
     change_seq: u64,
+    next_invoke_gen: u64,
     live_order: Vec<String>,
     entries_by_ref: HashMap<String, Arc<LiveEntry>>,
     entries_by_id: HashMap<String, Arc<LiveEntry>>,
@@ -781,6 +782,7 @@ struct RegistryInner {
     last_commit_by_id: HashMap<String, u64>,
     last_change_by_id: HashMap<String, u64>,
     last_external_change_by_id: HashMap<String, u64>,
+    invocation_gen_by_id: HashMap<String, u64>,
     settle_hook: Option<SettleHook>,
     settle_listeners: Vec<(u64, SettleHook)>,
     two_phase_confirm: bool,
@@ -806,6 +808,7 @@ impl RegistryInner {
             next_settle_id: 1,
             commit_seq: 0,
             change_seq: 0,
+            next_invoke_gen: 0,
             live_order: Vec::new(),
             entries_by_ref: HashMap::new(),
             entries_by_id: HashMap::new(),
@@ -815,6 +818,7 @@ impl RegistryInner {
             last_commit_by_id: HashMap::new(),
             last_change_by_id: HashMap::new(),
             last_external_change_by_id: HashMap::new(),
+            invocation_gen_by_id: HashMap::new(),
             settle_hook: None,
             settle_listeners: Vec::new(),
             two_phase_confirm: false,
@@ -1442,6 +1446,7 @@ impl AgentRegistry {
             inner.last_commit_by_id.remove(id);
             inner.last_change_by_id.remove(id);
             inner.last_external_change_by_id.remove(id);
+            inner.invocation_gen_by_id.remove(id);
 
             (
                 entry,
@@ -2693,8 +2698,13 @@ impl AgentRegistry {
         let before_state = read_raw_state(&entry);
         let before_comp = serialize_entry(&entry);
         let before_version = entry.version.as_ref().map(|f| f());
-        let (before_commit, before_change, before_ext_change) = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (before_commit, before_change, before_ext_change, my_invoke_gen) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.next_invoke_gen = inner.next_invoke_gen.saturating_add(1);
+            let invoke_gen = inner.next_invoke_gen;
+            inner
+                .invocation_gen_by_id
+                .insert(entry.id.clone(), invoke_gen);
             (
                 inner.last_commit_by_id.get(&entry.id).copied().unwrap_or(0),
                 inner.last_change_by_id.get(&entry.id).copied().unwrap_or(0),
@@ -2703,6 +2713,7 @@ impl AgentRegistry {
                     .get(&entry.id)
                     .copied()
                     .unwrap_or(0),
+                invoke_gen,
             )
         };
 
@@ -2780,7 +2791,7 @@ impl AgentRegistry {
         if ok {
             self.run_settle(options);
 
-            let (still_mounted, after_commit, after_change, after_ext_change) = {
+            let (still_mounted, after_commit, after_change, after_ext_change, cur_invoke_gen) = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let mounted = inner
                     .entries_by_id
@@ -2793,7 +2804,12 @@ impl AgentRegistry {
                     .get(&entry.id)
                     .copied()
                     .unwrap_or(0);
-                (mounted, commit, change, ext)
+                let inv_gen = inner
+                    .invocation_gen_by_id
+                    .get(&entry.id)
+                    .copied()
+                    .unwrap_or(0);
+                (mounted, commit, change, ext, inv_gen)
             };
 
             if !is_pending && mutation.verifiable && !mutation.is_idempotent && still_mounted {
@@ -2822,6 +2838,7 @@ impl AgentRegistry {
                 && !is_pending
                 && still_mounted
                 && !is_hidden(&entry)
+                && cur_invoke_gen == my_invoke_gen
                 && after_ext_change == before_ext_change
             {
                 let was_secret = is_secret(&entry, &before_state);

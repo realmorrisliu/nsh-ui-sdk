@@ -2576,28 +2576,44 @@ export function createAgentRegistryApi(): Agent {
             const serPrev =
               key in beforeTarget.state ? beforeTarget.state[key] : null;
             const serNext = key in afterState ? afterState[key] : null;
-            if (sameValue(rawPrev, rawNext) && sameValue(serPrev, serNext)) {
-              continue;
-            }
-            const prevVal = secretEvent
-              ? REDACTED
-              : key in beforeTarget.state
-                ? beforeTarget.state[key]
-                : rawPrev;
             const nextVal = secretEvent
               ? REDACTED
               : key in afterState
                 ? afterState[key]
                 : rawNext;
-            const alreadyCaptured = batchChanges
-              .slice(invokeChangeStart)
-              .some(
-                (c) =>
-                  c.ref === entry.ref &&
-                  c.key === key &&
-                  sameValue(c.value, nextVal)
-              );
-            if (!alreadyCaptured) {
+            let lastReported: ObservedChange | undefined;
+            for (let i = batchChanges.length - 1; i >= invokeChangeStart; i--) {
+              const c = batchChanges[i];
+              if (c.ref === entry.ref && c.key === key) {
+                lastReported = c;
+                break;
+              }
+            }
+            if (lastReported) {
+              if (sameValue(lastReported.value, nextVal)) {
+                continue;
+              }
+              batchChanges.push({
+                ref: entry.ref,
+                component: afterComp.component,
+                id: entry.id,
+                ...(afterComp.label ? { label: afterComp.label } : {}),
+                ...(afterComp.section ? { section: afterComp.section } : {}),
+                key,
+                value: nextVal,
+                previous: secretEvent ? REDACTED : lastReported.value,
+                reason: "agent-action",
+                source: "agent",
+              });
+            } else {
+              if (sameValue(rawPrev, rawNext) && sameValue(serPrev, serNext)) {
+                continue;
+              }
+              const prevVal = secretEvent
+                ? REDACTED
+                : key in beforeTarget.state
+                  ? beforeTarget.state[key]
+                  : rawPrev;
               batchChanges.push({
                 ref: entry.ref,
                 component: afterComp.component,

@@ -64,6 +64,23 @@ impl BridgeConfig {
     }
 }
 
+fn normalize_app_slug(app: &str) -> String {
+    app.trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn app_name_matches_discovered(discovered_app: &str, expected_app: &str) -> bool {
+    discovered_app.eq_ignore_ascii_case(expected_app)
+        || discovered_app.eq_ignore_ascii_case(&normalize_app_slug(expected_app))
+}
 /// Discovers live `nsh-agent/0.3` sockets in `dir` by sending a short-timeout `ping` probe.
 pub fn list_live_sockets_in(dir: &Path) -> Vec<DiscoveredSocket> {
     discover_sockets_in(dir, DISCOVERY_PROBE_TIMEOUT)
@@ -104,7 +121,7 @@ fn resolve_socket_path_bounded(
             .filter(|s| {
                 s.app
                     .as_deref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(trimmed))
+                    .is_some_and(|a| app_name_matches_discovered(a, trimmed))
             })
             .collect();
         return match matches.as_slice() {
@@ -373,7 +390,7 @@ impl McpBridge {
                 }
                 _ => stem,
             };
-            if inferred.eq_ignore_ascii_case(expected_app) {
+            if app_name_matches_discovered(inferred, expected_app) {
                 return Ok(true);
             }
         }
@@ -1136,10 +1153,11 @@ fn matches_change_target(change: &nsh_ui_agent::ObservedChange, raw_target: &str
             return label_ok && sec_ok;
         }
     }
+    let target_lower = raw_target.trim().to_lowercase();
     change
         .label
         .as_deref()
-        .is_some_and(|l| l.trim().eq_ignore_ascii_case(raw_target.trim()))
+        .is_some_and(|l| l.trim().to_lowercase() == target_lower)
 }
 
 fn jsonrpc_ok(id: Value, result: Value) -> Value {

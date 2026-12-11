@@ -1708,9 +1708,15 @@ impl IpcClient {
     }
 
     /// Sends `req` and waits for the matching [`IpcResponse`], enforcing an absolute
-    /// `deadline` across socket writes and every individual read chunk/frame.
+    /// `deadline` across socket writes and every individual read chunk/frame, and restoring
+    /// the client's original read/write timeouts on exit.
     pub fn send_until(&mut self, req: &IpcRequest, deadline: Instant) -> io::Result<IpcResponse> {
-        self.send_inner(req, Some(deadline))
+        let orig_read = self.reader.get_ref().read_timeout().ok().flatten();
+        let orig_write = self.writer.write_timeout().ok().flatten();
+        let res = self.send_inner(req, Some(deadline));
+        let _ = self.reader.get_ref().set_read_timeout(orig_read);
+        let _ = self.writer.set_write_timeout(orig_write);
+        res
     }
 
     fn send_inner(
@@ -1803,9 +1809,13 @@ impl IpcClient {
     }
 
     /// Reads the next streaming [`IpcEvent`] frame bounded by an absolute `deadline`,
-    /// preserving any partial frame bytes if the read times out mid-frame.
+    /// preserving any partial frame bytes if the read times out mid-frame and restoring
+    /// the client's original read timeout on exit.
     pub fn read_event_until(&mut self, deadline: Instant) -> io::Result<IpcEvent> {
-        self.read_event_inner(Some(deadline))
+        let orig_read = self.reader.get_ref().read_timeout().ok().flatten();
+        let res = self.read_event_inner(Some(deadline));
+        let _ = self.reader.get_ref().set_read_timeout(orig_read);
+        res
     }
 
     fn read_event_inner(&mut self, deadline: Option<Instant>) -> io::Result<IpcEvent> {
