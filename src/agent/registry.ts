@@ -1442,8 +1442,10 @@ function scrubTsxBatchSecrets(
   preSecretRefs?: ReadonlySet<string>
 ): void {
   const secretRefs = new Set<string>(preSecretRefs ?? []);
+  // Check secrecy regardless of current visibility so a control that becomes BOTH
+  // masked AND hidden mid-step still has already-captured batch events scrubbed.
   for (const entry of entriesByRef.values()) {
-    if (!isHidden(entry) && isSecret(entry)) {
+    if (isSecret(entry)) {
       secretRefs.add(entry.ref);
     }
   }
@@ -1499,11 +1501,13 @@ function finalizeTsxInvokeChanges(
             : null;
       const serPrev = key in before.state ? before.state[key] : null;
       const serNext = key in after.state ? after.state[key] : null;
+      const normRawPrev = rawPrev === undefined ? null : rawPrev;
+      const normRawNext = rawNext === undefined ? null : rawNext;
       const nextVal = secretEvent
         ? REDACTED
         : key in after.state
-          ? after.state[key]
-          : rawNext;
+          ? (after.state[key] === undefined ? null : after.state[key])
+          : normRawNext;
       let lastReported: ObservedChange | undefined;
       for (let i = batchChanges.length - 1; i >= invokeChangeStart; i--) {
         const c = batchChanges[i];
@@ -1523,18 +1527,18 @@ function finalizeTsxInvokeChanges(
           ...(after.comp.section ? { section: after.comp.section } : {}),
           key,
           value: nextVal,
-          previous: secretEvent ? REDACTED : lastReported.value,
+          previous: secretEvent ? REDACTED : (lastReported.value === undefined ? null : lastReported.value),
           reason: "agent-action",
           source: "agent",
         });
       } else {
-        if (sameValue(rawPrev, rawNext) && sameValue(serPrev, serNext)) continue;
+        if (sameValue(normRawPrev, normRawNext) && sameValue(serPrev, serNext)) continue;
         entryMutated = true;
         const prevVal = secretEvent
           ? REDACTED
           : key in before.state
-            ? before.state[key]
-            : rawPrev;
+            ? (before.state[key] === undefined ? null : before.state[key])
+            : normRawPrev;
         batchChanges.push({
           ref,
           component: after.comp.component,
@@ -2610,11 +2614,13 @@ export function createAgentRegistryApi(): Agent {
             const serPrev =
               key in beforeTarget.state ? beforeTarget.state[key] : null;
             const serNext = key in afterState ? afterState[key] : null;
+            const normRawPrev = rawPrev === undefined ? null : rawPrev;
+            const normRawNext = rawNext === undefined ? null : rawNext;
             const nextVal = secretEvent
               ? REDACTED
               : key in afterState
-                ? afterState[key]
-                : rawNext;
+                ? (afterState[key] === undefined ? null : afterState[key])
+                : normRawNext;
             let lastReported: ObservedChange | undefined;
             for (let i = batchChanges.length - 1; i >= invokeChangeStart; i--) {
               const c = batchChanges[i];
@@ -2635,19 +2641,19 @@ export function createAgentRegistryApi(): Agent {
                 ...(afterComp.section ? { section: afterComp.section } : {}),
                 key,
                 value: nextVal,
-                previous: secretEvent ? REDACTED : lastReported.value,
+                previous: secretEvent ? REDACTED : (lastReported.value === undefined ? null : lastReported.value),
                 reason: "agent-action",
                 source: "agent",
               });
             } else {
-              if (sameValue(rawPrev, rawNext) && sameValue(serPrev, serNext)) {
+              if (sameValue(normRawPrev, normRawNext) && sameValue(serPrev, serNext)) {
                 continue;
               }
               const prevVal = secretEvent
                 ? REDACTED
                 : key in beforeTarget.state
-                  ? beforeTarget.state[key]
-                  : rawPrev;
+                  ? (beforeTarget.state[key] === undefined ? null : beforeTarget.state[key])
+                  : normRawPrev;
               batchChanges.push({
                 ref: entry.ref,
                 component: afterComp.component,

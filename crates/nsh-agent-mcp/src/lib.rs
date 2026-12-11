@@ -424,10 +424,26 @@ impl McpBridge {
         };
 
         // Fast path: cached path still connects AND `ping` confirms compatible identity.
-        if let Ok(mut client) =
-            connect_once(&self.config.socket_path, self.config.timeout, deadline)
-            && Self::verify_connected_app(&mut client, &self.config.socket_path, &app, deadline)
-                .unwrap_or(false)
+        // Cap the cached-path probe to at most half the remaining deadline (<= 200ms)
+        // so a hung cached socket still leaves budget for rediscovering a healthy replacement.
+        let cached_deadline = deadline.map(|dl| {
+            let rem = dl.saturating_duration_since(Instant::now());
+            let probe_cap = (rem / 2)
+                .min(Duration::from_millis(200))
+                .max(Duration::from_millis(1));
+            Instant::now() + probe_cap
+        });
+        if let Ok(mut client) = connect_once(
+            &self.config.socket_path,
+            self.config.timeout,
+            cached_deadline,
+        ) && Self::verify_connected_app(
+            &mut client,
+            &self.config.socket_path,
+            &app,
+            cached_deadline,
+        )
+        .unwrap_or(false)
         {
             return Ok(client);
         }

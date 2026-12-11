@@ -263,7 +263,7 @@ When `step.action` is already present in the component's native `actions` list, 
 
 ### 2.9 `act()` Execution & Post-Action Settle Pipeline
 
-Steps in `act(steps, options)` execute **sequentially** in array order and **fail-fast by default** (stopping at the first failed step and setting `stoppedAt` unless `continueOnError: true` is set; batch results also report `appeared: string[]` for newly mounted refs and `changes?: ObservedChange[]` for visible, secret-redacted state transitions triggered during the batch — including cascading sibling changes). Each step follows this pipeline:
+Steps in `act(steps, options)` execute **sequentially** in array order and **fail-fast by default** (stopping at the first failed step and setting `stoppedAt` unless `continueOnError: true` is set; batch results also report `appeared: string[]` for newly mounted refs and `changes?: ObservedChange[]` for visible, secret-redacted state transitions triggered during the batch — capturing reconciled target updates plus any cascading sibling transitions emitted via `emit_change` / reactive signals or synchronous TSX state updates). Each step follows this pipeline:
 
 1. **Resolve target:** Exact `ref` → `"Section > Label"` path → case-insensitive trimmed `label` → exact instance `id` fallback (with optional `row` filter; live first, then `offPage`). Missing or `hidden` → `"not-found"`; multiple matches → `"ambiguous"`. If `step.action === "expect"`, evaluate assertions against the serialized redacted target state and return without mutating state.
 2. **Disabled check:** If disabled → `"disabled"`.

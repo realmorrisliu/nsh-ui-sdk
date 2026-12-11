@@ -3033,7 +3033,6 @@ impl AgentRegistry {
         };
         live_entries
             .into_iter()
-            .filter(|e| !is_hidden(e))
             .filter_map(|e| {
                 let raw = read_raw_state(&e);
                 if is_secret(&e, &raw) {
@@ -3055,12 +3054,12 @@ impl AgentRegistry {
             inner.snapshot_live_entries()
         };
         let mut secret_refs = secret_refs_before.clone();
+        // Check secrecy regardless of current visibility so a control that becomes BOTH
+        // masked AND hidden mid-step still has already-captured batch events scrubbed.
         for e in live_entries {
-            if !is_hidden(&e) {
-                let raw = read_raw_state(&e);
-                if is_secret(&e, &raw) {
-                    secret_refs.insert(e.r#ref.clone());
-                }
+            let raw = read_raw_state(&e);
+            if is_secret(&e, &raw) {
+                secret_refs.insert(e.r#ref.clone());
             }
         }
         if secret_refs.is_empty() {
@@ -3091,6 +3090,7 @@ impl AgentRegistry {
         change_start: usize,
         exec_source: ChangeSource,
     ) {
+        let mut to_notify: Vec<(String, Value, Value)> = Vec::new();
         ACTIVE_BATCH_CHANGES.with(|slot| {
             let mut guard = slot.borrow_mut();
             let Some(col) = guard.as_mut() else {
@@ -3131,22 +3131,14 @@ impl AgentRegistry {
                     if prev_ev.value == next_val {
                         continue;
                     }
-                    captured.push(ObservedChange {
-                        r#ref: after_comp.r#ref.clone(),
-                        component: after_comp.component.clone(),
-                        id: entry.id.clone(),
-                        label: after_comp.label.clone(),
-                        section: after_comp.section.clone(),
-                        key: key.clone(),
-                        value: next_val,
-                        previous: if secret_event {
-                            Value::String(REDACTED.to_string())
-                        } else {
-                            prev_ev.value
-                        },
-                        reason: "agent-action".to_string(),
-                        source: exec_source,
-                    });
+                    let prev_for_ev = if secret_event {
+                        Value::String(REDACTED.to_string())
+                    } else {
+                        prev_ev.value
+                    };
+                    // Publish settled normalization to observers/AgentHistory as well so
+                    // undo conflict checks track the final settled agent-written value.
+                    to_notify.push((key.clone(), next_val, prev_for_ev));
                 } else {
                     // Detect changes in EITHER raw state OR predicate-derived serialized fields (e.g. `disabled`).
                     if raw_prev == raw_next && ser_prev == ser_next {
@@ -3172,6 +3164,17 @@ impl AgentRegistry {
                 }
             }
         });
+        for (key, next_val, prev_val) in to_notify {
+            self.emit_change_with_redaction(
+                &entry.id,
+                key,
+                next_val,
+                prev_val,
+                "agent-action",
+                exec_source,
+                secret_event,
+            );
+        }
     }
 
     fn emit_auto_observe_diff(
