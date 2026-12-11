@@ -6,9 +6,11 @@ import { watchEarlier, watchers } from "../kernel/watchers";
 import {
   type AgentActionRequest,
   type AllowCallback,
+  type ConfirmTokenError,
   DEFAULT_CONFIRM_TOKEN_TTL_MS,
   REDACTED,
   authorizeActionDecision,
+  generateApprovalId,
   mintConfirmToken,
   redactValue,
   resolveActionSynonym,
@@ -46,6 +48,7 @@ export interface AgentComponent {
   ref: string;
   component: string;
   label?: string;
+  testId?: string;
   section?: string;
   row?: string;
   confirm?: string;
@@ -64,6 +67,7 @@ export interface AgentStep {
   action: string;
   args?: unknown[];
   confirmToken?: string;
+  approvalId?: string;
 }
 
 export interface AgentStepResult {
@@ -73,6 +77,7 @@ export interface AgentStepResult {
   error?: string;
   detail?: string;
   confirmToken?: string;
+  approvalId?: string;
   state?: Record<string, unknown>;
 }
 
@@ -85,6 +90,7 @@ export interface AgentActBatchResult {
   ok: boolean;
   stoppedAt?: number;
   appeared: string[];
+  changes?: ObservedChange[];
   results: AgentStepResult[];
 }
 
@@ -113,6 +119,7 @@ export interface ExternalAgentTarget {
   explicitId?: boolean;
   component: string;
   label?: () => string | undefined;
+  testId?: string;
   state: () => Record<string, unknown>;
   actions: Record<string, (...args: any[]) => unknown>;
   items?: () => AgentItem[];
@@ -123,6 +130,8 @@ export interface ExternalAgentTarget {
   confirm?: string;
   row?: string;
   disabled?: () => boolean;
+  pending?: () => boolean;
+  error?: () => string | null | undefined;
   revealBy?: string | PrimitiveInstance;
   revealValue?: unknown;
   revealAction?: string;
@@ -199,6 +208,8 @@ const STATE_FIELDS = [
   "query",
   "order",
   "disabled",
+  "pending",
+  "error",
   "multiple",
   "placeholder",
   "min",
@@ -383,6 +394,7 @@ const RESERVED_COMPONENT_FIELDS = new Set([
   "ref",
   "component",
   "label",
+  "testId",
   "section",
   "row",
   "confirm",
@@ -406,9 +418,28 @@ function extractRedactedState(comp: AgentComponent): Record<string, unknown> | u
   return count > 0 ? out : undefined;
 }
 
+function readTestId(entry: RegistryEntry): string | undefined {
+  if (entry.external?.testId) {
+    const trimmed = entry.external.testId.trim();
+    return trimmed || undefined;
+  }
+  if (entry.instance) {
+    const opts = entry.instance.options() as Record<string, unknown>;
+    const raw =
+      typeof opts.testID === "string"
+        ? opts.testID
+        : typeof opts.testId === "string"
+          ? opts.testId
+          : undefined;
+    if (raw && raw.trim()) return raw.trim();
+  }
+  return undefined;
+}
+
 function serializeEntry(entry: RegistryEntry): AgentComponent {
   const secret = isSecret(entry);
   const label = readLabel(entry);
+  const testId = readTestId(entry);
   const items = readItems(entry);
   const actions = listActions(entry);
 
@@ -416,6 +447,7 @@ function serializeEntry(entry: RegistryEntry): AgentComponent {
     ref: entry.ref,
     component: entry.component,
     ...(label ? { label } : {}),
+    ...(testId ? { testId } : {}),
     ...(entry.scope.section ? { section: entry.scope.section } : {}),
     ...(entry.scope.row ? { row: entry.scope.row } : {}),
     ...(entry.scope.confirm ? { confirm: entry.scope.confirm } : {}),
@@ -429,9 +461,28 @@ function serializeEntry(entry: RegistryEntry): AgentComponent {
       if (v !== undefined) {
         if (k === "text" && Array.isArray(v)) {
           out.text = secret ? [REDACTED] : [...v];
+        } else if (k === "pending") {
+          if (v === true) out.pending = true;
+        } else if (k === "error") {
+          if (typeof v === "string" && v.length > 0) out.error = v;
         } else if (!RESERVED_COMPONENT_FIELDS.has(k)) {
           out[k] = REDACTED_FIELDS.has(k) ? redactValue(v, secret) : v;
         }
+      }
+    }
+    if (entry.external.pending) {
+      if (entry.external.pending()) {
+        out.pending = true;
+      } else {
+        delete out.pending;
+      }
+    }
+    if (entry.external.error) {
+      const errMsg = entry.external.error();
+      if (typeof errMsg === "string" && errMsg.length > 0) {
+        out.error = errMsg;
+      } else {
+        delete out.error;
       }
     }
   } else if (entry.instance) {
@@ -442,7 +493,13 @@ function serializeEntry(entry: RegistryEntry): AgentComponent {
     for (const key of STATE_FIELDS) {
       const val = key in state ? state[key] : opts[key];
       if (val !== undefined) {
-        out[key] = REDACTED_FIELDS.has(key) ? redactValue(val, secret) : val;
+        if (key === "pending") {
+          if (val === true) out.pending = true;
+        } else if (key === "error") {
+          if (typeof val === "string" && val.length > 0) out.error = val;
+        } else {
+          out[key] = REDACTED_FIELDS.has(key) ? redactValue(val, secret) : val;
+        }
       }
     }
 
@@ -1310,6 +1367,8 @@ function evaluateExpectStep(
       actual = targetComp.offPage !== true;
     } else if (key === "disabled") {
       actual = targetComp.disabled ?? false;
+    } else if (key === "pending") {
+      actual = targetComp.pending ?? false;
     } else if (key === "offPage") {
       actual = targetComp.offPage === true;
     } else {
@@ -1516,6 +1575,20 @@ export type ConfirmRequestHook = (
   confirmToken: string
 ) => void;
 
+export type HostApprovalHook = (
+  approvalId: string,
+  action: AgentActionRequest
+) => void;
+
+export type ApprovalStatus = "pending" | "approved" | "denied";
+
+export interface PendingApprovalInfo {
+  id: string;
+  request: AgentActionRequest;
+  expiresAtSecs: number;
+  status: ApprovalStatus;
+}
+
 export interface AgentSnapshotOptions {
   section?: string;
   includeOffPage?: boolean;
@@ -1529,6 +1602,8 @@ export interface AgentQueryOptions {
   component?: string;
   section?: string;
   includeOffPage?: boolean;
+  /** When `true`, safely probes non-confirm, non-disabled closed revealers to discover cold-start `offPage` controls. */
+  closed?: boolean;
 }
 
 export interface AgentQueryResult {
@@ -1546,6 +1621,8 @@ export interface AgentActOptions {
   confirmTokenTtlMs?: number;
   /** Optional confirmation request hook invoked when minting a `confirmToken`. */
   onConfirmRequest?: ConfirmRequestHook;
+  /** Optional host approval hook invoked when an out-of-band `approvalId` is created. */
+  onHostApprovalRequest?: HostApprovalHook;
 }
 
 export interface Agent {
@@ -1567,9 +1644,14 @@ export interface Agent {
   ): () => void;
   setTwoPhaseConfirm(enabled: boolean, ttlMs?: number): void;
   onConfirmRequest(hook?: ConfirmRequestHook): void;
+  onHostApprovalRequest(hook?: HostApprovalHook): void;
+  onClosedProbe(hook?: () => void): void;
+  approveRequest(approvalId: string): boolean;
+  denyRequest(approvalId: string): boolean;
+  pendingApprovals(): PendingApprovalInfo[];
 }
 
-function tokenErrorDetail(reason: "malformed" | "expired" | "mismatch"): string {
+function tokenErrorDetail(reason: ConfirmTokenError): string {
   switch (reason) {
     case "expired":
       return "Confirmation token expired";
@@ -1577,6 +1659,8 @@ function tokenErrorDetail(reason: "malformed" | "expired" | "mismatch"): string 
       return "Malformed confirmation token";
     case "mismatch":
       return "Confirmation token does not match requested action or arguments";
+    case "replayed":
+      return "Confirmation token has already been used";
   }
 }
 
@@ -1585,6 +1669,33 @@ export function createAgentRegistryApi(): Agent {
   let twoPhaseConfirm = false;
   let confirmTokenTtlMs = DEFAULT_CONFIRM_TOKEN_TTL_MS;
   let confirmRequestHook: ConfirmRequestHook | undefined;
+  let hostApprovalHook: HostApprovalHook | undefined;
+  let closedProbeHook: (() => void) | undefined;
+  const consumedConfirmNonces = new Map<string, number>();
+  const hostApprovals = new Map<string, PendingApprovalInfo>();
+
+  function pruneExpiredApprovals(nowSecs: number): void {
+    for (const [id, info] of hostApprovals) {
+      if (info.expiresAtSecs < nowSecs) hostApprovals.delete(id);
+    }
+  }
+
+  function verifyAndConsumeConfirmToken(
+    token: string,
+    authReq: AgentActionRequest
+  ): { ok: true } | { ok: false; reason: ConfirmTokenError } {
+    const v = verifyConfirmToken(token, authReq);
+    if (!v.ok) return v;
+    const nowSecs = Math.floor(Date.now() / 1000);
+    for (const [nonce, exp] of consumedConfirmNonces) {
+      if (exp < nowSecs) consumedConfirmNonces.delete(nonce);
+    }
+    if (consumedConfirmNonces.has(v.nonce)) {
+      return { ok: false, reason: "replayed" };
+    }
+    consumedConfirmNonces.set(v.nonce, v.expirySecs);
+    return { ok: true };
+  }
 
   async function executeStep(
     step: AgentStep,
@@ -1729,6 +1840,7 @@ export function createAgentRegistryApi(): Agent {
     const effectiveTwoPhase = options.twoPhaseConfirm ?? twoPhaseConfirm;
     const effectiveTtl = options.confirmTokenTtlMs ?? confirmTokenTtlMs;
     const effectiveHook = options.onConfirmRequest ?? confirmRequestHook;
+    const effectiveHostHook = options.onHostApprovalRequest ?? hostApprovalHook;
 
     if (options.allow) {
       const decision = await authorizeActionDecision(authReq, options.allow);
@@ -1741,9 +1853,80 @@ export function createAgentRegistryApi(): Agent {
             authReq.confirm !== undefined ? "confirmation-denied" : "denied",
         };
       }
+      if (decision === "require-host-approval") {
+        const nowSecs = Math.floor(Date.now() / 1000);
+        pruneExpiredApprovals(nowSecs);
+        const prompt = authReq.confirm ?? "Host approval required";
+        if (step.approvalId !== undefined) {
+          const entry = hostApprovals.get(step.approvalId);
+          if (!entry) {
+            return {
+              ok: false,
+              ref: targetRef,
+              action: step.action,
+              error: "confirmation-denied",
+              detail: "Approval request not found, expired, or already used",
+            };
+          }
+          if (
+            entry.request.ref !== authReq.ref ||
+            entry.request.action !== authReq.action ||
+            JSON.stringify(entry.request.args) !== JSON.stringify(authReq.args) ||
+            entry.request.confirm !== authReq.confirm
+          ) {
+            return {
+              ok: false,
+              ref: targetRef,
+              action: step.action,
+              error: "confirmation-denied",
+              detail:
+                "Approval request does not match requested action or arguments",
+            };
+          }
+          if (entry.status === "pending") {
+            return {
+              ok: false,
+              ref: targetRef,
+              action: step.action,
+              error: "pending-approval",
+              approvalId: step.approvalId,
+              detail: prompt,
+            };
+          }
+          if (entry.status === "denied") {
+            hostApprovals.delete(step.approvalId);
+            return {
+              ok: false,
+              ref: targetRef,
+              action: step.action,
+              error: "confirmation-denied",
+              detail: "Host denied approval",
+            };
+          }
+          hostApprovals.delete(step.approvalId);
+        } else {
+          const approvalId = generateApprovalId();
+          const ttlSecs = Math.max(1, Math.ceil(effectiveTtl / 1000));
+          hostApprovals.set(approvalId, {
+            id: approvalId,
+            request: { ...authReq, args: [...authReq.args] },
+            expiresAtSecs: nowSecs + ttlSecs,
+            status: "pending",
+          });
+          effectiveHostHook?.(approvalId, authReq);
+          return {
+            ok: false,
+            ref: targetRef,
+            action: step.action,
+            error: "pending-approval",
+            approvalId,
+            detail: prompt,
+          };
+        }
+      }
       if (decision === "require-confirmation") {
         if (step.confirmToken !== undefined) {
-          const v = verifyConfirmToken(step.confirmToken, authReq);
+          const v = verifyAndConsumeConfirmToken(step.confirmToken, authReq);
           if (!v.ok) {
             return {
               ok: false,
@@ -1768,7 +1951,7 @@ export function createAgentRegistryApi(): Agent {
       }
     } else if (authReq.confirm !== undefined) {
       if (step.confirmToken !== undefined) {
-        const v = verifyConfirmToken(step.confirmToken, authReq);
+        const v = verifyAndConsumeConfirmToken(step.confirmToken, authReq);
         if (!v.ok) {
           return {
             ok: false,
@@ -2046,6 +2229,73 @@ export function createAgentRegistryApi(): Agent {
     };
   }
 
+  function invokeEntryMethod(
+    target: RegistryEntry,
+    action: string,
+    args: unknown[]
+  ): boolean {
+    let ok = true;
+    withSource("programmatic", () => {
+      try {
+        if (target.external) {
+          const fn = target.external.actions[action];
+          if (!fn || fn(...args) === false) ok = false;
+        } else if (target.instance) {
+          const api = target.instance.api as Record<string, (...a: any[]) => unknown>;
+          const fn = api[action];
+          if (!fn || fn(...args) === false) ok = false;
+        } else {
+          ok = false;
+        }
+      } catch {
+        ok = false;
+      }
+    });
+    return ok;
+  }
+
+  function probeClosedRevealers(): void {
+    closedProbeHook?.();
+    const revealers = Array.from(entriesByRef.values()).filter(
+      (e) => isRevealer(e) && !isHidden(e)
+    );
+    for (const rev of revealers) {
+      if (isHidden(rev) || isDisabled(rev) || rev.scope.confirm) {
+        continue;
+      }
+      const rawState = readRawState(rev);
+      const actions = listActions(rev);
+
+      if (rawState.open === false && actions.includes("setOpen")) {
+        if (invokeEntryMethod(rev, "setOpen", [true])) {
+          invokeEntryMethod(rev, "setOpen", [false]);
+        }
+        continue;
+      }
+
+      const items = readItems(rev);
+      const original = rawState.value;
+      if (
+        items &&
+        items.length > 0 &&
+        actions.includes("setValue") &&
+        original !== undefined &&
+        original !== null
+      ) {
+        let switched = false;
+        for (const item of items) {
+          if (item.disabled || item.value === original) continue;
+          if (invokeEntryMethod(rev, "setValue", [item.value])) {
+            switched = true;
+          }
+        }
+        if (switched) {
+          invokeEntryMethod(rev, "setValue", [original]);
+        }
+      }
+    }
+  }
+
   return {
     snapshotPage(options = {}) {
       const list: AgentComponent[] = [];
@@ -2085,6 +2335,9 @@ export function createAgentRegistryApi(): Agent {
     },
 
     query(options = {}) {
+      if (options.closed === true) {
+        probeClosedRevealers();
+      }
       if (options.within) {
         const liveMatch = resolveLiveTarget(options.within);
         if (liveMatch.kind === "found") {
@@ -2158,15 +2411,23 @@ export function createAgentRegistryApi(): Agent {
     async actBatch(steps, options = {}) {
       const initialRefs = new Set<string>(entriesByRef.keys());
       const results: AgentStepResult[] = [];
+      const changes: ObservedChange[] = [];
       let stoppedAt: number | undefined;
 
-      for (let idx = 0; idx < steps.length; idx++) {
-        const res = await executeStep(steps[idx], options);
-        results.push(res);
-        if (!res.ok && !options.continueOnError) {
-          stoppedAt = idx;
-          break;
+      const unsub = addObserveListener((ch) => {
+        changes.push(ch);
+      });
+      try {
+        for (let idx = 0; idx < steps.length; idx++) {
+          const res = await executeStep(steps[idx], options);
+          results.push(res);
+          if (!res.ok && !options.continueOnError) {
+            stoppedAt = idx;
+            break;
+          }
         }
+      } finally {
+        unsub();
       }
 
       const appeared: string[] = [];
@@ -2180,6 +2441,7 @@ export function createAgentRegistryApi(): Agent {
         ok: results.every((r) => r.ok),
         ...(stoppedAt !== undefined ? { stoppedAt } : {}),
         appeared,
+        ...(changes.length > 0 ? { changes } : {}),
         results,
       };
     },
@@ -2205,6 +2467,47 @@ export function createAgentRegistryApi(): Agent {
 
     onConfirmRequest(hook) {
       confirmRequestHook = hook;
+    },
+
+    onHostApprovalRequest(hook) {
+      hostApprovalHook = hook;
+    },
+
+    onClosedProbe(hook) {
+      closedProbeHook = hook;
+    },
+
+    approveRequest(approvalId) {
+      const nowSecs = Math.floor(Date.now() / 1000);
+      pruneExpiredApprovals(nowSecs);
+      const entry = hostApprovals.get(approvalId);
+      if (!entry || entry.status !== "pending") return false;
+      entry.status = "approved";
+      return true;
+    },
+
+    denyRequest(approvalId) {
+      const nowSecs = Math.floor(Date.now() / 1000);
+      pruneExpiredApprovals(nowSecs);
+      const entry = hostApprovals.get(approvalId);
+      if (!entry || entry.status !== "pending") return false;
+      entry.status = "denied";
+      return true;
+    },
+
+    pendingApprovals() {
+      const nowSecs = Math.floor(Date.now() / 1000);
+      pruneExpiredApprovals(nowSecs);
+      const out: PendingApprovalInfo[] = [];
+      for (const info of hostApprovals.values()) {
+        if (info.status === "pending") {
+          out.push({
+            ...info,
+            request: { ...info.request, args: [...info.request.args] },
+          });
+        }
+      }
+      return out;
     },
   };
 }

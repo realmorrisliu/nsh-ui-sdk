@@ -25,7 +25,6 @@ pub mod agent;
 pub mod base;
 pub mod behaviors;
 pub mod focus;
-pub mod inline;
 #[cfg(all(feature = "ipc-unix", unix))]
 pub mod ipc;
 pub mod parts;
@@ -59,19 +58,13 @@ pub use focus::{
     FocusDismissSource, FocusRestorePolicy, FocusScopeHandle, FocusScopeOptions,
     provide_focus_scope, use_focus_scope, use_focus_scope_context,
 };
-#[allow(deprecated)]
-pub use inline::{
-    AgentActionBinding, AgentComboboxBinding, AgentCommandPaletteOptions,
-    AgentDisclosureLayerOptions, AgentListBinding, AgentSelectBinding, AgentStatusBinding,
-    AgentTextBinding, AgentToggleBinding, use_agent_action_ctl, use_agent_combobox_ctl,
-    use_agent_command_palette, use_agent_disclosure_layer, use_agent_list, use_agent_select,
-    use_agent_status, use_agent_tabs, use_agent_tabs_group, use_agent_text, use_agent_toggle,
-};
 #[cfg(all(feature = "ipc-unix", unix))]
 pub use ipc::{
     AgentIpcOptions, AgentIpcQueue, AgentIpcReceiver, AllowDecisionPolicy,
-    ConfirmRequestHook as IpcConfirmRequestHook, DEFAULT_DISPATCH_TIMEOUT, PendingIpcRequest,
-    dispatch_ipc_request, fail_closed_confirm_policy, spawn_agent_ipc, start_agent_ipc,
+    ConfirmRequestHook as IpcConfirmRequestHook, DEFAULT_DISPATCH_TIMEOUT, ENV_IPC_ENABLE,
+    HostApprovalHook as IpcHostApprovalHook, IpcExposurePolicy, PendingIpcRequest,
+    dispatch_ipc_request, fail_closed_confirm_policy, host_approval_confirm_policy,
+    is_ipc_exposure_allowed, spawn_agent_ipc, spawn_agent_ipc_if_enabled, start_agent_ipc,
 };
 pub use parts::{
     ButtonParts, ButtonPartsConfig, ComboboxParts, ComboboxPartsConfig, DialogParts,
@@ -100,19 +93,24 @@ pub use nsh_ui_agent;
 pub use nsh_ui_behaviors;
 
 #[cfg(all(feature = "ipc-unix", unix))]
-pub use nsh_ui_agent::ipc::{IpcClient, IpcServer, IpcSession, default_socket_path};
+pub use nsh_ui_agent::ipc::{
+    DiscoveredSocket, IpcClient, IpcServer, IpcSession, app_socket_path, default_socket_dir,
+    default_socket_path, discover_sockets, discover_sockets_in,
+};
 #[cfg(feature = "mcp")]
 pub use nsh_ui_agent::mcp_tool_definitions;
 pub use nsh_ui_agent::{
     ActOptions, ActResult, ActionContext, ActionOutcome, AgentActionRequest, AgentChoice,
-    AgentComponent, AgentErrorCode, AgentItem, AgentQueryOptions, AgentQueryResult, AgentRegistry,
-    AgentRevealBinding, AgentScopeMeta, AgentSnapshotOptions, AgentStep, AgentStepResult,
-    AllowDecision, ChangeSource as AgentChangeSource, ComponentDescriptor, ConfirmRequestHook,
-    ConfirmTokenError, ContextActionHandler, DEFAULT_CONFIRM_TOKEN_TTL, MAX_SNAPSHOT_COMPONENTS,
-    ObserveGuard, ObserveOptions, ObservedChange, OffPageDescriptor, PROTOCOL_VERSION, REDACTED,
-    RegistrationGuard, SPEC_VERSION, SettleGuard, SnapshotResult, agent_choice,
-    current_change_source, mint_confirm_token, mint_confirm_token_at, resolve_action_synonym,
-    verify_confirm_token, verify_confirm_token_at, with_source as with_agent_source,
+    AgentComponent, AgentErrorCode, AgentHistory, AgentHistoryBatch, AgentItem, AgentQueryOptions,
+    AgentQueryResult, AgentRegistry, AgentRevealBinding, AgentScopeMeta, AgentSnapshotOptions,
+    AgentStep, AgentStepResult, AllowDecision, ApprovalStatus, ChangeSource as AgentChangeSource,
+    ComponentDescriptor, ConfirmRequestHook, ConfirmTokenError, ContextActionHandler,
+    DEFAULT_CONFIRM_TOKEN_TTL, DEFAULT_HISTORY_MAX_BATCHES, HostApprovalHook,
+    MAX_SNAPSHOT_COMPONENTS, ObserveGuard, ObserveOptions, ObservedChange, OffPageDescriptor,
+    PROTOCOL_VERSION, PendingApprovalInfo, REDACTED, RegistrationGuard, SPEC_VERSION, SettleGuard,
+    SnapshotResult, UndoBatchResult, agent_choice, current_change_source, mint_confirm_token,
+    mint_confirm_token_at, resolve_action_synonym, verify_confirm_token, verify_confirm_token_at,
+    with_source as with_agent_source,
 };
 pub use nsh_ui_behaviors::{
     ChangeDetails, ChangeOptions, ChangeSource, DismissedLayer, DragDeltaOptions, ExtendOptions,

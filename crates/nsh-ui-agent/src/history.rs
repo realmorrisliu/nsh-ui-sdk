@@ -1,0 +1,389 @@
+//! Optional lightweight semantic history for undoing `ChangeSource::Agent` mutations by batch.
+//!
+//! [`AgentHistory`] subscribes to an [`AgentRegistry`]'s `observe()` stream, records
+//! reversible `ChangeSource::Agent` transitions (strictly ignoring non-agent changes and
+//! `[redacted]` secrets), and replays inverse setter actions in reverse order on demand.
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
+
+use crate::registry::{ActOptions, AgentRegistry, ObserveGuard, with_source};
+use crate::types::{
+    AgentStep, AgentStepResult, ChangeSource, ObserveOptions, ObservedChange, REDACTED,
+};
+
+/// Default maximum number of recorded agent batches retained by [`AgentHistory`].
+pub const DEFAULT_HISTORY_MAX_BATCHES: usize = 50;
+
+/// One recorded batch of reversible `ChangeSource::Agent` changes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentHistoryBatch {
+    pub changes: Vec<ObservedChange>,
+}
+
+/// Summary returned by [`AgentHistory::undo_last_batch`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct UndoBatchResult {
+    pub ok: bool,
+    pub applied: usize,
+    pub skipped: usize,
+    pub results: Vec<AgentStepResult>,
+}
+
+struct HistoryState {
+    max_batches: usize,
+    batches: VecDeque<AgentHistoryBatch>,
+    active_batch: Option<Vec<ObservedChange>>,
+}
+
+impl HistoryState {
+    fn push_batch(&mut self, changes: Vec<ObservedChange>) {
+        if changes.is_empty() {
+            return;
+        }
+        self.batches.push_back(AgentHistoryBatch { changes });
+        if self.max_batches > 0 {
+            while self.batches.len() > self.max_batches {
+                self.batches.pop_front();
+            }
+        }
+    }
+}
+
+/// Optional source-attributed undo history attached to an [`AgentRegistry`].
+///
+/// Only records transitions whose `source == ChangeSource::Agent` and whose
+/// `value` / `previous` are not `[redacted]`. Dropping [`AgentHistory`] automatically
+/// unsubscribes its internal `observe()` listener.
+pub struct AgentHistory {
+    registry: AgentRegistry,
+    state: Arc<Mutex<HistoryState>>,
+    undoing: Arc<AtomicBool>,
+    _guard: ObserveGuard,
+}
+
+impl AgentHistory {
+    /// Attaches a new [`AgentHistory`] observer to `registry`.
+    ///
+    /// Pass `max_batches = 0` for unbounded history, or e.g. [`DEFAULT_HISTORY_MAX_BATCHES`].
+    pub fn attach(registry: &AgentRegistry, max_batches: usize) -> Self {
+        let state = Arc::new(Mutex::new(HistoryState {
+            max_batches,
+            batches: VecDeque::new(),
+            active_batch: None,
+        }));
+        let undoing = Arc::new(AtomicBool::new(false));
+
+        let state_cb = Arc::clone(&state);
+        let undoing_cb = Arc::clone(&undoing);
+        let guard = registry.observe(
+            move |change| {
+                if undoing_cb.load(Ordering::Acquire) {
+                    return;
+                }
+                if change.source != ChangeSource::Agent {
+                    return;
+                }
+                if is_redacted_value(&change.value) || is_redacted_value(&change.previous) {
+                    return;
+                }
+                let mut st = state_cb.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(active) = st.active_batch.as_mut() {
+                    active.push(change.clone());
+                } else {
+                    st.push_batch(vec![change.clone()]);
+                }
+            },
+            ObserveOptions::default(),
+        );
+
+        Self {
+            registry: registry.clone(),
+            state,
+            undoing,
+            _guard: guard,
+        }
+    }
+
+    /// Groups all `ChangeSource::Agent` changes emitted during `f` into a single undoable batch.
+    pub fn record_batch<R>(&self, f: impl FnOnce() -> R) -> R {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.active_batch.is_none() {
+                st.active_batch = Some(Vec::new());
+            }
+        }
+        struct BatchFlush<'a>(&'a Mutex<HistoryState>);
+        impl Drop for BatchFlush<'_> {
+            fn drop(&mut self) {
+                let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(changes) = st.active_batch.take() {
+                    st.push_batch(changes);
+                }
+            }
+        }
+        let _flush = BatchFlush(&self.state);
+        f()
+    }
+
+    /// Returns the number of recorded agent batches available to undo.
+    pub fn len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .batches
+            .len()
+    }
+
+    /// Returns `true` if no undoable agent batches are recorded.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns a snapshot of recorded batches from oldest to newest.
+    pub fn batches(&self) -> Vec<AgentHistoryBatch> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .batches
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Clears all recorded batches.
+    pub fn clear(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.batches.clear();
+    }
+
+    /// Pops the most recent agent batch and restores each reversible control key to its
+    /// pre-batch value in reverse order.
+    ///
+    /// Returns `None` if history is empty. Undo execution runs with an internal guard so
+    /// undo transitions are never re-recorded as new agent batches.
+    pub fn undo_last_batch(&self) -> Option<UndoBatchResult> {
+        let batch = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.batches.pop_back()?
+        };
+
+        // For each (ref, key), find the earliest `previous` value recorded in the batch
+        // and build inverse steps in reverse order of appearance.
+        let mut earliest_prev: Vec<(String, String, Value)> = Vec::new();
+        let mut seen = HashSet::<(String, String)>::new();
+        for ch in &batch.changes {
+            let pair = (ch.r#ref.clone(), ch.key.clone());
+            if seen.insert(pair) {
+                earliest_prev.push((ch.r#ref.clone(), ch.key.clone(), ch.previous.clone()));
+            }
+        }
+        earliest_prev.reverse();
+
+        let mut steps = Vec::new();
+        let mut skipped = 0usize;
+        for (ref_id, key, prev) in earliest_prev {
+            if let Some(action) = inverse_action_for_key(&key) {
+                steps.push(AgentStep::new(ref_id, action).with_arg(prev));
+            } else {
+                skipped += 1;
+            }
+        }
+
+        if steps.is_empty() {
+            return Some(UndoBatchResult {
+                ok: true,
+                applied: 0,
+                skipped,
+                results: Vec::new(),
+            });
+        }
+
+        struct UndoReset<'a>(&'a AtomicBool);
+        impl Drop for UndoReset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.undoing.store(true, Ordering::Release);
+        let _reset = UndoReset(&self.undoing);
+
+        let allow_all = |_: &crate::guard::AgentActionRequest| true;
+        let act_res = with_source(ChangeSource::Programmatic, || {
+            self.registry.act_batch(
+                &steps,
+                ActOptions {
+                    allow: Some(&allow_all),
+                    continue_on_error: true,
+                    ..Default::default()
+                },
+            )
+        });
+        let applied = act_res.results.iter().filter(|r| r.ok).count();
+        Some(UndoBatchResult {
+            ok: act_res.ok,
+            applied,
+            skipped,
+            results: act_res.results,
+        })
+    }
+}
+
+fn is_redacted_value(v: &Value) -> bool {
+    matches!(v, Value::String(s) if s == REDACTED)
+}
+
+fn inverse_action_for_key(key: &str) -> Option<&'static str> {
+    match key {
+        "value" => Some("setValue"),
+        "checked" => Some("setChecked"),
+        "open" => Some("setOpen"),
+        "pressed" => Some("setPressed"),
+        "query" => Some("setQuery"),
+        "order" => Some("reorder"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::registry::{ActionOutcome, ComponentDescriptor};
+
+    #[test]
+    fn agent_history_records_batches_skips_secrets_and_non_agent_and_undoes() {
+        let registry = AgentRegistry::new();
+        let theme = Arc::new(Mutex::new("light".to_string()));
+        let sync = Arc::new(Mutex::new(false));
+        let token = Arc::new(Mutex::new("s0".to_string()));
+
+        let t_r = Arc::clone(&theme);
+        let t_w = Arc::clone(&theme);
+        let _g1 = registry.register(
+            ComponentDescriptor::new("select")
+                .id("theme")
+                .label("Theme")
+                .auto_observe(true)
+                .state_fn(move || {
+                    let mut m = BTreeMap::new();
+                    m.insert("value".to_string(), json!(t_r.lock().unwrap().clone()));
+                    m
+                })
+                .action("setValue", move |args| {
+                    *t_w.lock().unwrap() = args[0].as_str().unwrap().to_string();
+                    ActionOutcome::Ok
+                }),
+        );
+
+        let s_r = Arc::clone(&sync);
+        let s_w = Arc::clone(&sync);
+        let _g2 = registry.register(
+            ComponentDescriptor::new("switch")
+                .id("sync")
+                .label("Sync")
+                .auto_observe(true)
+                .state_fn(move || {
+                    let mut m = BTreeMap::new();
+                    m.insert("checked".to_string(), json!(*s_r.lock().unwrap()));
+                    m
+                })
+                .action("setChecked", move |args| {
+                    *s_w.lock().unwrap() = args[0].as_bool().unwrap();
+                    ActionOutcome::Ok
+                }),
+        );
+
+        let k_r = Arc::clone(&token);
+        let k_w = Arc::clone(&token);
+        let _g3 = registry.register(
+            ComponentDescriptor::new("input")
+                .id("api-key")
+                .label("API Key")
+                .secret(true)
+                .auto_observe(true)
+                .state_fn(move || {
+                    let mut m = BTreeMap::new();
+                    m.insert("value".to_string(), json!(k_r.lock().unwrap().clone()));
+                    m
+                })
+                .action("setValue", move |args| {
+                    *k_w.lock().unwrap() = args[0].as_str().unwrap().to_string();
+                    ActionOutcome::Ok
+                }),
+        );
+
+        let history = AgentHistory::attach(&registry, 2);
+
+        // 1. Pointer change is ignored by AgentHistory.
+        registry.emit_change(
+            "theme",
+            "value",
+            json!("sepia"),
+            json!("light"),
+            "pointer-click",
+            ChangeSource::Pointer,
+        );
+        assert!(history.is_empty());
+
+        // 2. Agent batch modifying theme twice + sync + secret token.
+        history.record_batch(|| {
+            let res = registry.act_batch(
+                &[
+                    AgentStep::new("theme", "setValue").with_arg(json!("dark")),
+                    AgentStep::new("theme", "setValue").with_arg(json!("midnight")),
+                    AgentStep::new("sync", "setChecked").with_arg(json!(true)),
+                    AgentStep::new("api-key", "setValue").with_arg(json!("s1")),
+                ],
+                ActOptions::default(),
+            );
+            assert!(res.ok);
+        });
+
+        assert_eq!(history.len(), 1);
+        // Secret change must NOT be recorded in history.
+        assert!(
+            !history.batches()[0]
+                .changes
+                .iter()
+                .any(|c| c.id == "api-key")
+        );
+        assert_eq!(*theme.lock().unwrap(), "midnight");
+        assert!(*sync.lock().unwrap());
+        assert_eq!(*token.lock().unwrap(), "s1");
+
+        // 3. Undo last batch restores theme to earliest previous ("light") and sync to false,
+        // leaves secret untouched, and does NOT push a new history entry.
+        let undone = history.undo_last_batch().expect("batch to undo");
+        assert!(undone.ok);
+        assert_eq!(undone.applied, 2);
+        assert_eq!(undone.skipped, 0);
+        assert_eq!(*theme.lock().unwrap(), "light");
+        assert!(!*sync.lock().unwrap());
+        assert_eq!(*token.lock().unwrap(), "s1");
+        assert!(history.is_empty());
+
+        // 4. Bounded max_batches=2 evicts oldest batch.
+        registry.act(
+            &[AgentStep::new("theme", "setValue").with_arg(json!("a"))],
+            None,
+        );
+        registry.act(
+            &[AgentStep::new("theme", "setValue").with_arg(json!("b"))],
+            None,
+        );
+        registry.act(
+            &[AgentStep::new("theme", "setValue").with_arg(json!("c"))],
+            None,
+        );
+        assert_eq!(history.len(), 2);
+        assert_eq!(history.batches()[0].changes[0].value, json!("b"));
+        assert_eq!(history.batches()[1].changes[0].value, json!("c"));
+    }
+}

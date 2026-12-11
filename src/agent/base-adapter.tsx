@@ -54,6 +54,7 @@ export function WithAgent(props: WithAgentProps): JSX.Element {
     component: props.component,
     label: () =>
       typeof props.label === "function" ? props.label() : props.label,
+    testId: props.testId,
     state: () => props.state(),
     actions: props.actions,
     items: props.items,
@@ -63,6 +64,8 @@ export function WithAgent(props: WithAgentProps): JSX.Element {
     hidden: props.hidden,
     confirm: props.confirm,
     disabled: props.disabled,
+    pending: props.pending,
+    error: props.error,
     revealBy: props.revealBy,
     revealValue: props.revealValue,
     revealAction: props.revealAction,

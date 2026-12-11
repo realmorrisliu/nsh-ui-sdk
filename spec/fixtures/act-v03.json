@@ -1,7 +1,7 @@
 {
   "schemaVersion": "0.3.0",
   "name": "act-v03",
-  "description": "nsh-agent/0.3 conformance cases: fail-fast batches, continueOnError, appeared refs, expect assertions, Section > Label + row + ambiguous targeting, and stateless two-phase confirmToken.",
+  "description": "nsh-agent/0.3 conformance cases: fail-fast batches, continueOnError, appeared refs, expect assertions, Section > Label + row + ambiguous targeting, single-use HMAC-SHA256 two-phase confirmToken (ct2), and incremental redacted act changes.",
   "cases": [
     {
       "id": "fail-fast-stops-at-first-failure",
@@ -27,6 +27,20 @@
       ],
       "expected": {
         "ok": false,
+        "changes": [
+          {
+            "ref": "c1",
+            "component": "switch",
+            "id": "sync-switch",
+            "label": "Enable Sync",
+            "section": "Settings > General",
+            "key": "checked",
+            "value": true,
+            "previous": false,
+            "reason": "agent-action",
+            "source": "agent"
+          }
+        ],
         "results": [
           { "ok": false, "ref": "Missing Control", "action": "toggle", "error": "not-found" },
           { "ok": true, "ref": "c1", "action": "setChecked", "state": { "checked": true } }
@@ -51,7 +65,16 @@
       "id": "two-phase-confirm-token",
       "step": { "ref": "Reset Account", "action": "press" },
       "expectedFirstError": "confirmation-required",
-      "expectedRetryResult": { "ok": true, "ref": "c4", "action": "press" }
+      "expectedTokenPrefix": "ct2.",
+      "expectedRetryResult": { "ok": true, "ref": "c4", "action": "press" },
+      "expectedReplayError": "confirmation-denied"
+    },
+    {
+      "id": "act-batch-captures-redacted-changes",
+      "step": { "ref": "General > Enable Sync", "action": "setChecked", "args": [false] },
+      "expectedChangeKey": "checked",
+      "expectedChangeValue": false,
+      "expectedChangePrevious": true
     }
   ]
 }

@@ -69,21 +69,22 @@ Concrete platform findings gathered while building `nsh-ui-sdk v0.9.0` (`nsh-age
 - [ ] In `src/behaviors/typeahead.ts`, keep `isComposingKeyEvent` preferring native `event.isComposing === true` (and if `typeof event.isComposing === "boolean"`, trust it directly while keeping the `key === "Process" || keyCode === 229` fallback when `isComposing` is `undefined` for backward compatibility with older hosts/mocks).
 - [ ] Update `createKeyEvent` in `src/testing/index.ts` if post-`0.9.0` `nsh` makes `isComposing: boolean` required on `KeyEvent`.
 
-### 3. Remove `#[deprecated(since = "0.9.0")]` Legacy `inline.rs` Helpers (Toward `v1.0.0`)
-The following 11 legacy helpers in `crates/nsh-ui-nsh/src/inline.rs` were deprecated in `0.9.0` in favor of modular `use_*_parts` + `use_part` + `use_revealed_scope`:
-- [ ] `use_agent_disclosure_layer` -> `use_dialog_parts` / `use_disclosure_parts`
-- [ ] `use_agent_select` -> `use_select_parts`
-- [ ] `use_agent_tabs` -> `use_tabs_parts`
-- [ ] `use_agent_toggle` -> `use_switch_parts`
-- [ ] `use_agent_text` -> `use_input_parts`
-- [ ] `use_agent_action_ctl` -> `use_button_parts`
-- [ ] `use_agent_combobox_ctl` -> `use_combobox_parts`
-- [ ] `use_agent_list` -> `use_list_parts`
-- [ ] `use_agent_status` -> `use_status_parts`
-- [ ] `use_agent_command_palette` -> `use_dialog_parts` + `use_input_parts` + `use_list_parts` + `use_revealed_scope`
-- [ ] `use_agent_tabs_group` -> `use_tabs_parts`
-- [ ] Remove their re-exports from `crates/nsh-ui-nsh/src/lib.rs`, prune internal-only `Agent*Binding` structs no longer needed by `parts/`, and verify zero deprecation warnings across workspace tests and dogfood apps (`m3-nsh`, `slowpage`).
+### 3. Remove `#[deprecated(since = "0.9.0")]` Legacy `inline.rs` Helpers (Completed)
+The following 11 legacy helpers in `crates/nsh-ui-nsh/src/inline.rs` have been removed in favor of modular `use_*_parts` + `use_part` + `use_revealed_scope`:
+- [x] `use_agent_disclosure_layer` -> `use_dialog_parts` / `use_disclosure_parts`
+- [x] `use_agent_select` -> `use_select_parts`
+- [x] `use_agent_tabs` -> `use_tabs_parts`
+- [x] `use_agent_toggle` -> `use_switch_parts`
+- [x] `use_agent_text` -> `use_input_parts`
+- [x] `use_agent_action_ctl` -> `use_button_parts`
+- [x] `use_agent_combobox_ctl` -> `use_combobox_parts`
+- [x] `use_agent_list` -> `use_list_parts`
+- [x] `use_agent_status` -> `use_status_parts`
+- [x] `use_agent_command_palette` -> `use_dialog_parts` + `use_input_parts` + `use_list_parts` + `use_revealed_scope`
+- [x] `use_agent_tabs_group` -> `use_tabs_parts`
+- [x] Removed `crates/nsh-ui-nsh/src/inline.rs` and its re-exports from `crates/nsh-ui-nsh/src/lib.rs`, moving disclosure layer mounting into `parts/dialog.rs`; verified zero deprecation warnings across workspace tests.
 
 ### 4. Final Verification Gate
-- [ ] Run `cargo test --manifest-path crates/Cargo.toml --all-features` and `cargo clippy --manifest-path crates/Cargo.toml --all-targets --all-features -- -D warnings`.
-- [ ] Run `cd examples/showcase && nsh test`.
+- [x] Run `cargo test --manifest-path crates/Cargo.toml --all-features` and `cargo clippy --manifest-path crates/Cargo.toml --all-targets --all-features -- -D warnings`.
+- [x] Run `cd examples/showcase && nsh test`.
+- Note: Verified against crates.io (`cargo search nsh-core`) that `nsh-core 0.9.0` remains the latest published release; items §1 (`AccessibilityRole::Status`, `#5101`) and §2 (`KeyEvent.isComposing`, `#5104`) remain queued for `nsh 0.9.1` / `0.10.0`.

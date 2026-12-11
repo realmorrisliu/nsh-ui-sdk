@@ -133,6 +133,7 @@ impl ListPartsConfig {
 /// `RovingFocus`, accessibility props, and `AgentRegistry`.
 #[derive(Clone)]
 pub struct ListParts {
+    id: String,
     handle: Option<AgentControlHandle>,
     roving: RovingFocus,
     orientation: RovingOrientation,
@@ -142,6 +143,10 @@ pub struct ListParts {
 }
 
 impl ListParts {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     pub fn handle(&self) -> Option<&AgentControlHandle> {
         self.handle.as_ref()
     }
@@ -213,6 +218,7 @@ impl ListParts {
             .accessible(true)
             .role(AccessibilityRole::Option)
             .label(label)
+            .test_id(&format!("{}.{key_press}", self.id))
             .accessibility_state(move || AccessibilityState {
                 selected: sel_state.as_ref().and_then(|f| f()).as_deref() == Some(&key_state),
                 ..Default::default()
@@ -244,6 +250,7 @@ pub fn use_list_parts(config: ListPartsConfig) -> ListParts {
     let handle = with_agent_scope(scope, || {
         let mut desc = ComponentDescriptor::new("list")
             .id(config.id)
+            .test_id(part_id.clone())
             .label(config.label)
             .closed(closed)
             .auto_observe(true)
@@ -309,6 +316,7 @@ pub fn use_list_parts(config: ListPartsConfig) -> ListParts {
     provide_roving_focus(roving.clone());
 
     let parts = ListParts {
+        id: part_id.clone(),
         handle,
         roving,
         orientation: config.roving_options.orientation,

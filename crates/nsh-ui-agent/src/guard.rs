@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -14,18 +15,205 @@ use crate::types::{AgentErrorCode, AgentItem, REDACTED};
 pub enum AllowDecision {
     Allow,
     Deny,
+    /// Two-step intent confirmation returning a single-use `confirmToken` to the caller.
     RequireConfirmation,
+    /// Out-of-band host human approval: returns `pending-approval` + `approvalId`
+    /// with NO executable token until the host explicitly calls `approve_request(approval_id)`.
+    RequireHostApproval,
 }
 
-/// Default time-to-live for stateless two-phase confirmation tokens (60 seconds).
+/// Default time-to-live for two-phase confirmation tokens (60 seconds).
 pub const DEFAULT_CONFIRM_TOKEN_TTL: Duration = Duration::from_secs(60);
 
-/// Verification failure reason for a stateless `confirmToken`.
+/// Verification failure reason for a `confirmToken`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmTokenError {
     Malformed,
     Expired,
     Mismatch,
+    Replayed,
+}
+
+/// Verified claims extracted from a valid `ct2` confirmation token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedConfirmToken {
+    pub expiry_secs: u64,
+    pub nonce: String,
+}
+
+const SHA256_INIT: [u32; 8] = [
+    0x6a09_e667,
+    0xbb67_ae85,
+    0x3c6e_f372,
+    0xa54f_f53a,
+    0x510e_527f,
+    0x9b05_688c,
+    0x1f83_d9ab,
+    0x5be0_cd19,
+];
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+/// Standard FIPS 180-4 SHA-256 digest.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h = SHA256_INIT;
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let pad_len = {
+        let rem = (data.len() + 1) % 64;
+        if rem <= 56 { 56 - rem } else { 120 - rem }
+    };
+    let mut padded = Vec::with_capacity(data.len() + 1 + pad_len + 8);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    padded.resize(data.len() + 1 + pad_len, 0);
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    let (chunks, _) = padded.as_chunks::<64>();
+    for chunk in chunks {
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Standard RFC 2104 HMAC-SHA256 authentication tag.
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = sha256(key);
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = Vec::with_capacity(64 + data.len());
+    for b in k_block {
+        ipad.push(b ^ 0x36);
+    }
+    ipad.extend_from_slice(data);
+    let inner = sha256(&ipad);
+
+    let mut opad = [0u8; 64 + 32];
+    for (i, b) in k_block.iter().enumerate() {
+        opad[i] = b ^ 0x5c;
+    }
+    opad[64..].copy_from_slice(&inner);
+    sha256(&opad)
 }
 
 fn current_unix_secs() -> u64 {
@@ -35,28 +223,63 @@ fn current_unix_secs() -> u64 {
         .as_secs()
 }
 
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
+fn fill_os_random(out: &mut [u8]) -> bool {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+            && f.read_exact(out).is_ok()
+        {
+            return true;
+        }
+    }
+    false
 }
 
-fn sip_mac_tag(keys: [u64; 2], payload: &[u8]) -> [u8; 16] {
-    let mut h1 = 0x736f_6d65_7073_6575u64 ^ keys[0];
-    let mut h2 = 0x646f_7261_6e64_6f6du64 ^ keys[1];
-    for (idx, &byte) in payload.iter().enumerate() {
-        h1 ^= (byte as u64).wrapping_add((idx as u64).wrapping_mul(0x9E37_79B1));
-        h1 = h1.rotate_left(13).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        h2 ^= (byte as u64).rotate_left((idx % 64) as u32) ^ h1;
-        h2 = h2.rotate_right(17).wrapping_mul(0x94D0_49BB_1331_11EB);
+fn fallback_entropy_bytes(out: &mut [u8], counter: u64) {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let pid = std::process::id();
+    let mut seed = Vec::with_capacity(64);
+    for round in 0u64..4 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u32(pid);
+        h.write_u64(nanos);
+        h.write_u64(counter);
+        h.write_u64(round);
+        seed.extend_from_slice(&h.finish().to_be_bytes());
     }
-    h1 = splitmix64(h1 ^ (payload.len() as u64) ^ keys[1]);
-    h2 = splitmix64(h2 ^ (payload.len() as u64).rotate_left(29) ^ keys[0]);
-    let mut out = [0u8; 16];
-    out[..8].copy_from_slice(&h1.to_be_bytes());
-    out[8..].copy_from_slice(&h2.to_be_bytes());
-    out
+    let mut offset = 0;
+    let mut block_idx = 0u64;
+    while offset < out.len() {
+        seed.extend_from_slice(&block_idx.to_be_bytes());
+        let digest = sha256(&seed);
+        let take = (out.len() - offset).min(32);
+        out[offset..offset + take].copy_from_slice(&digest[..take]);
+        offset += take;
+        block_idx += 1;
+    }
+}
+
+fn next_confirm_nonce_hex() -> String {
+    static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut raw = [0u8; 16];
+    if !fill_os_random(&mut raw) {
+        fallback_entropy_bytes(&mut raw, seq);
+    }
+    // Mix monotonic counter into the last 8 bytes so even simultaneous calls cannot collide.
+    let seq_bytes = seq.to_be_bytes();
+    for i in 0..8 {
+        raw[8 + i] ^= seq_bytes[i];
+    }
+    encode_hex(&raw)
+}
+
+pub(crate) fn generate_approval_id() -> String {
+    format!("apr_{}", next_confirm_nonce_hex())
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -69,8 +292,8 @@ fn encode_hex(bytes: &[u8]) -> String {
     s
 }
 
-fn decode_hex_16(hex: &str) -> Option<[u8; 16]> {
-    if hex.len() != 32 {
+fn decode_hex_fixed<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    if hex.len() != N * 2 {
         return None;
     }
     let bytes = hex.as_bytes();
@@ -82,7 +305,7 @@ fn decode_hex_16(hex: &str) -> Option<[u8; 16]> {
             _ => None,
         }
     };
-    let mut out = [0u8; 16];
+    let mut out = [0u8; N];
     let (chunks, _) = bytes.as_chunks::<2>();
     for (i, chunk) in chunks.iter().enumerate() {
         let hi = hex_val(chunk[0])?;
@@ -92,73 +315,104 @@ fn decode_hex_16(hex: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn canonical_confirm_payload(expiry_secs: u64, request: &AgentActionRequest) -> Vec<u8> {
+fn canonical_confirm_payload(
+    expiry_secs: u64,
+    nonce_hex: &str,
+    request: &AgentActionRequest,
+) -> Vec<u8> {
     let args_json = serde_json::to_string(&request.args).unwrap_or_else(|_| "[]".to_string());
     let prompt = request.confirm.as_deref().unwrap_or("");
     format!(
-        "ct1|{expiry_secs}|{}|{}|{}|{}",
+        "ct2|{expiry_secs}|{nonce_hex}|{}|{}|{}|{}",
         request.r#ref, request.action, args_json, prompt
     )
     .into_bytes()
 }
 
-fn process_confirm_keys() -> [u64; 2] {
-    static KEYS: OnceLock<[u64; 2]> = OnceLock::new();
-    *KEYS.get_or_init(|| {
-        let s1 = RandomState::new();
-        let s2 = RandomState::new();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64;
-        let mut h1 = s1.build_hasher();
-        h1.write_u32(std::process::id());
-        h1.write_u64(nanos);
-        let mut h2 = s2.build_hasher();
-        h2.write_u64(nanos.rotate_left(19));
-        h2.write_u32(std::process::id() ^ 0xA5A5_5A5A);
-        [splitmix64(h1.finish()), splitmix64(h2.finish())]
+fn process_confirm_key() -> &'static [u8; 32] {
+    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let mut key = [0u8; 32];
+        if !fill_os_random(&mut key) {
+            fallback_entropy_bytes(&mut key, 0);
+        }
+        key
     })
 }
 
-/// Mints a stateless two-phase confirmation token bound to `request` and valid for `ttl`.
+/// Mints a short-lived two-phase `ct2` HMAC-SHA256 confirmation token with a unique
+/// single-use nonce, bound to `request` and valid for `ttl`.
 pub fn mint_confirm_token(request: &AgentActionRequest, ttl: Duration) -> String {
-    mint_confirm_token_at(request, current_unix_secs(), ttl, process_confirm_keys())
+    mint_confirm_token_at(request, current_unix_secs(), ttl, process_confirm_key())
 }
 
-/// Mints a confirmation token with an explicit timestamp and key pair (primarily for testing).
+/// Mints a `ct2` confirmation token with an explicit timestamp and HMAC key (primarily for testing).
 pub fn mint_confirm_token_at(
     request: &AgentActionRequest,
     now_secs: u64,
     ttl: Duration,
-    keys: [u64; 2],
+    key: &[u8],
 ) -> String {
-    let expiry_secs = now_secs.saturating_add(ttl.as_secs().max(1));
-    let payload = canonical_confirm_payload(expiry_secs, request);
-    let tag = sip_mac_tag(keys, &payload);
-    format!("ct1.{expiry_secs}.{}", encode_hex(&tag))
+    let nonce = next_confirm_nonce_hex();
+    mint_confirm_token_with_nonce(request, now_secs, ttl, key, &nonce)
 }
 
-/// Verifies a stateless two-phase confirmation token against `request` using current wall clock time.
+/// Mints a deterministic `ct2` confirmation token with an explicit timestamp, key, and 32-hex nonce.
+pub fn mint_confirm_token_with_nonce(
+    request: &AgentActionRequest,
+    now_secs: u64,
+    ttl: Duration,
+    key: &[u8],
+    nonce_hex: &str,
+) -> String {
+    let expiry_secs = now_secs.saturating_add(ttl.as_secs().max(1));
+    let normalized_nonce = nonce_hex.to_ascii_lowercase();
+    let payload = canonical_confirm_payload(expiry_secs, &normalized_nonce, request);
+    let tag = hmac_sha256(key, &payload);
+    format!("ct2.{expiry_secs}.{normalized_nonce}.{}", encode_hex(&tag))
+}
+
+/// Verifies a `ct2` HMAC-SHA256 confirmation token against `request` using current wall clock time.
 pub fn verify_confirm_token(
     token: &str,
     request: &AgentActionRequest,
 ) -> Result<(), ConfirmTokenError> {
-    verify_confirm_token_at(token, request, current_unix_secs(), process_confirm_keys())
+    verify_confirm_token_claims(token, request).map(|_| ())
 }
 
-/// Verifies a confirmation token against explicit timestamp and key pair (primarily for testing).
+/// Verifies a `ct2` confirmation token and returns its `(expiry_secs, nonce)` claims.
+pub fn verify_confirm_token_claims(
+    token: &str,
+    request: &AgentActionRequest,
+) -> Result<VerifiedConfirmToken, ConfirmTokenError> {
+    verify_confirm_token_at_claims(token, request, current_unix_secs(), process_confirm_key())
+}
+
+/// Verifies a `ct2` confirmation token against an explicit timestamp and HMAC key.
 pub fn verify_confirm_token_at(
     token: &str,
     request: &AgentActionRequest,
     now_secs: u64,
-    keys: [u64; 2],
+    key: &[u8],
 ) -> Result<(), ConfirmTokenError> {
+    verify_confirm_token_at_claims(token, request, now_secs, key).map(|_| ())
+}
+
+/// Verifies a `ct2` confirmation token against an explicit timestamp and HMAC key, returning claims.
+pub fn verify_confirm_token_at_claims(
+    token: &str,
+    request: &AgentActionRequest,
+    now_secs: u64,
+    key: &[u8],
+) -> Result<VerifiedConfirmToken, ConfirmTokenError> {
     let mut parts = token.split('.');
-    let Some("ct1") = parts.next() else {
+    let Some("ct2") = parts.next() else {
         return Err(ConfirmTokenError::Malformed);
     };
     let Some(exp_str) = parts.next() else {
+        return Err(ConfirmTokenError::Malformed);
+    };
+    let Some(nonce_str) = parts.next() else {
         return Err(ConfirmTokenError::Malformed);
     };
     let Some(hex_tag) = parts.next() else {
@@ -167,19 +421,27 @@ pub fn verify_confirm_token_at(
     if parts.next().is_some() {
         return Err(ConfirmTokenError::Malformed);
     }
+    if exp_str.is_empty() || !exp_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ConfirmTokenError::Malformed);
+    }
     let expiry_secs: u64 = exp_str.parse().map_err(|_| ConfirmTokenError::Malformed)?;
-    let provided_tag = decode_hex_16(hex_tag).ok_or(ConfirmTokenError::Malformed)?;
+    let _nonce_bytes = decode_hex_fixed::<16>(nonce_str).ok_or(ConfirmTokenError::Malformed)?;
+    let provided_tag = decode_hex_fixed::<32>(hex_tag).ok_or(ConfirmTokenError::Malformed)?;
     if now_secs > expiry_secs {
         return Err(ConfirmTokenError::Expired);
     }
-    let payload = canonical_confirm_payload(expiry_secs, request);
-    let expected_tag = sip_mac_tag(keys, &payload);
+    let normalized_nonce = nonce_str.to_ascii_lowercase();
+    let payload = canonical_confirm_payload(expiry_secs, &normalized_nonce, request);
+    let expected_tag = hmac_sha256(key, &payload);
     let diff = provided_tag
         .iter()
         .zip(expected_tag.iter())
         .fold(0u8, |acc, (&a, &b)| acc | (a ^ b));
     if diff == 0 {
-        Ok(())
+        Ok(VerifiedConfirmToken {
+            expiry_secs,
+            nonce: normalized_nonce,
+        })
     } else {
         Err(ConfirmTokenError::Mismatch)
     }
@@ -406,5 +668,69 @@ pub fn authorize_action(
         }
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc4231_hmac_sha256_vectors() {
+        // Test Case 1
+        let k1 = [0x0bu8; 20];
+        let d1 = b"Hi There";
+        assert_eq!(
+            encode_hex(&hmac_sha256(&k1, d1)),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+
+        // Test Case 2
+        assert_eq!(
+            encode_hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+
+        // Test Case 6 (key > 64 bytes)
+        let k6 = [0xaau8; 131];
+        let d6 = b"Test Using Larger Than Block-Size Key - Hash Key First";
+        assert_eq!(
+            encode_hex(&hmac_sha256(&k6, d6)),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn ct2_token_format_and_verification() {
+        let req = AgentActionRequest {
+            r#ref: "c1".to_string(),
+            component: "button".to_string(),
+            label: Some("Delete".to_string()),
+            section: None,
+            action: "press".to_string(),
+            args: vec![],
+            confirm: Some("Delete forever?".to_string()),
+        };
+        let key = b"test-hmac-key-32-bytes-012345678";
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let tok = mint_confirm_token_with_nonce(&req, 1_000, Duration::from_secs(60), key, nonce);
+        assert!(tok.starts_with("ct2.1060.0123456789abcdef0123456789abcdef."));
+        let claims = verify_confirm_token_at_claims(&tok, &req, 1_059, key).unwrap();
+        assert_eq!(claims.expiry_secs, 1_060);
+        assert_eq!(claims.nonce, nonce);
+        assert_eq!(
+            verify_confirm_token_at_claims(&tok, &req, 1_061, key),
+            Err(ConfirmTokenError::Expired)
+        );
+        // Old ct1 format must be rejected as malformed.
+        assert_eq!(
+            verify_confirm_token_at_claims(
+                "ct1.1060.0123456789abcdef0123456789abcdef",
+                &req,
+                1_000,
+                key
+            ),
+            Err(ConfirmTokenError::Malformed)
+        );
     }
 }

@@ -17,6 +17,8 @@ pub struct SwitchPartsConfig {
     pub confirm: Option<String>,
     disabled_fn: Option<BoolPredicate>,
     hidden_fn: Option<BoolPredicate>,
+    pending_fn: Option<BoolPredicate>,
+    error_fn: Option<StringOptGetter>,
 }
 
 impl SwitchPartsConfig {
@@ -36,6 +38,8 @@ impl SwitchPartsConfig {
             confirm: None,
             disabled_fn: None,
             hidden_fn: None,
+            pending_fn: None,
+            error_fn: None,
         }
     }
 
@@ -96,12 +100,29 @@ impl SwitchPartsConfig {
         self.hidden_fn = Some(Arc::new(f));
         self
     }
+
+    pub fn pending_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.pending_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn error_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        self.error_fn = Some(Arc::new(f));
+        self
+    }
 }
 
 /// Composed headless switch controller binding custom toggle views to
 /// `Switch` ARIA semantics, reactive `Checked` state, and `AgentRegistry`.
 #[derive(Clone)]
 pub struct SwitchParts {
+    id: String,
     handle: Option<AgentControlHandle>,
     label: String,
     get: BoolGetter,
@@ -111,6 +132,10 @@ pub struct SwitchParts {
 }
 
 impl SwitchParts {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     pub fn handle(&self) -> Option<&AgentControlHandle> {
         self.handle.as_ref()
     }
@@ -152,6 +177,7 @@ impl SwitchParts {
         view.accessible(true)
             .role(AccessibilityRole::Switch)
             .label(SharedString::from(self.label.clone()))
+            .test_id(&self.id)
             .accessibility_state(move || AccessibilityState {
                 disabled: disabled_fn.as_ref().is_some_and(|f| f()),
                 checked: Some(if get_state() {
@@ -186,6 +212,7 @@ pub fn use_switch_parts(config: SwitchPartsConfig) -> SwitchParts {
     let handle = with_agent_scope(scope, || {
         let mut desc = ComponentDescriptor::new("switch")
             .id(config.id)
+            .test_id(part_id.clone())
             .label(config.label)
             .auto_observe(true)
             .controlled_keys(["checked"])
@@ -220,10 +247,17 @@ pub fn use_switch_parts(config: SwitchPartsConfig) -> SwitchParts {
         if let Some(hf) = config.hidden_fn {
             desc = desc.hidden_fn(move || hf());
         }
+        if let Some(pf) = config.pending_fn {
+            desc = desc.pending_fn(move || pf());
+        }
+        if let Some(ef) = config.error_fn {
+            desc = desc.error_fn(move || ef());
+        }
         register_control(desc)
     });
 
     let parts = SwitchParts {
+        id: part_id.clone(),
         handle,
         label,
         get: get_ui,

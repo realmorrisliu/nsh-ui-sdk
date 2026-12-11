@@ -50,7 +50,6 @@ use serde_json::Value;
 
 use crate::agent::{AgentControlHandle, AgentScope, register_control, with_agent_scope};
 use crate::focus::{FocusScopeHandle, FocusScopeOptions, provide_focus_scope, use_focus_scope};
-use crate::inline::{AgentDisclosureLayerOptions, mount_disclosure_layer};
 use crate::parts_store::register_part_handle;
 use crate::roving::{
     RovingActivation, RovingFocus, RovingFocusOptions, RovingItemOptions, RovingOrientation,

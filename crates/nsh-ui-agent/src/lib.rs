@@ -12,6 +12,7 @@
 
 pub mod choice;
 pub mod guard;
+pub mod history;
 #[cfg(all(feature = "ipc-unix", unix))]
 pub mod ipc;
 #[cfg(feature = "mcp")]
@@ -23,15 +24,19 @@ pub mod wire;
 pub use choice::AgentChoice;
 pub use guard::{
     AgentActionRequest, AllowDecision, ConfirmTokenError, DEFAULT_CONFIRM_TOKEN_TTL,
-    ResolvedAction, authorize_action, is_redacted_field, mint_confirm_token, mint_confirm_token_at,
-    redact_value, resolve_action_synonym, resolve_closed_item_value, validate_closed_item,
-    verify_confirm_token, verify_confirm_token_at,
+    ResolvedAction, VerifiedConfirmToken, authorize_action, hmac_sha256, is_redacted_field,
+    mint_confirm_token, mint_confirm_token_at, mint_confirm_token_with_nonce, redact_value,
+    resolve_action_synonym, resolve_closed_item_value, sha256, validate_closed_item,
+    verify_confirm_token, verify_confirm_token_at, verify_confirm_token_at_claims,
+    verify_confirm_token_claims,
 };
+pub use history::{AgentHistory, AgentHistoryBatch, DEFAULT_HISTORY_MAX_BATCHES, UndoBatchResult};
 #[cfg(feature = "mcp")]
 pub use mcp::mcp_tool_definitions;
 pub use registry::{
-    ActOptions, ActionContext, ActionHandler, ActionOutcome, AgentRegistry, ComponentDescriptor,
-    ConfirmRequestHook, ContextActionHandler, ObserveGuard, OffPageDescriptor, RegistrationGuard,
+    ActOptions, ActionContext, ActionHandler, ActionOutcome, AgentRegistry, ApprovalStatus,
+    ClosedProbeHook, ComponentDescriptor, ConfirmRequestHook, ContextActionHandler,
+    HostApprovalHook, ObserveGuard, OffPageDescriptor, PendingApprovalInfo, RegistrationGuard,
     SettleGuard, current_change_source, with_source,
 };
 pub use types::{

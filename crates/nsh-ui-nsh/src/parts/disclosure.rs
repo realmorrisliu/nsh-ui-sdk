@@ -211,6 +211,7 @@ impl DisclosureParts {
         view.accessible(true)
             .role(AccessibilityRole::Button)
             .label(label.into())
+            .test_id(&self.id)
             .element_ref(&trigger_ref)
             .accessibility_controls(Some(content_ref))
             .accessibility_state(move || AccessibilityState {
@@ -250,6 +251,7 @@ pub fn use_disclosure_parts(config: DisclosurePartsConfig) -> DisclosureParts {
     let handle = with_agent_scope(scope, || {
         let mut desc = ComponentDescriptor::new(config.component)
             .id(config.id)
+            .test_id(part_id.clone())
             .label(config.label)
             .reveals(reveals)
             .auto_observe(true)

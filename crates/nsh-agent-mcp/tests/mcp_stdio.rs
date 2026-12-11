@@ -21,27 +21,83 @@ fn temp_socket_path(tag: &str) -> PathBuf {
 }
 
 #[test]
-fn cli_arg_parsing_handles_socket_preset_and_timeout() {
-    match parse_cli_args(["--app", "m3", "--timeout-ms", "2500"]).unwrap() {
+fn cli_arg_parsing_and_generic_socket_discovery() {
+    use nsh_agent_mcp::list_live_sockets_in;
+
+    let dir = PathBuf::from(format!(
+        "/tmp/nshd-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Explicit --socket and --list parsing
+    match parse_cli_args(["--socket=/tmp/custom.sock", "--timeout-ms", "2500"]).unwrap() {
         CliAction::Run {
             socket_path,
             timeout,
         } => {
-            assert!(socket_path.ends_with("m3/control.sock"));
+            assert_eq!(socket_path, PathBuf::from("/tmp/custom.sock"));
             assert_eq!(timeout.as_millis(), 2500);
         }
         other => panic!("unexpected action: {other:?}"),
     }
+    match parse_cli_args(["--list", "--socket-dir", dir.to_str().unwrap()]).unwrap() {
+        CliAction::List { discovery_dir } => assert_eq!(discovery_dir, dir),
+        other => panic!("unexpected action: {other:?}"),
+    }
+    assert!(parse_cli_args(["--timeout-ms", "0"]).is_err());
 
-    match parse_cli_args(["--socket=/tmp/custom.sock"]).unwrap() {
-        CliAction::Run { socket_path, .. } => {
-            assert_eq!(socket_path, PathBuf::from("/tmp/custom.sock"));
-        }
+    // Bind two live apps in `dir` + one stale non-socket file.
+    let reg_a = AgentRegistry::new();
+    reg_a.set_app_name("slowpage");
+    reg_a.set_windows(vec!["Library".to_string(), "Reader".to_string()]);
+    let sock_a = dir.join("slowpage-1001.sock");
+    let srv_a = IpcServer::bind(&sock_a, reg_a).unwrap();
+
+    let reg_b = AgentRegistry::new();
+    reg_b.set_app_name("m3");
+    reg_b.set_windows(vec!["Workspace".to_string()]);
+    let sock_b = dir.join("m3-1002.sock");
+    let srv_b = IpcServer::bind(&sock_b, reg_b).unwrap();
+
+    // Stale regular file with .sock extension must be ignored.
+    std::fs::write(dir.join("stale-9999.sock"), b"not a socket").unwrap();
+
+    let discovered = list_live_sockets_in(&dir);
+    assert_eq!(discovered.len(), 2);
+    assert_eq!(discovered[0].app.as_deref(), Some("m3"));
+    assert_eq!(discovered[0].windows, vec!["Workspace"]);
+    assert_eq!(discovered[1].app.as_deref(), Some("slowpage"));
+    assert_eq!(discovered[1].windows, vec!["Library", "Reader"]);
+
+    // --app discovers any live app generically (no hardcoded preset!)
+    match parse_cli_args(["--app", "slowpage", "--socket-dir", dir.to_str().unwrap()]).unwrap() {
+        CliAction::Run { socket_path, .. } => assert_eq!(socket_path, sock_a),
         other => panic!("unexpected action: {other:?}"),
     }
 
-    assert!(parse_cli_args(["--timeout-ms", "0"]).is_err());
-    assert!(parse_cli_args(["--app", "unknown"]).is_err());
+    // Unknown app error lists discovered apps
+    let err =
+        parse_cli_args(["--app", "missing", "--socket-dir", dir.to_str().unwrap()]).unwrap_err();
+    assert!(err.contains("slowpage") && err.contains("m3"), "err={err}");
+
+    // Ambiguous app (two live instances of same app) returns clear disambiguation error
+    let reg_a2 = AgentRegistry::new();
+    reg_a2.set_app_name("slowpage");
+    let sock_a2 = dir.join("slowpage-1003.sock");
+    let srv_a2 = IpcServer::bind(&sock_a2, reg_a2).unwrap();
+    let amb =
+        parse_cli_args(["--app", "slowpage", "--socket-dir", dir.to_str().unwrap()]).unwrap_err();
+    assert!(amb.contains("multiple live sockets"), "amb={amb}");
+
+    srv_a2.shutdown();
+    srv_b.shutdown();
+    srv_a.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -116,7 +172,7 @@ fn mcp_stdio_bridge_round_trip_confirm_and_auto_reconnect() {
         "nsh-agent-mcp"
     );
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     assert_eq!(responses[2]["result"]["isError"], false);
     assert!(
         responses[3]["result"]["content"][0]["text"]
@@ -194,4 +250,277 @@ fn mcp_stdio_bridge_round_trip_confirm_and_auto_reconnect() {
 
     let _ = AllowDecision::RequireConfirmation;
     server2.shutdown();
+}
+
+#[test]
+fn mcp_wait_matches_async_change_handles_already_satisfied_and_cleans_up_on_timeout() {
+    use nsh_ui_agent::ChangeSource;
+    use std::time::Duration;
+
+    let sock_path = temp_socket_path("wait");
+    let registry = AgentRegistry::new();
+    let pending = Arc::new(Mutex::new(true));
+    let pending_r = Arc::clone(&pending);
+    let _g = registry.register(
+        ComponentDescriptor::new("status")
+            .id("build.status")
+            .label("Build Status")
+            .pending_fn(move || *pending_r.lock().unwrap())
+            .state_fn(|| BTreeMap::from([("value".to_string(), json!("running"))])),
+    );
+
+    let server = IpcServer::bind(&sock_path, registry.clone()).unwrap();
+    let mut bridge = McpBridge::new(BridgeConfig::new(&sock_path));
+
+    // 1. Timeout case: pending remains true -> returns timedOut=true and cleans up subscription.
+    let timeout_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "nsh_wait",
+            "arguments": {
+                "ref": "Build Status",
+                "expect": { "pending": false },
+                "timeoutMs": 120
+            }
+        }
+    })
+    .to_string()
+        + "\n";
+    let mut out1 = Vec::new();
+    bridge
+        .run_stdio(&mut Cursor::new(timeout_req.as_bytes()), &mut out1)
+        .unwrap();
+    let resp1: Value = serde_json::from_str(String::from_utf8(out1).unwrap().trim()).unwrap();
+    assert_eq!(resp1["result"]["isError"], false);
+    let body1: Value =
+        serde_json::from_str(resp1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body1["matched"], false);
+    assert_eq!(body1["timedOut"], true);
+
+    // 2. Async match case: background thread flips pending=false and emits change after 40ms.
+    let reg_bg = registry.clone();
+    let pending_bg = Arc::clone(&pending);
+    let bg = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        *pending_bg.lock().unwrap() = false;
+        reg_bg.emit_change(
+            "build.status",
+            "pending",
+            json!(false),
+            json!(true),
+            "build-finished",
+            ChangeSource::Programmatic,
+        );
+    });
+
+    let wait_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "nsh_wait",
+            "arguments": {
+                "ref": "Build Status",
+                "expect": { "pending": false },
+                "timeoutMs": 2000
+            }
+        }
+    })
+    .to_string()
+        + "\n";
+    let mut out2 = Vec::new();
+    bridge
+        .run_stdio(&mut Cursor::new(wait_req.as_bytes()), &mut out2)
+        .unwrap();
+    bg.join().unwrap();
+    let resp2: Value = serde_json::from_str(String::from_utf8(out2).unwrap().trim()).unwrap();
+    assert_eq!(resp2["result"]["isError"], false);
+    let body2: Value =
+        serde_json::from_str(resp2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body2["matched"], true);
+    assert_eq!(body2["change"]["key"], "pending");
+
+    // 3. Already-satisfied case returns immediately with alreadySatisfied=true.
+    let already_req = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "nsh_wait",
+            "arguments": {
+                "ref": "Build Status",
+                "expect": { "pending": false },
+                "timeoutMs": 500
+            }
+        }
+    })
+    .to_string()
+        + "\n";
+    let mut out3 = Vec::new();
+    bridge
+        .run_stdio(&mut Cursor::new(already_req.as_bytes()), &mut out3)
+        .unwrap();
+    let resp3: Value = serde_json::from_str(String::from_utf8(out3).unwrap().trim()).unwrap();
+    let body3: Value =
+        serde_json::from_str(resp3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body3["matched"], true);
+    assert_eq!(body3["alreadySatisfied"], true);
+
+    server.shutdown();
+}
+
+#[test]
+fn experiment_mcp_wait_beats_snapshot_polling_in_calls_and_bytes() {
+    use nsh_ui_agent::ChangeSource;
+    use std::time::{Duration, Instant};
+
+    let sock_path = temp_socket_path("exp5");
+    let registry = AgentRegistry::new();
+    let pending = Arc::new(Mutex::new(true));
+    let pending_r = Arc::clone(&pending);
+
+    // Mount 25 realistic controls so snapshot polling reflects real desktop tree payload size.
+    let mut _guards = Vec::new();
+    for i in 0..25 {
+        _guards.push(
+            registry.register(
+                ComponentDescriptor::new("status")
+                    .id(format!("svc.{i}"))
+                    .label(format!("Background Worker {i}"))
+                    .state_fn(move || {
+                        BTreeMap::from([
+                            ("value".to_string(), json!("idle")),
+                            ("slot".to_string(), json!(i)),
+                        ])
+                    }),
+            ),
+        );
+    }
+    _guards.push(
+        registry.register(
+            ComponentDescriptor::new("status")
+                .id("deploy.job")
+                .label("Deploy Job")
+                .pending_fn(move || *pending_r.lock().unwrap())
+                .state_fn(|| BTreeMap::from([("value".to_string(), json!("deploying"))])),
+        ),
+    );
+
+    let server = IpcServer::bind(&sock_path, registry.clone()).unwrap();
+    let mut bridge = McpBridge::new(BridgeConfig::new(&sock_path));
+
+    // --- Baseline: polling `nsh_snapshot` every 25ms until Deploy Job has pending != true ---
+    let reg_poll = registry.clone();
+    let pend_poll = Arc::clone(&pending);
+    let bg_poll = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        *pend_poll.lock().unwrap() = false;
+        reg_poll.emit_change(
+            "deploy.job",
+            "pending",
+            json!(false),
+            json!(true),
+            "deploy-complete",
+            ChangeSource::Programmatic,
+        );
+    });
+
+    let poll_start = Instant::now();
+    let mut poll_calls = 0usize;
+    let mut poll_bytes = 0usize;
+    loop {
+        poll_calls += 1;
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": poll_calls,
+            "method": "tools/call",
+            "params": { "name": "nsh_snapshot", "arguments": {} }
+        })
+        .to_string()
+            + "\n";
+        let mut out = Vec::new();
+        bridge
+            .run_stdio(&mut Cursor::new(req.as_bytes()), &mut out)
+            .unwrap();
+        poll_bytes += out.len();
+        let resp: Value = serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
+        let snap: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let job = snap["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["label"] == "Deploy Job")
+            .unwrap();
+        if job.get("pending") != Some(&json!(true)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let poll_elapsed_ms = poll_start.elapsed().as_millis();
+    bg_poll.join().unwrap();
+
+    // --- New: single `nsh_wait` call over `observe`/`unobserve` ---
+    *pending.lock().unwrap() = true;
+    let reg_wait = registry.clone();
+    let pend_wait = Arc::clone(&pending);
+    let bg_wait = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        *pend_wait.lock().unwrap() = false;
+        reg_wait.emit_change(
+            "deploy.job",
+            "pending",
+            json!(false),
+            json!(true),
+            "deploy-complete",
+            ChangeSource::Programmatic,
+        );
+    });
+
+    let wait_start = Instant::now();
+    let wait_req = json!({
+        "jsonrpc": "2.0",
+        "id": 999,
+        "method": "tools/call",
+        "params": {
+            "name": "nsh_wait",
+            "arguments": {
+                "ref": "Deploy Job",
+                "expect": { "pending": false },
+                "timeoutMs": 2000
+            }
+        }
+    })
+    .to_string()
+        + "\n";
+    let mut wait_out = Vec::new();
+    bridge
+        .run_stdio(&mut Cursor::new(wait_req.as_bytes()), &mut wait_out)
+        .unwrap();
+    let wait_elapsed_ms = wait_start.elapsed().as_millis();
+    let wait_bytes = wait_out.len();
+    bg_wait.join().unwrap();
+
+    let wait_resp: Value =
+        serde_json::from_str(String::from_utf8(wait_out).unwrap().trim()).unwrap();
+    let wait_body: Value =
+        serde_json::from_str(wait_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(wait_body["matched"], true);
+
+    assert!(
+        poll_calls >= 3,
+        "expected polling to take multiple calls, got {poll_calls}"
+    );
+    assert!(
+        wait_bytes < poll_bytes,
+        "expected nsh_wait ({wait_bytes}B) < polling ({poll_bytes}B)"
+    );
+    eprintln!(
+        "[Exp5] MCP calls: {poll_calls} -> 1 | responseBytes: {poll_bytes}B -> {wait_bytes}B (-{:.1}%) | elapsedMs: {poll_elapsed_ms}ms vs {wait_elapsed_ms}ms",
+        (1.0 - (wait_bytes as f64 / poll_bytes as f64)) * 100.0
+    );
+
+    server.shutdown();
 }

@@ -128,13 +128,12 @@ pub type IpcDispatcher = Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync>;
 /// Thread-safe host authorization policy for IPC `act` requests.
 pub type AllowPolicy = Arc<dyn Fn(&AgentActionRequest) -> bool + Send + Sync>;
 
-/// Returns the default Unix socket path per `nsh-agent/0.2` §3.1:
-/// `$XDG_RUNTIME_DIR/nsh-agent-<pid>.sock`, or a per-user `0o700` subdirectory under
+/// Returns the per-user directory used for `nsh-agent/0.3` Unix domain sockets:
+/// `$XDG_RUNTIME_DIR` if set, otherwise a `0o700` per-UID subdirectory under
 /// `$TMPDIR` / `std::env::temp_dir()`.
-pub fn default_socket_path() -> PathBuf {
-    let sock_name = format!("nsh-agent-{}.sock", std::process::id());
+pub fn default_socket_dir() -> PathBuf {
     if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(runtime_dir).join(sock_name);
+        return PathBuf::from(runtime_dir);
     }
 
     let base = std::env::var_os("TMPDIR")
@@ -151,12 +150,119 @@ pub fn default_socket_path() -> PathBuf {
         && meta.uid() == euid
     {
         let _ = fs::set_permissions(&user_dir, Permissions::from_mode(0o700));
-        return user_dir.join(sock_name);
+        return user_dir;
     }
-    base.join(sock_name)
+    base
 }
 
-/// Dispatches a non-streaming `nsh-agent/0.2` [`IpcRequest`] (`ping`, `snapshot`, `query`, `act`)
+/// Returns the default Unix socket path per `nsh-agent/0.3` §3.1:
+/// `<default_socket_dir>/nsh-agent-<pid>.sock`.
+pub fn default_socket_path() -> PathBuf {
+    default_socket_dir().join(format!("nsh-agent-{}.sock", std::process::id()))
+}
+
+/// Returns a convention-based Unix socket path for a named application:
+/// `<default_socket_dir>/<sanitized_app>-<pid>.sock`.
+pub fn app_socket_path(app: &str) -> PathBuf {
+    let sanitized: String = app
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let prefix = if sanitized.is_empty() {
+        "nsh-agent".to_string()
+    } else {
+        sanitized
+    };
+    default_socket_dir().join(format!("{prefix}-{}.sock", std::process::id()))
+}
+
+/// Live `nsh-agent/0.3` Unix domain socket discovered by probing a socket directory.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DiscoveredSocket {
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<String>,
+}
+
+fn infer_app_from_filename(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    if stem.is_empty() {
+        return None;
+    }
+    if let Some((prefix, suffix)) = stem.rsplit_once('-')
+        && !prefix.is_empty()
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(prefix.to_string());
+    }
+    Some(stem.to_string())
+}
+
+/// Scans `dir` for live `nsh-agent/0.3` `.sock` Unix domain sockets by sending a
+/// short-timeout `ping` probe to each candidate, skipping stale or unresponsive files.
+pub fn discover_sockets_in(dir: &Path, probe_timeout: Duration) -> Vec<DiscoveredSocket> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("sock") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_socket() {
+            continue;
+        }
+        let req = IpcRequest::new(IpcId::Number(1), "ping", json!({}));
+        let Ok(resp) = send_request(&path, &req, probe_timeout) else {
+            continue;
+        };
+        if !resp.ok {
+            continue;
+        }
+        let ping: Result<PingResult, _> =
+            serde_json::from_value(resp.result.unwrap_or(Value::Null));
+        let Ok(ping) = ping else {
+            continue;
+        };
+        let app = ping.app.or_else(|| infer_app_from_filename(&path));
+        found.push(DiscoveredSocket {
+            path,
+            app,
+            pid: Some(ping.pid),
+            windows: ping.windows,
+        });
+    }
+    found.sort_by(|a, b| {
+        a.app
+            .cmp(&b.app)
+            .then_with(|| a.pid.cmp(&b.pid))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    found
+}
+
+/// Scans [`default_socket_dir()`] for live `nsh-agent/0.3` Unix domain sockets.
+pub fn discover_sockets(probe_timeout: Duration) -> Vec<DiscoveredSocket> {
+    discover_sockets_in(&default_socket_dir(), probe_timeout)
+}
+
+/// Dispatches a non-streaming `nsh-agent/0.3` [`IpcRequest`] (`ping`, `snapshot`, `query`, `act`)
 /// against `registry`.
 ///
 /// `confirm`-gated actions remain fail-closed when `allow` is `None`.
@@ -166,10 +272,15 @@ pub fn dispatch_request(
     allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
 ) -> IpcResponse {
     match req.method.as_str() {
-        "ping" => match serde_json::to_value(PingResult::current_rust()) {
-            Ok(val) => IpcResponse::ok(req.id.clone(), val),
-            Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),
-        },
+        "ping" => {
+            let ping = PingResult::current_rust()
+                .with_app(registry.app_name())
+                .with_windows(registry.windows());
+            match serde_json::to_value(ping) {
+                Ok(val) => IpcResponse::ok(req.id.clone(), val),
+                Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),
+            }
+        }
         "snapshot" => {
             let params: AgentSnapshotOptions = match serde_json::from_value(req.params.clone()) {
                 Ok(p) => p,
@@ -1125,6 +1236,11 @@ impl IpcClient {
             writer,
             buffered_events: VecDeque::new(),
         })
+    }
+
+    /// Updates the socket read timeout (useful for bounded event-wait loops).
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.reader.get_ref().set_read_timeout(timeout)
     }
 
     /// Sends `req` and reads lines until the matching [`IpcResponse`] arrives.

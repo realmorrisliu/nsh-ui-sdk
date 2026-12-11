@@ -8,12 +8,18 @@ fn mcp_tool_definitions_expose_snapshot_query_act() {
     let tools = defs
         .as_array()
         .expect("tool definitions should be an array");
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
 
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["nsh_snapshot", "nsh_query", "nsh_act", "nsh_ping"]
+        vec![
+            "nsh_snapshot",
+            "nsh_query",
+            "nsh_act",
+            "nsh_ping",
+            "nsh_wait"
+        ]
     );
 
     for tool in tools {
@@ -26,8 +32,11 @@ fn mcp_tool_definitions_expose_snapshot_query_act() {
     assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
     assert_eq!(tools[0]["annotations"]["untrustedContentHint"], true);
     assert_eq!(tools[1]["annotations"]["readOnlyHint"], true);
+    assert!(tools[1]["inputSchema"]["properties"]["closed"].is_object());
     assert_eq!(tools[2]["annotations"]["readOnlyHint"], false);
     assert_eq!(tools[2]["annotations"]["consequentialHint"], true);
+    assert_eq!(tools[3]["annotations"]["readOnlyHint"], true);
+    assert_eq!(tools[4]["annotations"]["readOnlyHint"], true);
 
     let act_tool = &tools[2];
     assert_eq!(
@@ -38,4 +47,10 @@ fn mcp_tool_definitions_expose_snapshot_query_act() {
     let step_props = &act_tool["inputSchema"]["properties"]["steps"]["items"]["properties"];
     assert!(step_props["row"].is_object());
     assert!(step_props["confirmToken"].is_object());
+    assert!(step_props["approvalId"].is_object());
+
+    let wait_props = &tools[4]["inputSchema"]["properties"];
+    assert!(wait_props["ref"].is_object());
+    assert!(wait_props["expect"].is_object());
+    assert!(wait_props["timeoutMs"].is_object());
 }

@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -10,8 +10,9 @@ use serde_json::Value;
 
 use crate::guard::{
     AgentActionRequest, AllowDecision, ConfirmTokenError, DEFAULT_CONFIRM_TOKEN_TTL,
-    authorize_action, is_redacted_field, mint_confirm_token, redact_value, resolve_action_synonym,
-    resolve_closed_item_value, validate_closed_item, verify_confirm_token,
+    authorize_action, generate_approval_id, is_redacted_field, mint_confirm_token, redact_value,
+    resolve_action_synonym, resolve_closed_item_value, validate_closed_item,
+    verify_confirm_token_claims,
 };
 use crate::types::{
     AgentComponent, AgentErrorCode, AgentItem, AgentQueryOptions, AgentQueryResult,
@@ -20,6 +21,17 @@ use crate::types::{
     REDACTED,
 };
 use crate::wire::{ActResult, SnapshotResult};
+
+fn confirm_token_error_detail(err: ConfirmTokenError) -> &'static str {
+    match err {
+        ConfirmTokenError::Expired => "Confirmation token expired",
+        ConfirmTokenError::Malformed => "Malformed confirmation token",
+        ConfirmTokenError::Mismatch => {
+            "Confirmation token does not match requested action or arguments"
+        }
+        ConfirmTokenError::Replayed => "Confirmation token has already been used",
+    }
+}
 
 thread_local! {
     static ACTIVE_SOURCE: Cell<Option<ChangeSource>> = const { Cell::new(None) };
@@ -91,6 +103,25 @@ pub type VersionFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub type ObserveListener = Arc<dyn Fn(&ObservedChange) + Send + Sync>;
 pub type SettleHook = Arc<dyn Fn() + Send + Sync>;
 pub type ConfirmRequestHook = Arc<dyn Fn(&AgentActionRequest, &str) + Send + Sync>;
+pub type HostApprovalHook = Arc<dyn Fn(&str, &AgentActionRequest) + Send + Sync>;
+pub type ClosedProbeHook = Arc<dyn Fn(&AgentRegistry) + Send + Sync>;
+
+/// Lifecycle status of an out-of-band host approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Denied,
+}
+
+/// Snapshot of a pending/resolved out-of-band host approval request for host UI rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingApprovalInfo {
+    pub id: String,
+    pub request: AgentActionRequest,
+    pub expires_at_secs: u64,
+    pub status: ApprovalStatus,
+}
 
 /// Execution context passed to [`ComponentDescriptor::action_with_context`] handlers.
 ///
@@ -158,6 +189,7 @@ impl ActionContext {
 #[derive(Clone)]
 pub struct ComponentDescriptor {
     pub id: Option<String>,
+    pub test_id: Option<String>,
     pub component: String,
     pub label: Option<LabelFn>,
     pub state: StateFn,
@@ -168,6 +200,8 @@ pub struct ComponentDescriptor {
     pub text: Option<TextFn>,
     pub disabled: Option<BoolFn>,
     pub hidden: Option<BoolFn>,
+    pub pending: Option<BoolFn>,
+    pub error: Option<LabelFn>,
     pub secret: bool,
     pub closed: bool,
     pub reveals: bool,
@@ -182,6 +216,7 @@ impl ComponentDescriptor {
     pub fn new(component: impl Into<String>) -> Self {
         Self {
             id: None,
+            test_id: None,
             component: component.into(),
             label: None,
             state: Arc::new(BTreeMap::new),
@@ -192,6 +227,8 @@ impl ComponentDescriptor {
             text: None,
             disabled: None,
             hidden: None,
+            pending: None,
+            error: None,
             secret: false,
             closed: false,
             reveals: false,
@@ -205,6 +242,18 @@ impl ComponentDescriptor {
 
     pub fn id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
+        self
+    }
+
+    /// Associates a stable `nsh test` `testID` with this control so dev-time
+    /// workflows can bridge from semantic refs to `nsh test --attach` (`id:<testId>`).
+    pub fn test_id(mut self, test_id: impl Into<String>) -> Self {
+        let tid = test_id.into();
+        self.test_id = if tid.trim().is_empty() {
+            None
+        } else {
+            Some(tid)
+        };
         self
     }
 
@@ -324,6 +373,43 @@ impl ComponentDescriptor {
         F: Fn() -> bool + Send + Sync + 'static,
     {
         self.hidden = Some(Arc::new(f));
+        self
+    }
+
+    /// Marks the control's async `pending` state (exposed as `"pending": true` when active).
+    pub fn pending(mut self, pending: bool) -> Self {
+        self.pending = Some(Arc::new(move || pending));
+        self
+    }
+
+    /// Dynamic async `pending` predicate (exposed as `"pending": true` when returning `true`).
+    pub fn pending_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.pending = Some(Arc::new(f));
+        self
+    }
+
+    /// Sets a static validation/operation error message exposed under `"error"`.
+    pub fn error(mut self, msg: impl Into<String>) -> Self {
+        let msg = msg.into();
+        self.error = Some(Arc::new(move || {
+            if msg.is_empty() {
+                None
+            } else {
+                Some(msg.clone())
+            }
+        }));
+        self
+    }
+
+    /// Dynamic validation/operation error provider exposed under `"error"` when non-empty.
+    pub fn error_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        self.error = Some(Arc::new(f));
         self
     }
 
@@ -577,6 +663,7 @@ struct LiveEntry {
     token: u64,
     r#ref: String,
     id: String,
+    test_id: Option<String>,
     explicit_id: bool,
     component: String,
     scope: AgentScopeMeta,
@@ -587,6 +674,8 @@ struct LiveEntry {
     text: Option<TextFn>,
     disabled: Option<BoolFn>,
     hidden: Option<BoolFn>,
+    pending: Option<BoolFn>,
+    error: Option<LabelFn>,
     secret: bool,
     closed: bool,
     reveals: bool,
@@ -652,6 +741,12 @@ struct RegistryInner {
     two_phase_confirm: bool,
     confirm_token_ttl: Duration,
     confirm_request_hook: Option<ConfirmRequestHook>,
+    host_approval_hook: Option<HostApprovalHook>,
+    closed_probe_hook: Option<ClosedProbeHook>,
+    app_name: Option<String>,
+    windows: Vec<String>,
+    consumed_confirm_nonces: HashMap<String, u64>,
+    host_approvals: HashMap<String, PendingApprovalInfo>,
 }
 
 impl RegistryInner {
@@ -678,6 +773,12 @@ impl RegistryInner {
             two_phase_confirm: false,
             confirm_token_ttl: DEFAULT_CONFIRM_TOKEN_TTL,
             confirm_request_hook: None,
+            host_approval_hook: None,
+            closed_probe_hook: None,
+            app_name: None,
+            windows: Vec::new(),
+            consumed_confirm_nonces: HashMap::new(),
+            host_approvals: HashMap::new(),
         }
     }
 
@@ -1034,6 +1135,7 @@ impl AgentRegistry {
             token,
             r#ref: r#ref.clone(),
             id: id.clone(),
+            test_id: descriptor.test_id,
             explicit_id,
             component: descriptor.component,
             scope: descriptor.scope,
@@ -1044,6 +1146,8 @@ impl AgentRegistry {
             text: descriptor.text,
             disabled: descriptor.disabled,
             hidden: descriptor.hidden,
+            pending: descriptor.pending,
+            error: descriptor.error,
             secret: descriptor.secret,
             closed: descriptor.closed,
             reveals: descriptor.reveals,
@@ -1217,6 +1321,7 @@ impl AgentRegistry {
             r#ref: r#ref.clone(),
             component: descriptor.component.clone(),
             label: initial_label.clone(),
+            test_id: None,
             section: section.clone(),
             row: row.clone(),
             confirm: confirm.clone(),
@@ -1467,6 +1572,159 @@ impl AgentRegistry {
         inner.confirm_request_hook = None;
     }
 
+    /// Configures a host-side hook invoked when an action requires out-of-band human approval
+    /// (`AllowDecision::RequireHostApproval`). Unlike `confirmToken`, no executable token is
+    /// returned to the untrusted caller; the host UI must call [`Self::approve_request`] or
+    /// [`Self::deny_request`] in-process.
+    pub fn set_host_approval_hook<F>(&self, hook: F)
+    where
+        F: Fn(&str, &AgentActionRequest) + Send + Sync + 'static,
+    {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.host_approval_hook = Some(Arc::new(hook));
+    }
+
+    /// Clears any previously installed out-of-band host approval hook.
+    pub fn clear_host_approval_hook(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.host_approval_hook = None;
+    }
+
+    /// Configures an optional host hook invoked on demand when `query({ closed: true })`
+    /// probes for cold-start unmounted or closed subtrees (e.g., to call `declare_off_page`).
+    pub fn set_closed_probe_hook<F>(&self, hook: F)
+    where
+        F: Fn(&AgentRegistry) + Send + Sync + 'static,
+    {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.closed_probe_hook = Some(Arc::new(hook));
+    }
+
+    /// Clears any previously installed closed-subtree probe hook.
+    pub fn clear_closed_probe_hook(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.closed_probe_hook = None;
+    }
+
+    /// Sets the logical application identifier reported by `ping` and socket discovery.
+    pub fn set_app_name(&self, app: impl Into<String>) {
+        let name = app.into();
+        let trimmed = name.trim().to_string();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.app_name = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+    }
+
+    /// Returns the configured logical application identifier, if any.
+    pub fn app_name(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .app_name
+            .clone()
+    }
+
+    /// Sets the active window identifiers/titles reported in `ping.windows`.
+    pub fn set_windows(&self, windows: Vec<String>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.windows = windows;
+    }
+
+    /// Returns the configured window identifiers/titles reported in `ping.windows`.
+    pub fn windows(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .windows
+            .clone()
+    }
+
+    /// Marks a pending out-of-band host approval request as approved for a single execution.
+    /// Returns `false` if the request does not exist, has expired, or was already resolved.
+    pub fn approve_request(&self, approval_id: &str) -> bool {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .host_approvals
+            .retain(|_, info| info.expires_at_secs >= now_secs);
+        let Some(entry) = inner.host_approvals.get_mut(approval_id) else {
+            return false;
+        };
+        if entry.status != ApprovalStatus::Pending {
+            return false;
+        }
+        entry.status = ApprovalStatus::Approved;
+        true
+    }
+
+    /// Marks a pending out-of-band host approval request as denied.
+    /// Returns `false` if the request does not exist, has expired, or was already resolved.
+    pub fn deny_request(&self, approval_id: &str) -> bool {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .host_approvals
+            .retain(|_, info| info.expires_at_secs >= now_secs);
+        let Some(entry) = inner.host_approvals.get_mut(approval_id) else {
+            return false;
+        };
+        if entry.status != ApprovalStatus::Pending {
+            return false;
+        }
+        entry.status = ApprovalStatus::Denied;
+        true
+    }
+
+    /// Lists all non-expired pending out-of-band host approval requests for host UI rendering.
+    pub fn pending_approvals(&self) -> Vec<PendingApprovalInfo> {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .host_approvals
+            .retain(|_, info| info.expires_at_secs >= now_secs);
+        inner
+            .host_approvals
+            .values()
+            .filter(|info| info.status == ApprovalStatus::Pending)
+            .cloned()
+            .collect()
+    }
+
+    fn verify_and_consume_confirm_token(
+        &self,
+        token: &str,
+        auth_req: &AgentActionRequest,
+    ) -> Result<(), ConfirmTokenError> {
+        let claims = verify_confirm_token_claims(token, auth_req)?;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .consumed_confirm_nonces
+            .retain(|_, &mut expiry| expiry >= now_secs);
+        if inner.consumed_confirm_nonces.contains_key(&claims.nonce) {
+            return Err(ConfirmTokenError::Replayed);
+        }
+        inner
+            .consumed_confirm_nonces
+            .insert(claims.nonce, claims.expiry_secs);
+        Ok(())
+    }
+
     /// Returns a semantic snapshot of visible live (and optionally `offPage`) controls,
     /// capped at `options.limit` (default `MAX_SNAPSHOT_COMPONENTS = 100`; `0` = unlimited)
     /// along with an optional `more` remainder count.
@@ -1543,7 +1801,15 @@ impl AgentRegistry {
     }
 
     /// Queries registered components or performs uncapped item search when `options.within` is set.
+    ///
+    /// When `options.closed == Some(true)`, invokes any registered closed-probe hook and safely
+    /// probes non-confirm, non-disabled `reveals: true` controls (temporarily mounting inactive
+    /// tabs/disclosures and immediately restoring their prior state) so cold-start subtrees
+    /// become retained `offPage: true` entries without bypassing any guardrails.
     pub fn query(&self, options: &AgentQueryOptions) -> AgentQueryResult {
+        if options.closed == Some(true) {
+            self.probe_closed_revealers();
+        }
         if let Some(within) = options.within.as_deref().filter(|s| !s.is_empty()) {
             let include_off_page = options.include_off_page_or_default();
             let (live_entries, off_page_entries) = {
@@ -1686,12 +1952,42 @@ impl AgentRegistry {
     }
 
     /// Executes semantic action steps sequentially and returns the full [`ActResult`]
-    /// summary (`ok`, `stopped_at`, `appeared`, and `results`).
+    /// summary (`ok`, `stopped_at`, `appeared`, `changes`, and `results`).
     pub fn act_batch(&self, steps: &[AgentStep], options: ActOptions<'_>) -> ActResult {
-        let initial_refs: HashSet<String> = {
+        let (initial_refs, auto_observe_before) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.live_order.iter().cloned().collect()
+            let refs: HashSet<String> = inner.live_order.iter().cloned().collect();
+            let auto_entries = inner
+                .snapshot_live_entries()
+                .into_iter()
+                .filter(|e| e.auto_observe && !is_hidden(e))
+                .map(|e| {
+                    let seq = inner.last_change_by_id.get(&e.id).copied().unwrap_or(0);
+                    (e, seq)
+                })
+                .collect::<Vec<_>>();
+            drop(inner);
+            let snapshots: Vec<_> = auto_entries
+                .into_iter()
+                .map(|(e, seq)| {
+                    let st = read_raw_state(&e);
+                    (e, st, seq)
+                })
+                .collect();
+            (refs, snapshots)
         };
+
+        let captured_changes: Arc<Mutex<Vec<ObservedChange>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_writer = Arc::clone(&captured_changes);
+        let _observe_guard = self.observe(
+            move |change| {
+                captured_writer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(change.clone());
+            },
+            ObserveOptions::default(),
+        );
 
         let mut results = Vec::with_capacity(steps.len());
         let mut stopped_at = None;
@@ -1705,6 +2001,27 @@ impl AgentRegistry {
                 break;
             }
         }
+
+        // Capture cascading state mutations on sibling `auto_observe` controls whose
+        // reactive signals changed as a side effect of any step in this batch.
+        for (entry, before_state, before_seq) in auto_observe_before {
+            let still_live = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner
+                    .entries_by_id
+                    .get(&entry.id)
+                    .is_some_and(|cur| cur.token == entry.token)
+            };
+            if still_live && !is_hidden(&entry) {
+                self.emit_auto_observe_diff(&entry, &before_state, before_seq);
+            }
+        }
+
+        drop(_observe_guard);
+        let changes = captured_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
 
         let appeared: Vec<String> = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1721,7 +2038,87 @@ impl AgentRegistry {
             ok,
             stopped_at,
             appeared,
+            changes,
             results,
+        }
+    }
+
+    fn probe_closed_revealers(&self) {
+        let (probe_hook, revealers) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let revealers: Vec<Arc<LiveEntry>> = inner
+                .snapshot_live_entries()
+                .into_iter()
+                .filter(|e| e.reveals && !is_hidden(e))
+                .collect();
+            (inner.closed_probe_hook.clone(), revealers)
+        };
+
+        if let Some(hook) = probe_hook {
+            hook(self);
+        }
+
+        let no_opts = ActOptions::default();
+        for rev in revealers {
+            let raw_state = read_raw_state(&rev);
+            // Strictly fail-closed: never probe disabled, hidden, or confirm-gated revealers.
+            if is_hidden(&rev) || is_disabled(&rev, &raw_state) || effective_confirm(&rev).is_some()
+            {
+                continue;
+            }
+            let ctx = ActionContext {
+                registry: self.clone(),
+                r#ref: rev.r#ref.clone(),
+                id: rev.id.clone(),
+            };
+
+            // 1. Boolean open/close revealer (disclosure, dialog, collapsible) currently closed.
+            if raw_state.get("open") == Some(&Value::Bool(false))
+                && let Some((_, set_open)) = rev.actions.iter().find(|(n, _)| n == "setOpen")
+            {
+                let opened = with_source(ChangeSource::Programmatic, || {
+                    set_open.invoke(&ctx, &[Value::Bool(true)])
+                });
+                if matches!(opened, ActionOutcome::Ok) {
+                    self.run_settle(&no_opts);
+                    let _ = with_source(ChangeSource::Programmatic, || {
+                        set_open.invoke(&ctx, &[Value::Bool(false)])
+                    });
+                    self.run_settle(&no_opts);
+                }
+                continue;
+            }
+
+            // 2. Multi-panel collection revealer (tabs, segmented panel) with inactive items.
+            if let Some(items) = read_items(&rev)
+                && let Some((_, set_value)) = rev.actions.iter().find(|(n, _)| n == "setValue")
+                && let Some(original) = raw_state.get("value").cloned()
+                && !original.is_null()
+            {
+                let mut switched = false;
+                for item in items {
+                    if item.is_disabled() {
+                        continue;
+                    }
+                    let next_val = Value::String(item.value);
+                    if next_val == original {
+                        continue;
+                    }
+                    let res = with_source(ChangeSource::Programmatic, || {
+                        set_value.invoke(&ctx, &[next_val])
+                    });
+                    if matches!(res, ActionOutcome::Ok) {
+                        switched = true;
+                        self.run_settle(&no_opts);
+                    }
+                }
+                if switched {
+                    let _ = with_source(ChangeSource::Programmatic, || {
+                        set_value.invoke(&ctx, &[original])
+                    });
+                    self.run_settle(&no_opts);
+                }
+            }
         }
     }
 
@@ -1750,7 +2147,14 @@ impl AgentRegistry {
 
     fn execute_step(&self, step: &AgentStep, options: &ActOptions<'_>) -> AgentStepResult {
         let row_filter = non_empty_opt(step.row.as_deref());
-        let (live_entries, off_page_entries, two_phase_enabled, confirm_ttl, confirm_hook) = {
+        let (
+            live_entries,
+            off_page_entries,
+            two_phase_enabled,
+            confirm_ttl,
+            confirm_hook,
+            host_approval_hook,
+        ) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             (
                 inner.snapshot_live_entries(),
@@ -1758,6 +2162,7 @@ impl AgentRegistry {
                 inner.two_phase_confirm,
                 inner.confirm_token_ttl,
                 inner.confirm_request_hook.clone(),
+                inner.host_approval_hook.clone(),
             )
         };
 
@@ -1918,23 +2323,15 @@ impl AgentRegistry {
                 }
                 AllowDecision::RequireConfirmation => {
                     if let Some(token) = step.confirm_token.as_deref() {
-                        match verify_confirm_token(token, &auth_req) {
-                            Ok(()) => {}
-                            Err(token_err) => {
-                                let detail = match token_err {
-                                    ConfirmTokenError::Expired => "Confirmation token expired",
-                                    ConfirmTokenError::Malformed => "Malformed confirmation token",
-                                    ConfirmTokenError::Mismatch => {
-                                        "Confirmation token does not match requested action or arguments"
-                                    }
-                                };
-                                return AgentStepResult::failure(
-                                    &target_ref,
-                                    &step.action,
-                                    AgentErrorCode::ConfirmationDenied,
-                                )
-                                .with_detail(detail);
-                            }
+                        if let Err(token_err) =
+                            self.verify_and_consume_confirm_token(token, &auth_req)
+                        {
+                            return AgentStepResult::failure(
+                                &target_ref,
+                                &step.action,
+                                AgentErrorCode::ConfirmationDenied,
+                            )
+                            .with_detail(confirm_token_error_detail(token_err));
                         }
                     } else {
                         let token = mint_confirm_token(&auth_req, confirm_ttl);
@@ -1954,26 +2351,105 @@ impl AgentRegistry {
                         .with_detail(prompt);
                     }
                 }
-            }
-        } else if auth_req.confirm.is_some() {
-            if let Some(token) = step.confirm_token.as_deref() {
-                match verify_confirm_token(token, &auth_req) {
-                    Ok(()) => {}
-                    Err(token_err) => {
-                        let detail = match token_err {
-                            ConfirmTokenError::Expired => "Confirmation token expired",
-                            ConfirmTokenError::Malformed => "Malformed confirmation token",
-                            ConfirmTokenError::Mismatch => {
-                                "Confirmation token does not match requested action or arguments"
+                AllowDecision::RequireHostApproval => {
+                    let now_secs = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let prompt = auth_req
+                        .confirm
+                        .clone()
+                        .unwrap_or_else(|| "Host approval required".to_string());
+                    if let Some(approval_id) = step.approval_id.as_deref() {
+                        let outcome = {
+                            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            inner
+                                .host_approvals
+                                .retain(|_, info| info.expires_at_secs >= now_secs);
+                            match inner.host_approvals.get(approval_id) {
+                                None => Err((
+                                    AgentErrorCode::ConfirmationDenied,
+                                    "Approval request not found, expired, or already used"
+                                        .to_string(),
+                                )),
+                                Some(entry)
+                                    if entry.request.r#ref != auth_req.r#ref
+                                        || entry.request.action != auth_req.action
+                                        || entry.request.args != auth_req.args
+                                        || entry.request.confirm != auth_req.confirm =>
+                                {
+                                    Err((
+                                        AgentErrorCode::ConfirmationDenied,
+                                        "Approval request does not match requested action or arguments"
+                                            .to_string(),
+                                    ))
+                                }
+                                Some(entry) if entry.status == ApprovalStatus::Pending => Err((
+                                    AgentErrorCode::PendingApproval,
+                                    prompt.clone(),
+                                )),
+                                Some(entry) if entry.status == ApprovalStatus::Denied => {
+                                    inner.host_approvals.remove(approval_id);
+                                    Err((
+                                        AgentErrorCode::ConfirmationDenied,
+                                        "Host denied approval".to_string(),
+                                    ))
+                                }
+                                Some(_) => {
+                                    // Approved: consume atomically for single-use execution.
+                                    inner.host_approvals.remove(approval_id);
+                                    Ok(())
+                                }
                             }
                         };
+                        if let Err((code, detail)) = outcome {
+                            let mut res = AgentStepResult::failure(&target_ref, &step.action, code)
+                                .with_detail(detail);
+                            if res.error == Some(AgentErrorCode::PendingApproval) {
+                                res = res.with_approval_id(approval_id);
+                            }
+                            return res;
+                        }
+                    } else {
+                        let approval_id = generate_approval_id();
+                        let expires_at_secs = now_secs.saturating_add(confirm_ttl.as_secs().max(1));
+                        {
+                            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            inner
+                                .host_approvals
+                                .retain(|_, info| info.expires_at_secs >= now_secs);
+                            inner.host_approvals.insert(
+                                approval_id.clone(),
+                                PendingApprovalInfo {
+                                    id: approval_id.clone(),
+                                    request: auth_req.clone(),
+                                    expires_at_secs,
+                                    status: ApprovalStatus::Pending,
+                                },
+                            );
+                        }
+                        if let Some(hook) = &host_approval_hook {
+                            hook(&approval_id, &auth_req);
+                        }
                         return AgentStepResult::failure(
                             &target_ref,
                             &step.action,
-                            AgentErrorCode::ConfirmationDenied,
+                            AgentErrorCode::PendingApproval,
                         )
-                        .with_detail(detail);
+                        .with_approval_id(approval_id)
+                        .with_detail(prompt);
                     }
+                }
+            }
+        } else if auth_req.confirm.is_some() {
+            if let Some(token) = step.confirm_token.as_deref() {
+                if let Err(token_err) = self.verify_and_consume_confirm_token(token, &auth_req) {
+                    return AgentStepResult::failure(
+                        &target_ref,
+                        &step.action,
+                        AgentErrorCode::ConfirmationDenied,
+                    )
+                    .with_detail(confirm_token_error_detail(token_err));
                 }
             } else if let Some(allow) = options.allow {
                 if !allow(&auth_req) {
@@ -2229,6 +2705,7 @@ impl AgentRegistry {
             error,
             detail: None,
             confirm_token: None,
+            approval_id: None,
             state: step_state,
         }
     }
@@ -2400,7 +2877,31 @@ fn read_label(entry: &LiveEntry) -> Option<String> {
 }
 
 fn read_raw_state(entry: &LiveEntry) -> BTreeMap<String, Value> {
-    (entry.state)()
+    let mut state = (entry.state)();
+    if let Some(pf) = &entry.pending {
+        if pf() {
+            state.insert("pending".to_string(), Value::Bool(true));
+        } else {
+            state.remove("pending");
+        }
+    } else if state.get("pending") == Some(&Value::Bool(false)) {
+        state.remove("pending");
+    }
+    if let Some(ef) = &entry.error {
+        match ef() {
+            Some(msg) if !msg.is_empty() => {
+                state.insert("error".to_string(), Value::String(msg));
+            }
+            _ => {
+                state.remove("error");
+            }
+        }
+    } else if matches!(state.get("error"), Some(Value::Null))
+        || matches!(state.get("error"), Some(Value::String(s)) if s.is_empty())
+    {
+        state.remove("error");
+    }
+    state
 }
 
 fn read_items(entry: &LiveEntry) -> Option<Vec<AgentItem>> {
@@ -2445,6 +2946,7 @@ fn is_reserved_component_field(key: &str) -> bool {
         "ref"
             | "component"
             | "label"
+            | "testId"
             | "section"
             | "row"
             | "confirm"
@@ -2535,6 +3037,7 @@ fn serialize_entry(entry: &LiveEntry) -> AgentComponent {
         r#ref: entry.r#ref.clone(),
         component: entry.component.clone(),
         label,
+        test_id: entry.test_id.clone(),
         section: non_empty_opt(entry.scope.section.as_deref()),
         row: non_empty_opt(entry.scope.row.as_deref()),
         confirm: effective_confirm(entry),
@@ -2581,6 +3084,10 @@ fn evaluate_expect_step(step: &AgentStep, target_comp: Option<&AgentComponent>) 
             "visible" => Value::Bool(comp.off_page != Some(true)),
             "disabled" => obj
                 .and_then(|m| m.get("disabled"))
+                .cloned()
+                .unwrap_or(Value::Bool(false)),
+            "pending" => obj
+                .and_then(|m| m.get("pending"))
                 .cloned()
                 .unwrap_or(Value::Bool(false)),
             "offPage" => Value::Bool(comp.off_page == Some(true)),

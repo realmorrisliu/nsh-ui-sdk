@@ -934,9 +934,22 @@ function createSlotRenderer<
       }
 
       const viewRest = rest as ViewProps;
+      const rootOpts = instance.options() as Record<string, unknown>;
+      const rootTestId =
+        typeof rootOpts.testID === "string" && rootOpts.testID.trim()
+          ? rootOpts.testID.trim()
+          : undefined;
+      const derivedTestId =
+        viewRest.testID ??
+        (slotName !== "root" &&
+        rootTestId &&
+        (typeof own.value === "string" || typeof own.value === "number")
+          ? `${rootTestId}.${own.value}`
+          : undefined);
       return (
         <View
           {...viewRest}
+          testID={derivedTestId}
           ref={handleRef}
           selectable={own.selectable ?? bindingSig().selectable}
           role={own.role ?? bindingSig().role}
@@ -1095,11 +1108,14 @@ export function createParts<
 
   const rootSplitKeys = [...new Set([...optionKeys, "features"])];
 
-  function bindOptionsWithAccessibilityLabel(
+  function bindOptionsWithHostMeta(
     optProps: Record<string, unknown>,
     allProps: Record<string, unknown>
   ): Record<string, unknown> {
-    if (!("accessibilityLabel" in allProps) || "accessibilityLabel" in optProps) {
+    const extraKeys = (["accessibilityLabel", "testID"] as const).filter(
+      (k) => k in allProps && !(k in optProps)
+    );
+    if (extraKeys.length === 0) {
       return optProps;
     }
     const combined: Record<string, unknown> = {};
@@ -1110,18 +1126,20 @@ export function createParts<
         get: () => optProps[key],
       });
     }
-    Object.defineProperty(combined, "accessibilityLabel", {
-      enumerable: true,
-      configurable: true,
-      get: () => allProps.accessibilityLabel,
-    });
+    for (const key of extraKeys) {
+      Object.defineProperty(combined, key, {
+        enumerable: true,
+        configurable: true,
+        get: () => allProps[key],
+      });
+    }
     return combined;
   }
 
   function Root(props: Record<string, unknown>): JSX.Element {
     const [optAndFeatureProps, hostProps] = split(props, rootSplitKeys);
     const [featureOnly, optProps] = split(optAndFeatureProps, ["features"]);
-    const primitiveOptions = bindOptionsWithAccessibilityLabel(optProps, props);
+    const primitiveOptions = bindOptionsWithHostMeta(optProps, props);
     const handle = usePrimitive(
       primitive,
       primitiveOptions as OptionsOf<P>,

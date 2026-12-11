@@ -185,6 +185,7 @@ impl TabsPartsConfig {
 /// accessibility props, and `AgentRegistry`.
 #[derive(Clone)]
 pub struct TabsParts {
+    id: String,
     handle: Option<AgentControlHandle>,
     roving: RovingFocus,
     orientation: RovingOrientation,
@@ -193,6 +194,10 @@ pub struct TabsParts {
 }
 
 impl TabsParts {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     pub fn handle(&self) -> Option<&AgentControlHandle> {
         self.handle.as_ref()
     }
@@ -257,6 +262,7 @@ impl TabsParts {
             .accessible(true)
             .role(AccessibilityRole::Tab)
             .label(label)
+            .test_id(&format!("{}.{key_press}", self.id))
             .accessibility_state(move || AccessibilityState {
                 selected: get_state() == key_state,
                 ..Default::default()
@@ -286,6 +292,7 @@ pub fn use_tabs_parts(config: TabsPartsConfig) -> TabsParts {
     let handle = with_agent_scope(scope.clone(), || {
         let mut desc = ComponentDescriptor::new("tabs")
             .id(config.id)
+            .test_id(part_id.clone())
             .label(config.label)
             .closed(closed)
             .reveals(config.reveals)
@@ -339,6 +346,7 @@ pub fn use_tabs_parts(config: TabsPartsConfig) -> TabsParts {
     provide_roving_focus(roving.clone());
 
     let parts = TabsParts {
+        id: part_id.clone(),
         handle,
         roving,
         orientation: config.roving_options.orientation,

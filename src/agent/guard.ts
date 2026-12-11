@@ -11,6 +11,7 @@ export type AgentErrorCode =
   | `invalid-option:${string}`
   | "confirmation-denied"
   | "confirmation-required"
+  | "pending-approval"
   | "expectation-failed"
   | "denied"
   | "canceled"
@@ -26,119 +27,290 @@ export interface AgentActionRequest {
   confirm?: string;
 }
 
-export type AllowDecision = boolean | "require-confirmation";
+export type AllowDecision =
+  | boolean
+  | "require-confirmation"
+  | "require-host-approval";
 
 export type AllowCallback = (
   action: AgentActionRequest
 ) => AllowDecision | Promise<AllowDecision>;
 
-export type ConfirmTokenError = "malformed" | "expired" | "mismatch";
+export type ConfirmTokenError = "malformed" | "expired" | "mismatch" | "replayed";
 
 export interface ResolvedAction {
   action: string;
   args: unknown[];
 }
 
-function createProcessMacKeys(): [number, number, number, number] {
-  const randomSeed = () => Math.floor(Math.random() * 0x1_0000_0000) >>> 0;
-  const g = globalThis as { crypto?: { getRandomValues?: (arr: Uint32Array) => Uint32Array } };
-  if (g.crypto?.getRandomValues) {
-    const buf = new Uint32Array(4);
-    g.crypto.getRandomValues(buf);
-    return [buf[0] >>> 0, buf[1] >>> 0, buf[2] >>> 0, buf[3] >>> 0];
-  }
-  const t = Date.now() >>> 0;
-  return [
-    (randomSeed() ^ t) >>> 0,
-    (randomSeed() ^ Math.imul(t, 0x9e3779b1)) >>> 0,
-    (randomSeed() ^ (t << 7)) >>> 0,
-    (randomSeed() ^ 0xa5a55a5a) >>> 0,
-  ];
+const SHA256_INIT = [
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+const SHA256_K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+function rotr(x: number, n: number): number {
+  return ((x >>> n) | (x << (32 - n))) >>> 0;
 }
 
-const PROCESS_MAC_KEYS = createProcessMacKeys();
+function utf8Bytes(input: string): Uint8Array {
+  const out: number[] = [];
+  for (let i = 0; i < input.length; i++) {
+    let cp = input.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < input.length) {
+      const lo = input.charCodeAt(i + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) {
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+        i++;
+      }
+    }
+    if (cp < 0x80) {
+      out.push(cp);
+    } else if (cp < 0x800) {
+      out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    } else if (cp < 0x10000) {
+      out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    } else {
+      out.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f)
+      );
+    }
+  }
+  return new Uint8Array(out);
+}
 
-function computeMacHex(
-  keys: readonly [number, number, number, number],
-  payload: string
+/** Standard FIPS 180-4 SHA-256 digest (pure JS, zero DOM/WebCrypto globals). */
+export function sha256(data: Uint8Array): Uint8Array {
+  const h = SHA256_INIT.slice();
+  const rem = (data.length + 1) % 64;
+  const padLen = rem <= 56 ? 56 - rem : 120 - rem;
+  const padded = new Uint8Array(data.length + 1 + padLen + 8);
+  padded.set(data, 0);
+  padded[data.length] = 0x80;
+  const bitLen = data.length * 8;
+  const hi = Math.floor(bitLen / 0x100000000);
+  const lo = bitLen >>> 0;
+  const lenOff = padded.length - 8;
+  padded[lenOff] = (hi >>> 24) & 0xff;
+  padded[lenOff + 1] = (hi >>> 16) & 0xff;
+  padded[lenOff + 2] = (hi >>> 8) & 0xff;
+  padded[lenOff + 3] = hi & 0xff;
+  padded[lenOff + 4] = (lo >>> 24) & 0xff;
+  padded[lenOff + 5] = (lo >>> 16) & 0xff;
+  padded[lenOff + 6] = (lo >>> 8) & 0xff;
+  padded[lenOff + 7] = lo & 0xff;
+
+  const w = new Uint32Array(64);
+  for (let off = 0; off < padded.length; off += 64) {
+    for (let i = 0; i < 16; i++) {
+      const j = off + i * 4;
+      w[i] =
+        ((padded[j] << 24) |
+          (padded[j + 1] << 16) |
+          (padded[j + 2] << 8) |
+          padded[j + 3]) >>>
+        0;
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = (rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3)) >>> 0;
+      const s1 = (rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10)) >>> 0;
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, hh] = h;
+    for (let i = 0; i < 64; i++) {
+      const s1 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) >>> 0;
+      const ch = ((e & f) ^ (~e & g)) >>> 0;
+      const temp1 = (hh + s1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const s0 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) >>> 0;
+      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+      const temp2 = (s0 + maj) >>> 0;
+
+      hh = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    h[0] = (h[0] + a) >>> 0;
+    h[1] = (h[1] + b) >>> 0;
+    h[2] = (h[2] + c) >>> 0;
+    h[3] = (h[3] + d) >>> 0;
+    h[4] = (h[4] + e) >>> 0;
+    h[5] = (h[5] + f) >>> 0;
+    h[6] = (h[6] + g) >>> 0;
+    h[7] = (h[7] + hh) >>> 0;
+  }
+
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 8; i++) {
+    out[i * 4] = (h[i] >>> 24) & 0xff;
+    out[i * 4 + 1] = (h[i] >>> 16) & 0xff;
+    out[i * 4 + 2] = (h[i] >>> 8) & 0xff;
+    out[i * 4 + 3] = h[i] & 0xff;
+  }
+  return out;
+}
+
+/** Standard RFC 2104 HMAC-SHA256 authentication tag. */
+export function hmacSha256(key: Uint8Array, data: Uint8Array): Uint8Array {
+  const kBlock = new Uint8Array(64);
+  if (key.length > 64) {
+    kBlock.set(sha256(key), 0);
+  } else {
+    kBlock.set(key, 0);
+  }
+  const ipad = new Uint8Array(64 + data.length);
+  for (let i = 0; i < 64; i++) ipad[i] = kBlock[i] ^ 0x36;
+  ipad.set(data, 64);
+  const inner = sha256(ipad);
+
+  const opad = new Uint8Array(64 + 32);
+  for (let i = 0; i < 64; i++) opad[i] = kBlock[i] ^ 0x5c;
+  opad.set(inner, 64);
+  return sha256(opad);
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) {
+    s += bytes[i].toString(16).padStart(2, "0");
+  }
+  return s;
+}
+
+/** Standard RFC 2104 HMAC-SHA256 encoded as lowercase hex. */
+export function hmacSha256Hex(
+  key: Uint8Array | string,
+  data: Uint8Array | string
 ): string {
-  let s0 = (0x736f6d65 ^ keys[0]) >>> 0;
-  let s1 = (0x70736575 ^ keys[1]) >>> 0;
-  let s2 = (0x646f7261 ^ keys[2]) >>> 0;
-  let s3 = (0x6e646f6d ^ keys[3]) >>> 0;
-  for (let i = 0; i < payload.length; i++) {
-    const ch = payload.charCodeAt(i);
-    s0 = (Math.imul(s0 ^ ch, 0x85ebca6b) + i) >>> 0;
-    s1 = ((s1 << 13) | (s1 >>> 19)) ^ s0;
-    s1 = Math.imul(s1, 0xc2b2ae35) >>> 0;
-    s2 = (Math.imul(s2 ^ (ch + 17), 0x27d4eb2f) + s1) >>> 0;
-    s3 = ((s3 << 7) | (s3 >>> 25)) ^ s2;
-    s3 = Math.imul(s3 ^ keys[i & 3], 0x9e3779b1) >>> 0;
+  const k = typeof key === "string" ? utf8Bytes(key) : key;
+  const d = typeof data === "string" ? utf8Bytes(data) : data;
+  return bytesToHex(hmacSha256(k, d));
+}
+
+function randomBytes(len: number): Uint8Array {
+  const out = new Uint8Array(len);
+  const g = globalThis as {
+    crypto?: { getRandomValues?: (arr: Uint8Array) => Uint8Array };
+  };
+  if (g.crypto?.getRandomValues) {
+    g.crypto.getRandomValues(out);
+    return out;
   }
-  for (let round = 0; round < 4; round++) {
-    s0 = Math.imul(s0 ^ s2 ^ payload.length, 0x85ebca6b) >>> 0;
-    s1 = Math.imul(s1 ^ s3 ^ keys[1], 0xc2b2ae35) >>> 0;
-    s2 = Math.imul(s2 ^ s0 ^ keys[2], 0x27d4eb2f) >>> 0;
-    s3 = Math.imul(s3 ^ s1 ^ keys[3], 0x9e3779b1) >>> 0;
+  const seed = utf8Bytes(
+    `${Date.now()}:${Math.random()}:${Math.random()}:${Math.random()}`
+  );
+  let off = 0;
+  let counter = 0;
+  while (off < len) {
+    const block = sha256(
+      utf8Bytes(`${bytesToHex(seed)}:${counter++}:${Math.random()}`)
+    );
+    const take = Math.min(len - off, block.length);
+    out.set(block.subarray(0, take), off);
+    off += take;
   }
-  const hex = (n: number) => (n >>> 0).toString(16).padStart(8, "0");
-  return `${hex(s0)}${hex(s1)}${hex(s2)}${hex(s3)}`;
+  return out;
+}
+
+const PROCESS_HMAC_KEY = randomBytes(32);
+let nonceCounter = 1;
+
+function nextConfirmNonceHex(): string {
+  const raw = randomBytes(16);
+  const seq = nonceCounter++;
+  raw[12] ^= (seq >>> 24) & 0xff;
+  raw[13] ^= (seq >>> 16) & 0xff;
+  raw[14] ^= (seq >>> 8) & 0xff;
+  raw[15] ^= seq & 0xff;
+  return bytesToHex(raw);
+}
+
+export function generateApprovalId(): string {
+  return `apr_${nextConfirmNonceHex()}`;
 }
 
 function canonicalConfirmPayload(
   expirySecs: number,
+  nonceHex: string,
   request: AgentActionRequest
-): string {
+): Uint8Array {
   const argsJson = JSON.stringify(request.args ?? []);
   const prompt = request.confirm ?? "";
-  return `ct1|${expirySecs}|${request.ref}|${request.action}|${argsJson}|${prompt}`;
+  return utf8Bytes(
+    `ct2|${expirySecs}|${nonceHex}|${request.ref}|${request.action}|${argsJson}|${prompt}`
+  );
 }
 
 export function mintConfirmTokenAt(
   request: AgentActionRequest,
   nowMs: number,
   ttlMs: number = DEFAULT_CONFIRM_TOKEN_TTL_MS,
-  keys: readonly [number, number, number, number] = PROCESS_MAC_KEYS
+  key: Uint8Array = PROCESS_HMAC_KEY,
+  nonceHex?: string
 ): string {
   const ttlSecs = Math.max(1, Math.ceil(ttlMs / 1000));
   const nowSecs = Math.floor(nowMs / 1000);
   const expirySecs = nowSecs + ttlSecs;
-  const tag = computeMacHex(keys, canonicalConfirmPayload(expirySecs, request));
-  return `ct1.${expirySecs}.${tag}`;
+  const nonce = (nonceHex ?? nextConfirmNonceHex()).toLowerCase();
+  const tag = bytesToHex(
+    hmacSha256(key, canonicalConfirmPayload(expirySecs, nonce, request))
+  );
+  return `ct2.${expirySecs}.${nonce}.${tag}`;
 }
 
 export function mintConfirmToken(
   request: AgentActionRequest,
   ttlMs: number = DEFAULT_CONFIRM_TOKEN_TTL_MS
 ): string {
-  return mintConfirmTokenAt(request, Date.now(), ttlMs, PROCESS_MAC_KEYS);
+  return mintConfirmTokenAt(request, Date.now(), ttlMs, PROCESS_HMAC_KEY);
 }
 
 export function verifyConfirmTokenAt(
   token: string,
   request: AgentActionRequest,
   nowMs: number,
-  keys: readonly [number, number, number, number] = PROCESS_MAC_KEYS
-): { ok: true } | { ok: false; reason: ConfirmTokenError } {
+  key: Uint8Array = PROCESS_HMAC_KEY
+): { ok: true; nonce: string; expirySecs: number } | { ok: false; reason: ConfirmTokenError } {
   const parts = token.split(".");
-  if (parts.length !== 3 || parts[0] !== "ct1") {
+  if (parts.length !== 4 || parts[0] !== "ct2") {
     return { ok: false, reason: "malformed" };
   }
   const expirySecs = Number(parts[1]);
   if (!Number.isInteger(expirySecs) || expirySecs < 0 || !/^[0-9]+$/.test(parts[1])) {
     return { ok: false, reason: "malformed" };
   }
-  const provided = parts[2];
-  if (!/^[0-9a-fA-F]{32}$/.test(provided)) {
+  const nonceRaw = parts[2];
+  if (!/^[0-9a-fA-F]{32}$/.test(nonceRaw)) {
+    return { ok: false, reason: "malformed" };
+  }
+  const provided = parts[3];
+  if (!/^[0-9a-fA-F]{64}$/.test(provided)) {
     return { ok: false, reason: "malformed" };
   }
   const nowSecs = Math.floor(nowMs / 1000);
   if (nowSecs > expirySecs) {
     return { ok: false, reason: "expired" };
   }
-  const expected = computeMacHex(
-    keys,
-    canonicalConfirmPayload(expirySecs, request)
+  const nonce = nonceRaw.toLowerCase();
+  const expected = bytesToHex(
+    hmacSha256(key, canonicalConfirmPayload(expirySecs, nonce, request))
   );
   let diff = 0;
   const lower = provided.toLowerCase();
@@ -148,14 +320,14 @@ export function verifyConfirmTokenAt(
   if (diff !== 0) {
     return { ok: false, reason: "mismatch" };
   }
-  return { ok: true };
+  return { ok: true, nonce, expirySecs };
 }
 
 export function verifyConfirmToken(
   token: string,
   request: AgentActionRequest
-): { ok: true } | { ok: false; reason: ConfirmTokenError } {
-  return verifyConfirmTokenAt(token, request, Date.now(), PROCESS_MAC_KEYS);
+): { ok: true; nonce: string; expirySecs: number } | { ok: false; reason: ConfirmTokenError } {
+  return verifyConfirmTokenAt(token, request, Date.now(), PROCESS_HMAC_KEY);
 }
 
 export function redactValue(value: unknown, secret: boolean): unknown {
@@ -268,16 +440,18 @@ export function resolveClosedItemValue(
 export async function authorizeActionDecision(
   request: AgentActionRequest,
   allow?: AllowCallback
-): Promise<"allow" | "deny" | "require-confirmation"> {
+): Promise<"allow" | "deny" | "require-confirmation" | "require-host-approval"> {
   if (request.confirm !== undefined) {
     if (!allow) return "deny";
     const res = await allow(request);
     if (res === "require-confirmation") return "require-confirmation";
+    if (res === "require-host-approval") return "require-host-approval";
     return res ? "allow" : "deny";
   }
   if (allow) {
     const res = await allow(request);
     if (res === "require-confirmation") return "require-confirmation";
+    if (res === "require-host-approval") return "require-host-approval";
     return res ? "allow" : "deny";
   }
   return "allow";

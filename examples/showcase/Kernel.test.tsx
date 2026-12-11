@@ -16,9 +16,12 @@ import {
   captureScopeFor,
   createAgent,
   declareOffPage,
+  hmacSha256Hex,
+  mintConfirmTokenAt,
   resolveActionSynonym,
+  verifyConfirmTokenAt,
 } from "nsh-ui-sdk/agent";
-import { registerExternal } from "../../src/agent/registry";
+import { emitExternalChange, registerExternal } from "../../src/agent/registry";
 import {
   arrayMove,
   computeDragDelta,
@@ -1259,7 +1262,11 @@ test("nsh-agent/0.3 fail-fast, expect, Section > Label + row + ambiguous, confir
   expect(expFail[0].ok).toBe(false);
   expect(expFail[0].error).toBe("expectation-failed");
 
-  // 4. Two-phase confirmToken + tampered token rejection + AllowDecision::require-confirmation
+  // 4. Two-phase ct2 HMAC-SHA256 confirmToken + RFC 4231 vector + expiry + tamper + replay rejection
+  expect(hmacSha256Hex("Jefe", "what do ya want for nothing?")).toBe(
+    "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+  );
+
   const seenHooks: string[] = [];
   const rFirst = await agent.act([{ ref: "Reset Account", action: "press" }], {
     twoPhaseConfirm: true,
@@ -1268,7 +1275,8 @@ test("nsh-agent/0.3 fail-fast, expect, Section > Label + row + ambiguous, confir
   expect(rFirst[0].ok).toBe(false);
   expect(rFirst[0].error).toBe("confirmation-required");
   const tok = rFirst[0].confirmToken!;
-  expect(tok.startsWith("ct1.")).toBe(true);
+  expect(tok.startsWith("ct2.")).toBe(true);
+  expect(tok.split(".").length).toBe(4);
   expect(seenHooks.length).toBe(1);
   expect(resetCalls).toBe(0);
 
@@ -1285,6 +1293,233 @@ test("nsh-agent/0.3 fail-fast, expect, Section > Label + row + ambiguous, confir
   );
   expect(rSecond[0].ok).toBe(true);
   expect(resetCalls).toBe(1);
+
+  // Single-use anti-replay: reusing the exact same confirmToken must fail.
+  const rReplay = await agent.act(
+    [{ ref: "Reset Account", action: "press", confirmToken: tok }],
+    { allow: () => "require-confirmation" }
+  );
+  expect(rReplay[0].ok).toBe(false);
+  expect(rReplay[0].error).toBe("confirmation-denied");
+  expect(rReplay[0].detail).toBe("Confirmation token has already been used");
+  expect(resetCalls).toBe(1);
+
+  // Deterministic expiry & old ct1 rejection
+  const detKey = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  const detReq = {
+    ref: "c4",
+    component: "button",
+    action: "press",
+    args: [],
+    confirm: "Reset?",
+  };
+  const detTok = mintConfirmTokenAt(detReq, 1_000_000, 5_000, detKey);
+  expect(verifyConfirmTokenAt(detTok, detReq, 1_004_000, detKey).ok).toBe(true);
+  const expCheck = verifyConfirmTokenAt(detTok, detReq, 1_006_000, detKey);
+  expect(expCheck.ok).toBe(false);
+  if (!expCheck.ok) expect(expCheck.reason).toBe("expired");
+  const ct1Check = verifyConfirmTokenAt(
+    "ct1.1005.0123456789abcdef0123456789abcdef",
+    detReq,
+    1_000_000,
+    detKey
+  );
+  expect(ct1Check.ok).toBe(false);
+  if (!ct1Check.ok) expect(ct1Check.reason).toBe("malformed");
+
+  // 4b. Host Out-of-Band Approval (no confirmToken leaked; caller cannot self-approve; single-use)
+  const hostHooks: string[] = [];
+  const oob1 = await agent.act([{ ref: "Reset Account", action: "press" }], {
+    allow: () => "require-host-approval",
+    onHostApprovalRequest: (id, req) => hostHooks.push(`${id}:${req.action}`),
+  });
+  expect(oob1[0].ok).toBe(false);
+  expect(oob1[0].error).toBe("pending-approval");
+  expect(oob1[0].confirmToken).toBe(undefined);
+  const aprId = oob1[0].approvalId!;
+  expect(aprId.startsWith("apr_")).toBe(true);
+  expect(hostHooks.length).toBe(1);
+  expect(agent.pendingApprovals().length).toBe(1);
+
+  // Self-approval retry stays pending-approval
+  const oobSelf = await agent.act(
+    [{ ref: "Reset Account", action: "press", approvalId: aprId }],
+    { allow: () => "require-host-approval" }
+  );
+  expect(oobSelf[0].ok).toBe(false);
+  expect(oobSelf[0].error).toBe("pending-approval");
+  expect(resetCalls).toBe(1);
+
+  // Host approves in-process -> executes once, replay denied
+  expect(agent.approveRequest(aprId)).toBe(true);
+  const oobOk = await agent.act(
+    [{ ref: "Reset Account", action: "press", approvalId: aprId }],
+    { allow: () => "require-host-approval" }
+  );
+  expect(oobOk[0].ok).toBe(true);
+  expect(resetCalls).toBe(2);
+
+  const oobReplay = await agent.act(
+    [{ ref: "Reset Account", action: "press", approvalId: aprId }],
+    { allow: () => "require-host-approval" }
+  );
+  expect(oobReplay[0].ok).toBe(false);
+  expect(oobReplay[0].error).toBe("confirmation-denied");
+  expect(resetCalls).toBe(2);
+
+  // 4c. First-class pending & error state keys + expect normalization
+  let extPending = true;
+  let extError: string | undefined = "Required field";
+  const unregPending = registerExternal({
+    id: "ext-pending-1",
+    explicitId: true,
+    component: "input",
+    label: () => "API Endpoint",
+    state: () => ({ value: "https://example.com" }),
+    pending: () => extPending,
+    error: () => extError,
+    actions: {
+      setValue: () => {
+        extPending = false;
+        extError = undefined;
+      },
+    },
+  });
+  const pendingSnap = agent.snapshot().find((c) => c.label === "API Endpoint")!;
+  expect(pendingSnap.pending).toBe(true);
+  expect(pendingSnap.error).toBe("Required field");
+  const expPending1 = await agent.act([
+    { ref: "API Endpoint", action: "expect", args: [{ pending: true, error: "Required field" }] },
+  ]);
+  expect(expPending1[0].ok).toBe(true);
+  extPending = false;
+  extError = undefined;
+  const pendingSnap2 = agent.snapshot().find((c) => c.label === "API Endpoint")!;
+  expect("pending" in pendingSnap2).toBe(false);
+  expect("error" in pendingSnap2).toBe(false);
+  const expPending2 = await agent.act([
+    { ref: "API Endpoint", action: "expect", args: [{ pending: false, error: null }] },
+  ]);
+  expect(expPending2[0].ok).toBe(true);
+  unregPending();
+
+  // 4d. actBatch returns redacted changes (including cascading sibling changes, excluding hidden)
+  let cascVal = false;
+  let secVal = "init-secret";
+  const unregCasc = registerExternal({
+    id: "casc-sib",
+    explicitId: true,
+    component: "switch",
+    label: () => "Cascade Target",
+    state: () => ({ checked: cascVal }),
+    actions: {},
+  });
+  const unregSec = registerExternal({
+    id: "casc-sec",
+    explicitId: true,
+    component: "input",
+    label: () => "Cascade Secret",
+    secret: true,
+    state: () => ({ value: secVal }),
+    actions: {},
+  });
+  const unregHid = registerExternal({
+    id: "casc-hid",
+    explicitId: true,
+    component: "switch",
+    label: () => "Cascade Hidden",
+    hidden: true,
+    state: () => ({ checked: false }),
+    actions: {},
+  });
+  const unregDriver = registerExternal({
+    id: "casc-driver",
+    explicitId: true,
+    component: "button",
+    label: () => "Cascade Trigger",
+    state: () => ({}),
+    actions: {
+      press: () => {
+        cascVal = true;
+        secVal = "rotated-secret";
+        emitExternalChange("casc-sib", "checked", true, false, "cascade");
+        emitExternalChange("casc-sec", "value", "rotated-secret", "init-secret", "cascade");
+        emitExternalChange("casc-hid", "checked", true, false, "cascade");
+      },
+    },
+  });
+  const batchCh = await agent.actBatch([{ ref: "Cascade Trigger", action: "press" }]);
+  expect(batchCh.ok).toBe(true);
+  expect(batchCh.changes?.some((c) => c.id === "casc-sib" && c.value === true)).toBe(true);
+  const secChange = batchCh.changes?.find((c) => c.id === "casc-sec");
+  expect(secChange?.value).toBe(REDACTED);
+  expect(secChange?.previous).toBe(REDACTED);
+  expect(batchCh.changes?.some((c) => c.id === "casc-hid")).toBe(false);
+  unregDriver();
+  unregHid();
+  unregSec();
+  unregCasc();
+
+  // 4e. query({ closed: true }) probes safe closed revealers & skips confirm-gated revealers
+  let probeOpen = false;
+  let dangerProbed = false;
+  let unregInner: (() => void) | undefined;
+  const unregSafeRev = registerExternal({
+    id: "safe-disc",
+    explicitId: true,
+    component: "disclosure",
+    label: () => "Advanced Panel",
+    reveals: true,
+    state: () => ({ open: probeOpen }),
+    actions: {
+      setOpen: (v: boolean) => {
+        probeOpen = v;
+        if (v && !unregInner) {
+          unregInner = registerExternal({
+            id: "inner-opt",
+            explicitId: true,
+            component: "switch",
+            label: () => "Verbose Telemetry",
+            revealBy: "safe-disc",
+            revealValue: true,
+            state: () => ({ checked: false }),
+            actions: {},
+          });
+        } else if (!v && unregInner) {
+          unregInner();
+          unregInner = undefined;
+        }
+      },
+    },
+  });
+  const unregDangerRev = registerExternal({
+    id: "danger-disc",
+    explicitId: true,
+    component: "disclosure",
+    label: () => "Danger Zone",
+    reveals: true,
+    confirm: "Unlock danger zone?",
+    state: () => ({ open: dangerProbed }),
+    actions: {
+      setOpen: (v: boolean) => {
+        dangerProbed = v;
+      },
+    },
+  });
+  let closedHookCount = 0;
+  agent.onClosedProbe(() => {
+    closedHookCount++;
+  });
+  expect(agent.query({ text: "Verbose Telemetry" }).components.length).toBe(0);
+  const closedRes = agent.query({ text: "Verbose Telemetry", closed: true });
+  expect(closedRes.components.length).toBe(1);
+  expect(closedRes.components[0].offPage).toBe(true);
+  expect(probeOpen).toBe(false);
+  expect(dangerProbed).toBe(false);
+  expect(closedHookCount).toBe(1);
+  agent.onClosedProbe(undefined);
+  unregDangerRev();
+  unregSafeRev();
 
   // 5. 100-cap snapshotPage + appeared refs
   const filler: ReturnType<typeof btnPrim.create>[] = [];

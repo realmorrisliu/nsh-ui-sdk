@@ -125,6 +125,10 @@ pub struct PingResult {
     pub protocol: String,
     pub runtime: String,
     pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<String>,
     pub capabilities: Vec<String>,
 }
 
@@ -134,6 +138,8 @@ impl PingResult {
             protocol: PROTOCOL_VERSION.to_string(),
             runtime: "rust".to_string(),
             pid: std::process::id(),
+            app: None,
+            windows: Vec::new(),
             capabilities: vec![
                 "snapshot".to_string(),
                 "query".to_string(),
@@ -147,6 +153,16 @@ impl PingResult {
                 "snapshotLimit".to_string(),
             ],
         }
+    }
+
+    pub fn with_app(mut self, app: Option<String>) -> Self {
+        self.app = app.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    pub fn with_windows(mut self, windows: Vec<String>) -> Self {
+        self.windows = windows;
+        self
     }
 }
 
@@ -174,6 +190,8 @@ pub struct ActResult {
     pub stopped_at: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub appeared: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<ObservedChange>,
     pub results: Vec<AgentStepResult>,
 }
 

@@ -24,6 +24,8 @@ pub struct ComboboxPartsConfig {
     extra_state_fn: Option<ExtraStateProvider>,
     disabled_fn: Option<BoolPredicate>,
     hidden_fn: Option<BoolPredicate>,
+    pending_fn: Option<BoolPredicate>,
+    error_fn: Option<StringOptGetter>,
     off_page: Vec<(Value, OffPageDescriptor)>,
     pub roving_options: RovingFocusOptions,
 }
@@ -60,6 +62,8 @@ impl ComboboxPartsConfig {
             extra_state_fn: None,
             disabled_fn: None,
             hidden_fn: None,
+            pending_fn: None,
+            error_fn: None,
             off_page: Vec::new(),
             roving_options: RovingFocusOptions::new()
                 .orientation(RovingOrientation::Vertical)
@@ -157,6 +161,22 @@ impl ComboboxPartsConfig {
         self
     }
 
+    pub fn pending_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.pending_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn error_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        self.error_fn = Some(Arc::new(f));
+        self
+    }
+
     pub fn off_page_for(mut self, value: impl Into<Value>, desc: OffPageDescriptor) -> Self {
         self.off_page.push((value.into(), desc));
         self
@@ -248,6 +268,7 @@ impl ComboboxParts {
         view.accessible(true)
             .role(AccessibilityRole::Combobox)
             .label(SharedString::from(self.label.clone()))
+            .test_id(&self.id)
             .element_ref(&trigger_ref)
             .accessibility_controls(Some(list_ref))
             .accessibility_state(move || AccessibilityState {
@@ -297,6 +318,7 @@ impl ComboboxParts {
             .accessible(true)
             .role(AccessibilityRole::Option)
             .label(label)
+            .test_id(&format!("{}.{key_press}", self.id))
             .accessibility_state(move || AccessibilityState {
                 selected: get_state().as_deref() == Some(&key_state),
                 ..Default::default()
@@ -341,6 +363,7 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
 
         let mut desc = ComponentDescriptor::new("combobox")
             .id(config.id)
+            .test_id(part_id.clone())
             .label(config.label)
             .closed(closed)
             .reveals(config.reveals)
@@ -403,6 +426,12 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
         }
         if let Some(hf) = config.hidden_fn {
             desc = desc.hidden_fn(move || hf());
+        }
+        if let Some(pf) = config.pending_fn {
+            desc = desc.pending_fn(move || pf());
+        }
+        if let Some(ef) = config.error_fn {
+            desc = desc.error_fn(move || ef());
         }
 
         let h = register_control(desc);

@@ -62,6 +62,7 @@ Serialized representation of a single semantic UI control returned by `snapshot(
 | `ref` | `string` | Yes | Ephemeral runtime handle (`"c1"`, `"c2"`, …). Preserved across `offPage` retention and re-mount. |
 | `component` | `string` | Yes | Kebab-case semantic component kind (e.g. `"tabs"`, `"combobox"`, `"search-field"`, `"sortable-list"`, `"switch"`, `"button"`). |
 | `label` | `string` | No | Accessible name. Resolution order: `options.accessibilityLabel` → `options.label` → `agent.label(options, state)` → first slot `props.accessibilityLabel`. Omitted when empty/absent. |
+| `testId` | `string` | No | Optional stable `nsh test` `testID` bound onto the underlying NSH element (automatically populated from `part_id` in Rust `use_*_parts` and from `testID` in TSX `createParts`). Enables dual-track dev workflows bridging semantic snapshots to `nsh test --attach` (`id:<testId>` / `id:<testId>.<option>`). Omitted when absent. |
 | `section` | `string` | No | Hierarchical section path from enclosing `<AgentScope section="...">` boundaries, joined with `" > "` (e.g. `"Settings > Billing"`). Omitted when unscoped. |
 | `row` | `string` | No | Optional row identifier from enclosing `<AgentScope row="...">` or component metadata used to disambiguate repeated controls inside list/table rows. Omitted when absent. |
 | `confirm` | `string` | No | Human-readable confirmation prompt inherited from `<AgentScope confirm="...">` or target `confirm`. Present iff explicit approval is required before `act()` may execute. |
@@ -71,7 +72,7 @@ Serialized representation of a single semantic UI control returned by `snapshot(
 | `more` | `number` | No | Count of omitted items beyond the 25-item cap (`totalItems - 25`). Omitted when `totalItems <= 25`. Use `query({ within, text })` to search the full uncapped list. |
 | `text` | `string[]` | No | Optional readable text lines exposed by `agent.text(state, api)`. Replaced with `["[redacted]"]` when `secret` is active. Omitted when empty. |
 | `actions` | `string[]` | Yes | Canonical callable action names. MUST be `[]` when the component is `disabled`. On `offPage: true` entries, retains the last known action list. |
-| `[state]` | `unknown` | No | Top-level state properties serialized from store/options/external state. Standard keys: `value`, `values`, `checked`, `pressed`, `open`, `query`, `order`, `disabled`, `multiple`, `placeholder`, `min`, `max`, `step`. Keys with value `undefined` are omitted. |
+| `[state]` | `unknown` | No | Top-level state properties serialized from store/options/external state. Standard keys: `value`, `values`, `checked`, `pressed`, `open`, `query`, `order`, `disabled`, `pending`, `error`, `multiple`, `placeholder`, `min`, `max`, `step`. `pending` is emitted when `true` (omitted when `false`, normalized to `false` in `expect`); `error` is emitted when non-empty string (omitted when empty/absent, normalized to `null` in `expect`). Keys with value `undefined` are omitted. |
 
 #### Redaction Rule (`"[redacted]"`)
 
@@ -141,6 +142,7 @@ When hidden:
 | `component` | `string` | Case-insensitive exact match against `AgentComponent.component`. |
 | `section` | `string` | Case-insensitive substring match against `AgentComponent.section`. |
 | `includeOffPage` | `boolean` | Defaults to `true`. Passed to underlying snapshot lookup. |
+| `closed` | `boolean` | Defaults to `false`. When `true`, invokes any registered host closed-probe hook (`set_closed_probe_hook` / `onClosedProbe`) and safely probes non-confirm, non-disabled, visible `reveals: true` controls (temporarily mounting inactive tabs/disclosures under `source: "programmatic"` and immediately restoring their prior state) so cold-start unmounted subtrees are retained as `offPage: true` before filtering. Confirm-gated, disabled, and hidden revealers are strictly never probed. |
 
 #### Result (`AgentQueryResult`)
 
@@ -171,7 +173,8 @@ When hidden:
 | `row` | `string` | No | Optional case-insensitive filter matched against `AgentComponent.row` to disambiguate repeated controls across rows. |
 | `action` | `string` | Yes | Canonical action name (e.g. `"setValue"`, `"setOpen"`, `"move"`), `"expect"` assertion, or supported synonym (`"open"`, `"close"`, `"show"`, `"hide"`, `"toggle"`, `"select"`). |
 | `args` | `unknown[]` | No | Positional arguments passed to the action. Defaults to `[]`. For `"expect"`, either `[expectedMap]` (e.g. `[{ "checked": true }]`) or `[key, expected]`. |
-| `confirmToken` | `string` | No | Short-lived, process-keyed 128-bit MAC token (`ct1.<expiry>.<mac>`) approving a specific `(ref, action, args, confirm)` invocation in stateless two-phase confirmation flows. |
+| `confirmToken` | `string` | No | Short-lived, single-use, process-keyed RFC 2104 HMAC-SHA256 token (`ct2.<expiry>.<nonce>.<hmac>`) approving one specific `(ref, action, args, confirm)` invocation in two-phase intent confirmation flows. |
+| `approvalId` | `string` | No | Opaque host out-of-band approval handle (`apr_<hex>`) returned from an earlier `"pending-approval"` result; executes once only after the host explicitly approves it in-process. |
 
 #### Result (`AgentStepResult`)
 
@@ -193,7 +196,8 @@ When hidden:
 | `action` | `string` | Yes | The requested `step.action` echoed back for 1:1 correlation with input steps. |
 | `error` | `string` | When `ok: false` | Canonical error code (see §2.6) or thrown exception message string. Omitted when `ok: true`. |
 | `detail` | `string` | No | Human-readable context (e.g. ambiguity candidates list, `expect` mismatch details, confirmation prompt, or token rejection reason). Omitted when absent. |
-| `confirmToken` | `string` | When `error === "confirmation-required"` | Minted `ct1.<expiry>.<mac>` token bound to the resolved action and arguments for two-phase confirmation. |
+| `confirmToken` | `string` | When `error === "confirmation-required"` | Minted single-use `ct2.<expiry>.<nonce>.<hmac>` HMAC-SHA256 token bound to the resolved action and arguments for two-phase intent confirmation. |
+| `approvalId` | `string` | When `error === "pending-approval"` | Opaque out-of-band host approval handle (`apr_<hex>`) with **no** executable token; caller cannot self-approve until the host approves it in-process. |
 | `state` | `object` | No | Redacted post-action state snapshot captured from the target component when `ok: true` and still mounted. Omitted on failure or unmount. |
 
 ---
@@ -207,8 +211,9 @@ When hidden:
 | `"disabled"` | The target component is currently disabled. |
 | `"unsupported-action"` | Neither `step.action` nor any applicable synonym resolves to a method in the component's `actions` list. |
 | `"invalid-option:<value>"` | Component is `closed: true` and `<value>` is missing from or disabled in `items`. |
-| `"confirmation-required"` | Action requires confirmation and two-phase confirmation is active (without a supplied `confirmToken`); response includes `confirmToken` and `detail` prompt. |
-| `"confirmation-denied"` | Target has `confirm` set and was denied (missing policy / denied / invalid or expired `confirmToken`). |
+| `"confirmation-required"` | Action requires confirmation and two-phase confirmation is active (without a supplied `confirmToken`); response includes a single-use `confirmToken` and `detail` prompt. |
+| `"pending-approval"` | Action requires out-of-band host human approval (`AllowDecision::RequireHostApproval` / `"require-host-approval"`). Response includes opaque `approvalId` and `detail` prompt, with **no** `confirmToken`; retrying before host approval stays `"pending-approval"`. |
+| `"confirmation-denied"` | Target has `confirm` set and was denied (missing policy / denied / invalid, expired, mismatched, or replayed `confirmToken` / denied or unknown `approvalId`). |
 | `"expectation-failed"` | An `"expect"` assertion step did not match the serialized redacted state (`detail` describes expected vs actual). |
 | `"denied"` | Target does not have `confirm`, but authorization policy denied execution. |
 | `"canceled"` | The invoked action returned `false` (e.g., `on<Key>Change` called `details.cancel()`). |
@@ -258,13 +263,15 @@ When `step.action` is already present in the component's native `actions` list, 
 
 ### 2.9 `act()` Execution & Post-Action Settle Pipeline
 
-Steps in `act(steps, options)` execute **sequentially** in array order and **fail-fast by default** (stopping at the first failed step and setting `stoppedAt` unless `continueOnError: true` is set; batch results also report `appeared: string[]` for newly mounted refs). Each step follows this pipeline:
+Steps in `act(steps, options)` execute **sequentially** in array order and **fail-fast by default** (stopping at the first failed step and setting `stoppedAt` unless `continueOnError: true` is set; batch results also report `appeared: string[]` for newly mounted refs and `changes?: ObservedChange[]` for visible, secret-redacted state transitions triggered during the batch — including cascading sibling changes). Each step follows this pipeline:
 
 1. **Resolve target:** Exact `ref` → `"Section > Label"` path → case-insensitive trimmed `label` → exact instance `id` fallback (with optional `row` filter; live first, then `offPage`). Missing or `hidden` → `"not-found"`; multiple matches → `"ambiguous"`. If `step.action === "expect"`, evaluate assertions against the serialized redacted target state and return without mutating state.
 2. **Disabled check:** If disabled → `"disabled"`.
 3. **Action & synonym resolution:** Native `actions` first, then §2.7 synonyms. Unmatched → `"unsupported-action"`.
 4. **Closed-option validation:** If `closed: true` and resolved action is `"setValue"` or `"select"`, verify `args[0]` matches a non-disabled `item.value` or case-insensitive `item.label`, resolving to canonical `item.value`. Mismatch → `"invalid-option:<arg>"`.
-5. **Authorization & two-phase `confirmToken`:** Evaluate `allowDecision` / `allow` policy and stateless `confirmToken` (`ct1.<expiry>.<mac>`). Mints `confirmToken` + returns `"confirmation-required"` when two-phase confirmation is requested without a token; verifies token expiry/HMAC/payload when supplied. Rejected → `"confirmation-denied"` or `"denied"`.
+5. **Authorization & two-phase `confirmToken`:** Evaluate `allowDecision` / `allow` policy and single-use `confirmToken` (`ct2.<expiry>.<nonce>.<hmac>`, RFC 2104 HMAC-SHA256 with 128-bit random+monotonic nonce and CSPRNG 256-bit process key). Mints `confirmToken` + returns `"confirmation-required"` when two-phase confirmation is requested without a token; verifies token format, expiry, constant-time HMAC-SHA256, and single-use nonce consumption when supplied (rejecting replayed tokens with `"confirmation-denied"` / `"Confirmation token has already been used"`).
+   - **Threat model distinction:** Returning `confirmToken` to the caller provides **two-step intent confirmation** (preventing accidental one-shot execution and letting an MCP client intercept `confirmation-required` to prompt a human), NOT cryptographic isolation against a prompt-injected caller that can read the tool response and retry.
+   - **Host Out-of-Band Approval (`approvalId` / `"pending-approval"`):** When policy returns `RequireHostApproval` / `"require-host-approval"`, the runtime stores a server-side `PendingApproval` (`apr_<hex>`) bound to `(ref, action, args, confirm)`, notifies the host via `set_host_approval_hook` / `onHostApprovalRequest`, and returns `"pending-approval"` with `approvalId` and **no** `confirmToken`. Retrying with `approvalId` before host approval stays `"pending-approval"`; only in-process host approval (`approve_request(approvalId)`) unlocks single-use execution (and `deny_request(approvalId)` rejects with `"confirmation-denied"`). There is intentionally no IPC method to approve an `approvalId`.
 6. **Auto-expand `offPage` (if needed):** Follow §2.8. Re-check `disabled` on the live instance.
 7. **Invoke under `source = "agent"`:** Capture pre-action state snapshot, store version, and commit counter. Invoke resolved method. Return value `false` → `"canceled"`; thrown error → error message string.
 8. **Settle & verify:**
@@ -320,8 +327,9 @@ For out-of-process agent clients (and Phase 2 Rust `crates/nsh-ui-agent`), the r
 ### 3.1 Socket & Security Conventions
 
 - **Socket path:** `$XDG_RUNTIME_DIR/nsh-agent-<pid>.sock` (or `$TMPDIR/nsh-agent-<pid>.sock` on macOS when `XDG_RUNTIME_DIR` is unset), or an explicit host-configured path.
-- **Permissions:** Socket file MUST be created with mode `0600` (owner read/write only). Never bind to `0.0.0.0` or expose unauthenticated TCP listeners by default.
-- **Confirm guardrail over IPC:** `confirm`-gated steps MUST remain fail-closed over IPC unless the host app explicitly wires a host-side confirmation policy/dialog (`allow`). Remote clients cannot bypass `confirm` unilaterally.
+- **Permissions:** Socket file MUST be created with mode `0600` (owner read/write only) and verify same-UID peer credentials (`getpeereid` / `SO_PEERCRED`). Never bind to `0.0.0.0` or expose unauthenticated TCP listeners by default.
+- **Debug vs. Release exposure:** The in-memory `AgentRegistry` is safe to keep active in both debug and release builds, but out-of-process Unix socket IPC MUST be opt-in in packaged release builds. In `nsh-ui-nsh`, `AgentIpcOptions.exposure` defaults to `IpcExposurePolicy::DebugOrEnv` (enabled in debug builds; disabled in release builds unless `NSH_AGENT_IPC=1` is set or the host app explicitly gates `IpcExposurePolicy::Always` behind a user setting via `spawn_agent_ipc_if_enabled`).
+- **Confirm guardrail over IPC:** `confirm`-gated steps MUST remain fail-closed over IPC unless the host app explicitly wires a host-side confirmation policy (`host_approval_confirm_policy` for true out-of-band human approval via `approvalId`, or `fail_closed_confirm_policy` for two-step `confirmToken` intent confirmation). Remote clients cannot approve an `approvalId` over IPC.
 
 ### 3.2 Envelopes
 
@@ -389,17 +397,19 @@ Protocol-level error codes: `"invalid-json"`, `"invalid-request"`, `"unknown-met
     "protocol": "nsh-agent/0.3",
     "runtime": "rust",
     "pid": 42100,
+    "app": "slowpage",
+    "windows": ["Main Window"],
     "capabilities": ["snapshot", "query", "act", "observe", "offPage", "synonyms", "expect", "confirmToken", "sectionPath", "snapshotLimit"]
   }
   ```
-  (`runtime` is `"tsx"` or `"rust"`.)
+  (`runtime` is `"tsx"` or `"rust"`; `app` and `windows` are optional and omitted when unset.)
 
 #### `snapshot`
 - **Params:** `AgentSnapshotOptions` (`{ section?: string, includeOffPage?: boolean, limit?: number }`)
 - **Result:** `{ "components": AgentComponent[], "more"?: number }`
 
 #### `query`
-- **Params:** `AgentQueryOptions` (`{ within?: string, text?: string, component?: string, section?: string, includeOffPage?: boolean }`)
+- **Params:** `AgentQueryOptions` (`{ within?: string, text?: string, component?: string, section?: string, includeOffPage?: boolean, closed?: boolean }`)
 - **Result:** `AgentQueryResult` (`{ "components": AgentComponent[], "items"?: AgentItem[] }`)
 
 #### `act`
@@ -412,7 +422,7 @@ Protocol-level error codes: `"invalid-json"`, `"invalid-request"`, `"unknown-met
     "continueOnError": false
   }
   ```
-- **Result:** `{ "ok": boolean, "stoppedAt"?: number, "appeared"?: string[], "results": AgentStepResult[] }`
+- **Result:** `{ "ok": boolean, "stoppedAt"?: number, "appeared"?: string[], "changes"?: ObservedChange[], "results": AgentStepResult[] }`
 
 #### `observe`
 - **Params:** `{ "ref"?: string, "component"?: string, "section"?: string }`
@@ -435,5 +445,5 @@ Machine-readable golden test vectors live under `spec/fixtures/`:
 | `spec/fixtures/guardrails.json` | `secret`/`[redacted]`, `hidden`, `confirm`, `allow` denial, `disabled`, `closed` options, `canceled`, and `did-not-take` vs idempotent no-op. |
 | `spec/fixtures/act-synonyms.json` | Canonical synonym mappings (`open`/`show`, `close`/`hide`, `toggle`, `select`), native precedence, and `unsupported-action`. |
 | `spec/fixtures/offpage-reveals.json` | `offPage: true` retention, ref preservation on re-mount, automatic revealer expansion in `act()`, fail-closed confirm before expansion, and cascade cleanup on revealer unmount. |
-| `spec/fixtures/act-v03.json` | `nsh-agent/0.3` batch fail-fast & `continueOnError`, `appeared` refs, `expect` assertions, `"Section > Label"` + `row` + `ambiguous` targeting, and stateless two-phase `confirmToken`. |
+| `spec/fixtures/act-v03.json` | `nsh-agent/0.3` batch fail-fast & `continueOnError`, `appeared` refs, `expect` assertions, `"Section > Label"` + `row` + `ambiguous` targeting, single-use HMAC-SHA256 two-phase `confirmToken` (`ct2`), and incremental redacted `act` `changes`. |
 | `spec/fixtures/ipc-wire.json` | NDJSON wire request, response, error, and streaming event frames for `ipc-unix`. |

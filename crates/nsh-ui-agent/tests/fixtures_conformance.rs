@@ -713,6 +713,7 @@ fn conformance_act_v03() {
         ComponentDescriptor::new("switch")
             .id("sync-switch")
             .label("Enable Sync")
+            .auto_observe(true)
             .scope(AgentScopeMeta {
                 section: Some("Settings > General".to_string()),
                 ..Default::default()
@@ -817,15 +818,44 @@ fn conformance_act_v03() {
                 let r1 = registry.act(std::slice::from_ref(&step), None);
                 assert_eq!(r1[0].error, Some(AgentErrorCode::ConfirmationRequired));
                 let token = r1[0].confirm_token.clone().expect("confirmToken expected");
+                if let Some(prefix) = case["expectedTokenPrefix"].as_str() {
+                    assert!(
+                        token.starts_with(prefix),
+                        "expected token prefix `{prefix}`, got `{token}`"
+                    );
+                }
                 assert_eq!(*reset_count.lock().unwrap(), 0);
 
-                let r2 = registry.act(&[step.with_confirm_token(token)], None);
+                let r2 = registry.act(&[step.clone().with_confirm_token(token.clone())], None);
                 assert_eq!(
                     serde_json::to_value(&r2[0]).unwrap(),
                     case["expectedRetryResult"]
                 );
                 assert_eq!(*reset_count.lock().unwrap(), 1);
+
+                // Replaying the same single-use confirmToken must be denied.
+                let r3 = registry.act(&[step.with_confirm_token(token)], None);
+                assert!(!r3[0].ok);
+                assert_eq!(
+                    serde_json::to_value(&r3[0].error).unwrap(),
+                    case["expectedReplayError"]
+                );
+                assert_eq!(*reset_count.lock().unwrap(), 1);
                 registry.set_two_phase_confirm(false, std::time::Duration::ZERO);
+            }
+            "act-batch-captures-redacted-changes" => {
+                let step: AgentStep = serde_json::from_value(case["step"].clone()).unwrap();
+                let batch = registry.act_batch(&[step], nsh_ui_agent::ActOptions::default());
+                assert!(batch.ok);
+                assert!(
+                    batch.changes.iter().any(|ch| {
+                        ch.key == case["expectedChangeKey"].as_str().unwrap()
+                            && ch.value == case["expectedChangeValue"]
+                            && ch.previous == case["expectedChangePrevious"]
+                    }),
+                    "expected captured change in ActResult.changes, got {:?}",
+                    batch.changes
+                );
             }
             other => panic!("unhandled act-v03 case: {other}"),
         }

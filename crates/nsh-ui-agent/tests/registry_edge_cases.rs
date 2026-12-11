@@ -810,13 +810,32 @@ fn two_phase_confirm_token_checks_tamper_expiry_mismatch_and_allow_decision() {
     assert_eq!(*presses.lock().unwrap(), 0);
 
     let r2 = registry.act_batch(
-        &[step.clone().with_confirm_token(token)],
+        &[step.clone().with_confirm_token(token.clone())],
         ActOptions {
             allow_decision: Some(&decider),
             ..Default::default()
         },
     );
     assert!(r2.ok);
+    assert_eq!(*presses.lock().unwrap(), 1);
+
+    // 3b. Replaying the exact same single-use token is rejected.
+    let r_replay = registry.act_batch(
+        &[step.clone().with_confirm_token(token)],
+        ActOptions {
+            allow_decision: Some(&decider),
+            ..Default::default()
+        },
+    );
+    assert!(!r_replay.ok);
+    assert_eq!(
+        r_replay.results[0].error,
+        Some(AgentErrorCode::ConfirmationDenied)
+    );
+    assert_eq!(
+        r_replay.results[0].detail.as_deref(),
+        Some("Confirmation token has already been used")
+    );
     assert_eq!(*presses.lock().unwrap(), 1);
 
     // 4. Deterministic expiry check via mint_confirm_token_at / verify_confirm_token_at.
@@ -829,10 +848,12 @@ fn two_phase_confirm_token_checks_tamper_expiry_mismatch_and_allow_decision() {
         args: vec![],
         confirm: Some("Delete vault permanently?".to_string()),
     };
-    let tok = mint_confirm_token_at(&req, 1000, Duration::from_secs(5), [1, 2]);
-    assert!(verify_confirm_token_at(&tok, &req, 1004, [1, 2]).is_ok());
+    let test_key = b"deterministic-test-hmac-key-0123";
+    let tok = mint_confirm_token_at(&req, 1000, Duration::from_secs(5), test_key);
+    assert!(tok.starts_with("ct2."));
+    assert!(verify_confirm_token_at(&tok, &req, 1004, test_key).is_ok());
     assert_eq!(
-        verify_confirm_token_at(&tok, &req, 1006, [1, 2]),
+        verify_confirm_token_at(&tok, &req, 1006, test_key),
         Err(ConfirmTokenError::Expired)
     );
     assert_eq!(DEFAULT_CONFIRM_TOKEN_TTL, Duration::from_secs(60));
@@ -1201,4 +1222,346 @@ fn multi_listener_on_settle_runs_reentrantly_on_reveal_and_cleans_up_on_drop() {
 
     g1.unsubscribe();
     drop(child_guard);
+}
+
+#[test]
+fn host_out_of_band_approval_prevents_self_approval_and_is_single_use() {
+    use nsh_ui_agent::{AllowDecision, ApprovalStatus};
+
+    let registry = AgentRegistry::new();
+    let presses = Arc::new(Mutex::new(0usize));
+    let pw = Arc::clone(&presses);
+    let _btn = registry.register(
+        ComponentDescriptor::new("button")
+            .id("nuke-btn")
+            .label("Nuke Database")
+            .scope(AgentScopeMeta {
+                confirm: Some("Irreversibly delete database?".to_string()),
+                ..Default::default()
+            })
+            .action("press", move |_| {
+                *pw.lock().unwrap() += 1;
+                ActionOutcome::Ok
+            }),
+    );
+
+    let hook_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+    let h_clone = Arc::clone(&hook_ids);
+    registry.set_host_approval_hook(move |approval_id, req| {
+        h_clone
+            .lock()
+            .unwrap()
+            .push(format!("{approval_id}:{}", req.action));
+    });
+
+    let decider = |_: &nsh_ui_agent::AgentActionRequest| AllowDecision::RequireHostApproval;
+    let step = AgentStep::new("c1", "press");
+
+    // 1. Initial call returns pending-approval + approvalId and NO confirmToken.
+    let r1 = registry.act_batch(
+        std::slice::from_ref(&step),
+        ActOptions {
+            allow_decision: Some(&decider),
+            ..Default::default()
+        },
+    );
+    assert!(!r1.ok);
+    assert_eq!(r1.results[0].error, Some(AgentErrorCode::PendingApproval));
+    assert!(r1.results[0].confirm_token.is_none());
+    let approval_id = r1.results[0]
+        .approval_id
+        .clone()
+        .expect("approvalId expected");
+    assert!(approval_id.starts_with("apr_"));
+    assert_eq!(hook_ids.lock().unwrap().len(), 1);
+    assert_eq!(registry.pending_approvals().len(), 1);
+    assert_eq!(
+        registry.pending_approvals()[0].status,
+        ApprovalStatus::Pending
+    );
+    assert_eq!(*presses.lock().unwrap(), 0);
+
+    // 2. Untrusted caller retrying immediately with approvalId CANNOT self-approve.
+    let r_self = registry.act_batch(
+        &[step.clone().with_approval_id(approval_id.clone())],
+        ActOptions {
+            allow_decision: Some(&decider),
+            ..Default::default()
+        },
+    );
+    assert!(!r_self.ok);
+    assert_eq!(
+        r_self.results[0].error,
+        Some(AgentErrorCode::PendingApproval)
+    );
+    assert_eq!(*presses.lock().unwrap(), 0);
+
+    // 3. Host approves in-process -> caller retries with approvalId -> executes once.
+    assert!(registry.approve_request(&approval_id));
+    assert!(!registry.approve_request(&approval_id)); // already approved
+    let r_ok = registry.act_batch(
+        &[step.clone().with_approval_id(approval_id.clone())],
+        ActOptions {
+            allow_decision: Some(&decider),
+            ..Default::default()
+        },
+    );
+    assert!(r_ok.ok);
+    assert_eq!(*presses.lock().unwrap(), 1);
+
+    // 4. Replaying the same approvalId fails (single-use).
+    let r_replay = registry.act_batch(
+        &[step.clone().with_approval_id(approval_id)],
+        ActOptions {
+            allow_decision: Some(&decider),
+            ..Default::default()
+        },
+    );
+    assert!(!r_replay.ok);
+    assert_eq!(
+        r_replay.results[0].error,
+        Some(AgentErrorCode::ConfirmationDenied)
+    );
+    assert_eq!(*presses.lock().unwrap(), 1);
+
+    // 5. Host denies a second request -> caller gets confirmation-denied.
+    let r_second = registry.act_batch(
+        std::slice::from_ref(&step),
+        ActOptions {
+            allow_decision: Some(&decider),
+            ..Default::default()
+        },
+    );
+    let deny_id = r_second.results[0].approval_id.clone().unwrap();
+    assert!(registry.deny_request(&deny_id));
+    let r_denied = registry.act_batch(
+        &[step.with_approval_id(deny_id)],
+        ActOptions {
+            allow_decision: Some(&decider),
+            ..Default::default()
+        },
+    );
+    assert!(!r_denied.ok);
+    assert_eq!(
+        r_denied.results[0].error,
+        Some(AgentErrorCode::ConfirmationDenied)
+    );
+    assert_eq!(
+        r_denied.results[0].detail.as_deref(),
+        Some("Host denied approval")
+    );
+    assert_eq!(*presses.lock().unwrap(), 1);
+}
+
+#[test]
+fn act_batch_captures_cascading_changes_redacts_secrets_and_filters_hidden() {
+    use nsh_ui_agent::REDACTED;
+
+    let registry = AgentRegistry::new();
+    let primary = Arc::new(Mutex::new("free".to_string()));
+    let sibling_enabled = Arc::new(Mutex::new(false));
+    let secret_key = Arc::new(Mutex::new("old-secret".to_string()));
+    let hidden_flag = Arc::new(Mutex::new(false));
+
+    let p_r = Arc::clone(&primary);
+    let p_w = Arc::clone(&primary);
+    let sib_w = Arc::clone(&sibling_enabled);
+    let sec_w = Arc::clone(&secret_key);
+    let hid_w = Arc::clone(&hidden_flag);
+
+    let _g1 = registry.register(
+        ComponentDescriptor::new("select")
+            .id("plan")
+            .label("Plan")
+            .auto_observe(true)
+            .state_fn(move || {
+                let mut m = BTreeMap::new();
+                m.insert("value".to_string(), json!(p_r.lock().unwrap().clone()));
+                m
+            })
+            .action("setValue", move |args| {
+                let next = args[0].as_str().unwrap().to_string();
+                *p_w.lock().unwrap() = next.clone();
+                // Cascading side effects on sibling, secret, and hidden controls!
+                *sib_w.lock().unwrap() = next == "enterprise";
+                *sec_w.lock().unwrap() = "new-top-secret".to_string();
+                *hid_w.lock().unwrap() = true;
+                ActionOutcome::Ok
+            }),
+    );
+
+    let sib_r = Arc::clone(&sibling_enabled);
+    let _g2 = registry.register(
+        ComponentDescriptor::new("switch")
+            .id("sso")
+            .label("SSO Enabled")
+            .auto_observe(true)
+            .state_fn(move || {
+                let mut m = BTreeMap::new();
+                m.insert("checked".to_string(), json!(*sib_r.lock().unwrap()));
+                m
+            }),
+    );
+
+    let sec_r = Arc::clone(&secret_key);
+    let _g3 = registry.register(
+        ComponentDescriptor::new("input")
+            .id("token")
+            .label("API Token")
+            .secret(true)
+            .auto_observe(true)
+            .state_fn(move || {
+                let mut m = BTreeMap::new();
+                m.insert("value".to_string(), json!(sec_r.lock().unwrap().clone()));
+                m
+            }),
+    );
+
+    let hid_r = Arc::clone(&hidden_flag);
+    let _g4 = registry.register(
+        ComponentDescriptor::new("switch")
+            .id("internal")
+            .label("Internal Debug")
+            .hidden(true)
+            .auto_observe(true)
+            .state_fn(move || {
+                let mut m = BTreeMap::new();
+                m.insert("checked".to_string(), json!(*hid_r.lock().unwrap()));
+                m
+            }),
+    );
+
+    let batch = registry.act_batch(
+        &[AgentStep::new("plan", "setValue").with_arg(json!("enterprise"))],
+        ActOptions::default(),
+    );
+    assert!(batch.ok);
+
+    // 1. Primary change captured
+    assert!(
+        batch
+            .changes
+            .iter()
+            .any(|c| c.id == "plan" && c.key == "value" && c.value == json!("enterprise"))
+    );
+    // 2. Cascading sibling change captured
+    assert!(
+        batch
+            .changes
+            .iter()
+            .any(|c| c.id == "sso" && c.key == "checked" && c.value == json!(true))
+    );
+    // 3. Secret sibling change captured with [redacted] values
+    let sec_ch = batch
+        .changes
+        .iter()
+        .find(|c| c.id == "token" && c.key == "value")
+        .expect("secret change should be captured with redaction");
+    assert_eq!(sec_ch.value, json!(REDACTED));
+    assert_eq!(sec_ch.previous, json!(REDACTED));
+    // 4. Hidden control change is strictly excluded
+    assert!(!batch.changes.iter().any(|c| c.id == "internal"));
+}
+
+#[test]
+fn query_closed_probes_safe_revealers_and_respects_confirm_and_disabled_guardrails() {
+    let registry = AgentRegistry::new();
+    let active_tab = Arc::new(Mutex::new("general".to_string()));
+    let sec_guard: Arc<Mutex<Option<nsh_ui_agent::RegistrationGuard>>> = Arc::new(Mutex::new(None));
+    let confirm_opened = Arc::new(Mutex::new(false));
+    let hook_called = Arc::new(Mutex::new(0usize));
+
+    let t_r = Arc::clone(&active_tab);
+    let t_w = Arc::clone(&active_tab);
+    let _tabs = registry.register(
+        ComponentDescriptor::new("tabs")
+            .id("main.tabs")
+            .label("Main Tabs")
+            .reveals(true)
+            .items(vec![
+                AgentItem::new("general", "General"),
+                AgentItem::new("security", "Security"),
+            ])
+            .state_fn(move || {
+                let mut m = BTreeMap::new();
+                m.insert("value".to_string(), json!(t_r.lock().unwrap().clone()));
+                m
+            })
+            .action("setValue", move |args| {
+                *t_w.lock().unwrap() = args[0].as_str().unwrap().to_string();
+                ActionOutcome::Ok
+            }),
+    );
+
+    // Confirm-gated disclosure MUST NEVER be opened by query({ closed: true }).
+    let co_r = Arc::clone(&confirm_opened);
+    let co_w = Arc::clone(&confirm_opened);
+    let _danger_dlg = registry.register(
+        ComponentDescriptor::new("dialog")
+            .id("danger.dialog")
+            .label("Danger Modal")
+            .reveals(true)
+            .confirm("Open dangerous modal?")
+            .state_fn(move || {
+                let mut m = BTreeMap::new();
+                m.insert("open".to_string(), json!(*co_r.lock().unwrap()));
+                m
+            })
+            .action("setOpen", move |args| {
+                *co_w.lock().unwrap() = args[0].as_bool().unwrap();
+                ActionOutcome::Ok
+            }),
+    );
+
+    // Settle listener mounts Security panel control dynamically when active_tab == "security".
+    let reg_s = registry.clone();
+    let tab_s = Arc::clone(&active_tab);
+    let sg = Arc::clone(&sec_guard);
+    let _settle = registry.on_settle(move || {
+        let cur = tab_s.lock().unwrap().clone();
+        let mut slot = sg.lock().unwrap();
+        if cur == "security" && slot.is_none() {
+            *slot = Some(
+                reg_s.register(
+                    ComponentDescriptor::new("switch")
+                        .id("sec.mfa")
+                        .label("Require MFA")
+                        .reveal_by("main.tabs", "security")
+                        .state_fn(|| {
+                            let mut m = BTreeMap::new();
+                            m.insert("checked".to_string(), json!(true));
+                            m
+                        }),
+                ),
+            );
+        } else if cur != "security" && slot.is_some() {
+            slot.take();
+        }
+    });
+
+    let hc = Arc::clone(&hook_called);
+    registry.set_closed_probe_hook(move |_| {
+        *hc.lock().unwrap() += 1;
+    });
+
+    // Before query({ closed: true }), Security control is unknown.
+    let before = registry.query(&AgentQueryOptions {
+        text: Some("MFA".to_string()),
+        ..Default::default()
+    });
+    assert!(before.components.is_empty());
+
+    // query({ closed: true }) probes Main Tabs, discovers Require MFA as offPage,
+    // restores active tab to "general", fires probe hook, and NEVER opens Danger Modal!
+    let probed = registry.query(&AgentQueryOptions {
+        text: Some("MFA".to_string()),
+        closed: Some(true),
+        ..Default::default()
+    });
+    assert_eq!(probed.components.len(), 1);
+    assert_eq!(probed.components[0].label.as_deref(), Some("Require MFA"));
+    assert_eq!(probed.components[0].off_page, Some(true));
+    assert_eq!(*active_tab.lock().unwrap(), "general");
+    assert!(!*confirm_opened.lock().unwrap());
+    assert_eq!(*hook_called.lock().unwrap(), 1);
 }

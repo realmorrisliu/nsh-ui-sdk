@@ -22,6 +22,8 @@ pub struct InputPartsConfig {
     extra_state_fn: Option<ExtraStateProvider>,
     disabled_fn: Option<BoolPredicate>,
     hidden_fn: Option<BoolPredicate>,
+    pending_fn: Option<BoolPredicate>,
+    error_fn: Option<StringOptGetter>,
     actions: Vec<(String, ActionRunner)>,
 }
 
@@ -48,6 +50,8 @@ impl InputPartsConfig {
             extra_state_fn: None,
             disabled_fn: None,
             hidden_fn: None,
+            pending_fn: None,
+            error_fn: None,
             actions: Vec::new(),
         }
     }
@@ -156,6 +160,22 @@ impl InputPartsConfig {
         F: Fn() -> bool + Send + Sync + 'static,
     {
         self.hidden_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn pending_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.pending_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn error_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        self.error_fn = Some(Arc::new(f));
         self
     }
 
@@ -292,9 +312,11 @@ impl InputParts {
     /// directly onto an [`nsh_core::element::Input`].
     pub fn bind_text_input(&self, input: nsh_core::element::Input) -> nsh_core::element::Input {
         let this = self.clone();
-        self.bind_input(input).on_change(move |val: &str| {
-            let _ = this.set_value(val);
-        })
+        self.bind_input(input)
+            .test_id(&self.id)
+            .on_change(move |val: &str| {
+                let _ = this.set_value(val);
+            })
     }
 
     /// Attaches a clear trigger button (`Button` role + `on_press` -> `clear()`).
@@ -307,6 +329,7 @@ impl InputParts {
         view.accessible(true)
             .role(AccessibilityRole::Button)
             .label(label.into())
+            .test_id(&format!("{}.clear", self.id))
             .on_press(move || {
                 let _ = this.clear();
             })
@@ -339,6 +362,7 @@ pub fn use_input_parts(config: InputPartsConfig) -> InputParts {
     let handle = with_agent_scope(scope, || {
         let mut desc = ComponentDescriptor::new(config.component)
             .id(config.id)
+            .test_id(part_id.clone())
             .label(config.label)
             .secret(secret)
             .auto_observe(true)
@@ -406,6 +430,12 @@ pub fn use_input_parts(config: InputPartsConfig) -> InputParts {
         }
         if let Some(hf) = config.hidden_fn {
             desc = desc.hidden_fn(move || hf());
+        }
+        if let Some(pf) = config.pending_fn {
+            desc = desc.pending_fn(move || pf());
+        }
+        if let Some(ef) = config.error_fn {
+            desc = desc.error_fn(move || ef());
         }
         for (name, runner) in config.actions {
             desc = desc.action(name, move |args| runner(args));

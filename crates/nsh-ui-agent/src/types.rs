@@ -66,6 +66,8 @@ pub struct AgentComponent {
     pub component: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(rename = "testId", default, skip_serializing_if = "Option::is_none")]
+    pub test_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -137,6 +139,8 @@ pub struct AgentQueryOptions {
         skip_serializing_if = "Option::is_none"
     )]
     pub include_off_page: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<bool>,
 }
 
 impl AgentQueryOptions {
@@ -169,6 +173,12 @@ pub struct AgentStep {
         skip_serializing_if = "Option::is_none"
     )]
     pub confirm_token: Option<String>,
+    #[serde(
+        rename = "approvalId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub approval_id: Option<String>,
 }
 
 impl AgentStep {
@@ -179,6 +189,7 @@ impl AgentStep {
             action: action.into(),
             args: Vec::new(),
             confirm_token: None,
+            approval_id: None,
         }
     }
 
@@ -201,6 +212,11 @@ impl AgentStep {
         self.confirm_token = Some(token.into());
         self
     }
+
+    pub fn with_approval_id(mut self, approval_id: impl Into<String>) -> Self {
+        self.approval_id = Some(approval_id.into());
+        self
+    }
 }
 
 /// Canonical error codes defined by `nsh-agent/0.3`, plus custom action errors.
@@ -213,6 +229,7 @@ pub enum AgentErrorCode {
     InvalidOption(String),
     ConfirmationDenied,
     ConfirmationRequired,
+    PendingApproval,
     ExpectationFailed,
     Denied,
     Canceled,
@@ -236,6 +253,7 @@ impl fmt::Display for AgentErrorCode {
             Self::InvalidOption(value) => write!(f, "invalid-option:{value}"),
             Self::ConfirmationDenied => f.write_str("confirmation-denied"),
             Self::ConfirmationRequired => f.write_str("confirmation-required"),
+            Self::PendingApproval => f.write_str("pending-approval"),
             Self::ExpectationFailed => f.write_str("expectation-failed"),
             Self::Denied => f.write_str("denied"),
             Self::Canceled => f.write_str("canceled"),
@@ -256,6 +274,7 @@ impl FromStr for AgentErrorCode {
             "unsupported-action" => Self::UnsupportedAction,
             "confirmation-denied" => Self::ConfirmationDenied,
             "confirmation-required" => Self::ConfirmationRequired,
+            "pending-approval" => Self::PendingApproval,
             "expectation-failed" => Self::ExpectationFailed,
             "denied" => Self::Denied,
             "canceled" => Self::Canceled,
@@ -297,6 +316,7 @@ impl PartialEq<str> for AgentErrorCode {
             }
             Self::ConfirmationDenied => other == "confirmation-denied",
             Self::ConfirmationRequired => other == "confirmation-required",
+            Self::PendingApproval => other == "pending-approval",
             Self::ExpectationFailed => other == "expectation-failed",
             Self::Denied => other == "denied",
             Self::Canceled => other == "canceled",
@@ -329,6 +349,12 @@ pub struct AgentStepResult {
         skip_serializing_if = "Option::is_none"
     )]
     pub confirm_token: Option<String>,
+    #[serde(
+        rename = "approvalId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub approval_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<BTreeMap<String, Value>>,
 }
@@ -342,6 +368,7 @@ impl AgentStepResult {
             error: None,
             detail: None,
             confirm_token: None,
+            approval_id: None,
             state: None,
         }
     }
@@ -358,6 +385,7 @@ impl AgentStepResult {
             error: Some(error),
             detail: None,
             confirm_token: None,
+            approval_id: None,
             state: None,
         }
     }
@@ -369,6 +397,11 @@ impl AgentStepResult {
 
     pub fn with_confirm_token(mut self, token: impl Into<String>) -> Self {
         self.confirm_token = Some(token.into());
+        self
+    }
+
+    pub fn with_approval_id(mut self, approval_id: impl Into<String>) -> Self {
+        self.approval_id = Some(approval_id.into());
         self
     }
 

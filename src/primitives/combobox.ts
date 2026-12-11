@@ -64,6 +64,8 @@ export interface ComboboxOptions<T extends string = string> {
   onQueryChange?: (query: string) => void;
   placeholder?: string;
   disabled?: boolean;
+  pending?: boolean;
+  error?: string;
   accessibilityLabel?: string;
   stack?: LayerStack;
   placement?: Placement;
@@ -106,6 +108,8 @@ export const combobox = definePrimitive({
     onQueryChange: "callback",
     placeholder: "string",
     disabled: "boolean",
+    pending: "boolean",
+    error: "string",
     stack: "value",
     placement: "string",
     align: "string",

@@ -1467,6 +1467,7 @@ function App() {
     >
       <Tabs.Root
         accessibilityLabel="Workspace Tabs"
+        testID="shipyard.tabs"
         controller={tabsCtrl}
         value={activeTab()}
         onValueChange={(v) => activeTab.set(v)}

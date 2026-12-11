@@ -103,7 +103,7 @@ impl DialogPartsConfig {
     }
 }
 
-/// Composed headless dialog/drawer controller uniting `use_agent_disclosure_layer`,
+/// Composed headless dialog/drawer controller uniting disclosure layer registration,
 /// `AgentLayerStack`, `FocusScopeHandle`, trigger/backdrop/content/close bindings,
 /// and cold-start `offPage` declarations.
 #[derive(Clone)]
@@ -169,6 +169,7 @@ impl DialogParts {
         view.accessible(true)
             .role(AccessibilityRole::Button)
             .label(label.into())
+            .test_id(&self.id)
             .element_ref(&trigger_ref)
             .accessibility_state(move || AccessibilityState {
                 expanded: Some(open_sig.try_get().unwrap_or(false)),
@@ -222,50 +223,110 @@ impl DialogParts {
         view.accessible(true)
             .role(AccessibilityRole::Button)
             .label(label.into())
+            .test_id(&format!("{}.close", self.id))
             .on_press(move || this.close())
     }
 }
 
-/// Mounts a [`DialogParts`] controller (calling `use_agent_disclosure_layer`)
-/// on the ambient [`AgentRegistry`], active `AgentLayerStack`, and active `Owner`.
+/// Mounts a [`DialogParts`] controller on the ambient [`AgentRegistry`],
+/// active [`crate::AgentLayerStack`], and active `Owner`.
 pub fn use_dialog_parts(config: DialogPartsConfig) -> DialogParts {
-    let mut layer_opts = AgentDisclosureLayerOptions::new()
-        .component(config.component)
-        .trap_focus(config.trap_focus)
-        .restore_focus(config.restore_focus)
-        .close_on_escape(config.close_on_escape)
-        .close_on_backdrop(config.close_on_backdrop);
-    if let Some(ref section) = config.section {
-        layer_opts = layer_opts.section(section.clone());
-    }
-
     let on_set = Arc::clone(&config.on_set_open);
     let id = config.id.clone();
     let label = config.label;
     let open = config.open;
     let off_page = config.off_page;
+    let component = config.component;
+    let section = config.section.clone();
+    let close_on_escape = config.close_on_escape;
+    let close_on_backdrop = config.close_on_backdrop;
+
+    let mount_layer = move || {
+        let setter = Arc::clone(&on_set);
+        let scope_base = match section {
+            Some(ref sec) => AgentScope::new().with_section(sec.clone()),
+            None => AgentScope::new(),
+        };
+
+        let handle = with_agent_scope(scope_base.clone(), || {
+            let setter_set_open = Arc::clone(&setter);
+            let setter_open = Arc::clone(&setter);
+            let setter_close = Arc::clone(&setter);
+            let setter_toggle = Arc::clone(&setter);
+
+            let desc = ComponentDescriptor::new(component)
+                .id(id.clone())
+                .test_id(id.clone())
+                .label(label)
+                .reveals(true)
+                .auto_observe(true)
+                .controlled_keys(["open"])
+                .state_fn(move || {
+                    let mut map = BTreeMap::new();
+                    if let Some(is_open) = untracked(|| open.try_get()) {
+                        map.insert("open".to_string(), Value::Bool(is_open));
+                    }
+                    map
+                })
+                .action("setOpen", move |args| {
+                    let Some(next) = args.first().and_then(Value::as_bool) else {
+                        return ActionOutcome::Error("expected boolean open state".to_string());
+                    };
+                    setter_set_open(next);
+                    ActionOutcome::Ok
+                })
+                .action("open", move |_| {
+                    setter_open(true);
+                    ActionOutcome::Ok
+                })
+                .action("close", move |_| {
+                    setter_close(false);
+                    ActionOutcome::Ok
+                })
+                .action("toggle", move |_| {
+                    let next = !untracked(|| open.try_get()).unwrap_or(false);
+                    setter_toggle(next);
+                    ActionOutcome::Ok
+                });
+
+            register_control(desc)
+        });
+
+        if !off_page.is_empty() {
+            with_agent_scope(scope_base.reveal_by(id.clone(), true), || {
+                for stub in off_page {
+                    crate::agent::declare_agent_off_page(stub);
+                }
+            });
+        }
+
+        if let Some(layers) = crate::behaviors::use_layer_stack() {
+            let dismissible = close_on_escape || close_on_backdrop;
+            let setter_dismiss = Arc::clone(&setter);
+            layers.register_layer_with_dismissible(
+                id.clone(),
+                open,
+                dismissible,
+                move |reason: nsh_ui_behaviors::LayerDismissReason| {
+                    let allow = match reason {
+                        nsh_ui_behaviors::LayerDismissReason::EscapeKey => close_on_escape,
+                        nsh_ui_behaviors::LayerDismissReason::PressOutside => close_on_backdrop,
+                    };
+                    if allow {
+                        setter_dismiss(false);
+                    }
+                },
+            );
+        }
+
+        handle
+    };
 
     let handle = if let Some((revealer, val)) = config.reveal_by {
         let scope = scope_for(config.section.as_deref(), Some(&(revealer, val)));
-        with_agent_scope(scope, move || {
-            mount_disclosure_layer(
-                id,
-                label,
-                open,
-                move |next| on_set(next),
-                off_page,
-                layer_opts,
-            )
-        })
+        with_agent_scope(scope, mount_layer)
     } else {
-        mount_disclosure_layer(
-            id,
-            label,
-            open,
-            move |next| on_set(next),
-            off_page,
-            layer_opts,
-        )
+        mount_layer()
     };
 
     let parts = DialogParts {
