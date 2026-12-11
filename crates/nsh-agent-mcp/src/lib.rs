@@ -1564,7 +1564,7 @@ impl McpBridge {
                         &mut changes_truncated,
                     )?;
                     if changes.is_empty()
-                        && !changes_truncated
+                        && payload.get("changesTruncated").and_then(Value::as_bool) != Some(true)
                         && let Some(obj) = payload.as_object_mut()
                     {
                         obj.insert("alreadySatisfied".to_string(), json!(true));

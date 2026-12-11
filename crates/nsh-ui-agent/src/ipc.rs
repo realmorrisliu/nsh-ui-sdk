@@ -753,6 +753,24 @@ pub struct DiscoveredSocket {
     pub windows: Vec<String>,
 }
 
+fn is_nsh_socket_filename(path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if stem.eq_ignore_ascii_case("nsh-agent") {
+        return true;
+    }
+    if let Some((prefix, suffix)) = stem.rsplit_once('-')
+        && !prefix.is_empty()
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && suffix.parse::<u32>().is_ok_and(|pid| pid > 0)
+    {
+        return true;
+    }
+    false
+}
+
 fn infer_app_from_filename(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_str()?;
     if stem.is_empty() {
@@ -828,14 +846,12 @@ fn discover_sockets_in_bounded(
         if !meta.file_type().is_socket() || meta.uid() != current_euid() {
             continue;
         }
-        let is_nsh_candidate = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("nsh-agent-"));
+        let is_nsh_candidate = is_nsh_socket_filename(&path);
         candidate_paths.push((is_nsh_candidate, path));
     }
-    // Probe `nsh-agent-*.sock` candidates BEFORE unrelated `.sock` files in shared runtime
-    // directories (like `XDG_RUNTIME_DIR`) so non-NSH sockets cannot starve NSH discovery.
+    // Probe NSH-convention sockets (`nsh-agent-*.sock` and `<app>-<pid>.sock`) BEFORE
+    // unrelated `.sock` files in shared runtime directories (like `XDG_RUNTIME_DIR`) so
+    // non-NSH daemon sockets cannot starve NSH discovery.
     candidate_paths.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     for (is_nsh_candidate, path) in candidate_paths {
