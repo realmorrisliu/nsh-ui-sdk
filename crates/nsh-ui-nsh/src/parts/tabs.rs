@@ -228,11 +228,15 @@ impl TabsParts {
         Ok(())
     }
 
-    /// Attaches tablist ARIA role, stable `test_id`, and orientation to the tab group container.
-    pub fn bind_list<V: Accessible + Interactive>(&self, view: V) -> V {
+    /// Attaches tablist ARIA role and orientation to the tab group container.
+    pub fn bind_list<V: Accessible>(&self, view: V) -> V {
         view.role(AccessibilityRole::Tablist)
-            .test_id(&self.id)
             .accessibility_orientation(axis_for_orientation(self.orientation))
+    }
+
+    /// Attaches tablist ARIA role, stable `test_id`, and orientation to an interactive tab group container.
+    pub fn bind_list_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
+        self.bind_list(view).test_id(&self.id)
     }
 
     /// Binds a custom tab trigger view with `Tab` role, label, reactive `selected` state,

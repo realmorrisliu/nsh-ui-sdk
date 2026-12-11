@@ -685,11 +685,18 @@ pub fn app_socket_prefix_in(dir: &Path, app: &str) -> String {
     } else {
         sanitized
     };
-    // Reserve space for `-4294967295.sock` (16 bytes) so the prefix budget is deterministic
-    // across processes (independent of caller PID length).
+    // Reserve space for `-4294967295.sock` (16 bytes) and normalize trailing slashes on
+    // `dir` so `XDG_RUNTIME_DIR=/tmp/foo/` and `socket_path.parent() == /tmp/foo` compute
+    // the exact same prefix length budget.
     const MAX_PID_SUFFIX_LEN: usize = 16;
+    let raw_dir_bytes = dir.as_os_str().as_bytes();
+    let trimmed_dir_len = raw_dir_bytes
+        .iter()
+        .rposition(|&b| b != b'/')
+        .map(|idx| idx + 1)
+        .unwrap_or_else(|| usize::from(!raw_dir_bytes.is_empty()));
     let max_prefix_len =
-        MAX_UNIX_SOCKET_PATH_BYTES.saturating_sub(dir.as_os_str().len() + 1 + MAX_PID_SUFFIX_LEN);
+        MAX_UNIX_SOCKET_PATH_BYTES.saturating_sub(trimmed_dir_len + 1 + MAX_PID_SUFFIX_LEN);
     if prefix.len() <= max_prefix_len {
         prefix
     } else {

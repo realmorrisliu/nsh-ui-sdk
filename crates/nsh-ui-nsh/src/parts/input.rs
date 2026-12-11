@@ -289,8 +289,8 @@ impl InputParts {
         self.input_ref().focus();
     }
 
-    /// Attaches accessibility role, label, stable `test_id`, disabled state, and `element_ref` to an input view.
-    pub fn bind_input<V: Accessible + Interactive>(&self, view: V) -> V {
+    /// Attaches accessibility role, label, disabled state, and `element_ref` to an input view.
+    pub fn bind_input<V: Accessible>(&self, view: V) -> V {
         let disabled_fn = self.disabled_fn.clone();
         let role = if self.state_key == "query" {
             AccessibilityRole::Search
@@ -301,7 +301,6 @@ impl InputParts {
         view.accessible(true)
             .role(role)
             .label(SharedString::from(self.label.clone()))
-            .test_id(&self.id)
             .element_ref(&input_ref)
             .accessibility_state(move || AccessibilityState {
                 disabled: disabled_fn.as_ref().is_some_and(|f| f()),
@@ -309,13 +308,19 @@ impl InputParts {
             })
     }
 
-    /// Attaches accessibility metadata plus `on_change` -> `set_value` (`ChangeSource::Pointer`)
+    /// Attaches accessibility role, label, stable `test_id`, disabled state, and `element_ref` to an interactive input view.
+    pub fn bind_input_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
+        self.bind_input(view).test_id(&self.id)
+    }
+
+    /// Attaches accessibility metadata, stable `test_id`, plus `on_change` -> `set_value` (`ChangeSource::Pointer`)
     /// directly onto an [`nsh_core::element::Input`].
     pub fn bind_text_input(&self, input: nsh_core::element::Input) -> nsh_core::element::Input {
         let this = self.clone();
-        self.bind_input(input).on_change(move |val: &str| {
-            let _ = this.set_value(val);
-        })
+        self.bind_input_with_test_id(input)
+            .on_change(move |val: &str| {
+                let _ = this.set_value(val);
+            })
     }
 
     /// Attaches a clear trigger button (`Button` role + `on_press` -> `clear()`).

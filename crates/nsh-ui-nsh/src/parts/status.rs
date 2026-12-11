@@ -156,17 +156,21 @@ impl StatusParts {
         self.handle.as_ref()
     }
 
-    /// Attaches `Summary` ARIA role, label, stable `test_id`, and disabled state onto a summary container view.
-    pub fn bind_status<V: Accessible + Interactive>(&self, view: V) -> V {
+    /// Attaches `Summary` ARIA role, label, and disabled state onto a summary container view.
+    pub fn bind_status<V: Accessible>(&self, view: V) -> V {
         let disabled_fn = self.disabled_fn.clone();
         view.accessible(true)
             .role(AccessibilityRole::Summary)
             .label(SharedString::from(self.label.clone()))
-            .test_id(&self.id)
             .accessibility_state(move || AccessibilityState {
                 disabled: disabled_fn.as_ref().is_some_and(|f| f()),
                 ..Default::default()
             })
+    }
+
+    /// Attaches `Summary` ARIA role, label, stable `test_id`, and disabled state onto an interactive summary container view.
+    pub fn bind_status_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
+        self.bind_status(view).test_id(&self.id)
     }
 }
 

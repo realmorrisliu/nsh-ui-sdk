@@ -268,11 +268,15 @@ impl SelectParts {
         Ok(())
     }
 
-    /// Attaches radiogroup ARIA role, stable `test_id`, and orientation to the option container.
-    pub fn bind_group<V: Accessible + Interactive>(&self, view: V) -> V {
+    /// Attaches radiogroup ARIA role and orientation to the option container.
+    pub fn bind_group<V: Accessible>(&self, view: V) -> V {
         view.role(AccessibilityRole::Radiogroup)
-            .test_id(&self.id)
             .accessibility_orientation(axis_for_orientation(self.orientation))
+    }
+
+    /// Attaches radiogroup ARIA role, stable `test_id`, and orientation to an interactive option container.
+    pub fn bind_group_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
+        self.bind_group(view).test_id(&self.id)
     }
 
     /// Binds a custom option button view with `Option` role, label, reactive

@@ -510,8 +510,12 @@ impl McpBridge {
     }
 
     fn socket_dev_ino(path: &Path) -> Option<(u64, u64)> {
-        std::fs::symlink_metadata(path)
+        use std::os::unix::fs::FileTypeExt;
+        // Follow symlinks (`fs::metadata`, not `symlink_metadata`) so symlinked `--socket`
+        // paths identify the actual listening socket inode rather than the link's inode.
+        std::fs::metadata(path)
             .ok()
+            .filter(|m| m.file_type().is_socket())
             .map(|m| (m.dev(), m.ino()))
     }
 

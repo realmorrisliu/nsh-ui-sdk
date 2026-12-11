@@ -183,10 +183,15 @@ impl ListParts {
         }
     }
 
-    pub fn bind_list<V: Accessible + Interactive>(&self, view: V) -> V {
+    /// Attaches list ARIA role and orientation to a list container (including `ListElement`).
+    pub fn bind_list<V: Accessible>(&self, view: V) -> V {
         view.role(AccessibilityRole::List)
-            .test_id(&self.id)
             .accessibility_orientation(axis_for_orientation(self.orientation))
+    }
+
+    /// Attaches list ARIA role, stable `test_id`, and orientation to an interactive list container.
+    pub fn bind_list_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
+        self.bind_list(view).test_id(&self.id)
     }
 
     /// Binds a list row item view with `Option` role, label, reactive `selected`
