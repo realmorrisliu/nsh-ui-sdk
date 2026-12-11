@@ -192,8 +192,6 @@ impl InputPartsConfig {
 
 /// Composed headless input / search-field controller connecting rendered text
 /// inputs to accessibility props, focus management, and `AgentRegistry`.
-use std::sync::atomic::{AtomicBool, Ordering};
-
 #[derive(Clone)]
 pub struct InputParts {
     id: String,
@@ -207,7 +205,7 @@ pub struct InputParts {
     on_before_set: Option<StringBeforeHook>,
     disabled_fn: Option<BoolPredicate>,
     input_ref: Arc<Mutex<Option<ElementRef>>>,
-    test_id_attached: Arc<AtomicBool>,
+    test_id_bindings: Arc<AtomicUsize>,
 }
 
 impl InputParts {
@@ -292,8 +290,11 @@ impl InputParts {
         self.input_ref().focus();
     }
 
-    /// Attaches accessibility role, label, disabled state, and `element_ref` to an input view.
-    pub fn bind_input<V: Accessible>(&self, view: V) -> V {
+    fn bind_input_inner<V: Accessible>(
+        &self,
+        view: V,
+        test_id_guard: Option<TestIdBindingGuard>,
+    ) -> V {
         let disabled_fn = self.disabled_fn.clone();
         let role = if self.state_key == "query" {
             AccessibilityRole::Search
@@ -305,16 +306,24 @@ impl InputParts {
             .role(role)
             .label(SharedString::from(self.label.clone()))
             .element_ref(&input_ref)
-            .accessibility_state(move || AccessibilityState {
-                disabled: disabled_fn.as_ref().is_some_and(|f| f()),
-                ..Default::default()
+            .accessibility_state(move || {
+                let _ = &test_id_guard;
+                AccessibilityState {
+                    disabled: disabled_fn.as_ref().is_some_and(|f| f()),
+                    ..Default::default()
+                }
             })
+    }
+
+    /// Attaches accessibility role, label, disabled state, and `element_ref` to an input view.
+    pub fn bind_input<V: Accessible>(&self, view: V) -> V {
+        self.bind_input_inner(view, None)
     }
 
     /// Attaches accessibility role, label, stable `test_id`, disabled state, and `element_ref` to an interactive input view.
     pub fn bind_input_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
-        self.test_id_attached.store(true, Ordering::Relaxed);
-        self.bind_input(view).test_id(&self.id)
+        let guard = TestIdBindingGuard::acquire(&self.test_id_bindings);
+        self.bind_input_inner(view, Some(guard)).test_id(&self.id)
     }
 
     /// Attaches accessibility metadata, stable `test_id`, plus `on_change` -> `set_value` (`ChangeSource::Pointer`)
@@ -367,18 +376,12 @@ pub fn use_input_parts(config: InputPartsConfig) -> InputParts {
     let label = config.label.clone();
     let secret = config.secret;
 
-    let test_id_attached = Arc::new(AtomicBool::new(false));
-    let test_id_flag = Arc::clone(&test_id_attached);
-    let test_id_val = part_id.clone();
+    let test_id_bindings = Arc::new(AtomicUsize::new(0));
 
     let handle = with_agent_scope(scope, || {
         let mut desc = ComponentDescriptor::new(config.component)
             .id(config.id)
-            .test_id_fn(move || {
-                test_id_flag
-                    .load(Ordering::Relaxed)
-                    .then(|| test_id_val.clone())
-            })
+            .test_id_fn(test_id_provider(&test_id_bindings, part_id.clone()))
             .label(config.label)
             .secret(secret)
             .auto_observe(true)
@@ -472,7 +475,7 @@ pub fn use_input_parts(config: InputPartsConfig) -> InputParts {
         on_before_set: before_ui,
         disabled_fn: disabled_ui,
         input_ref: Arc::new(Mutex::new(None)),
-        test_id_attached,
+        test_id_bindings,
     };
     register_part_handle(&part_id, parts.clone());
     parts

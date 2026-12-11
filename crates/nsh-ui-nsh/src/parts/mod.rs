@@ -34,6 +34,7 @@ pub use switch::{SwitchParts, SwitchPartsConfig, use_switch_parts};
 pub use tabs::{TabsParts, TabsPartsConfig, use_tabs_parts};
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nsh_core::Checked;
@@ -138,4 +139,30 @@ pub(super) fn emit_user_diff(
 pub(super) fn lazy_element_ref(slot: &Arc<Mutex<Option<ElementRef>>>) -> ElementRef {
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
     *guard.get_or_insert_with(element_ref)
+}
+
+/// Ref-counted RAII guard held inside a bound native element's reactive attribute closure
+/// so semantic `testId` publication tracks the exact mount/unmount lifetime of the native
+/// view (never advertising a dangling `testId` after conditional unmount or drop).
+pub(super) struct TestIdBindingGuard(Arc<AtomicUsize>);
+
+impl TestIdBindingGuard {
+    pub(super) fn acquire(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for TestIdBindingGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(super) fn test_id_provider(
+    count: &Arc<AtomicUsize>,
+    id: String,
+) -> impl Fn() -> Option<String> + Send + Sync + 'static {
+    let count = Arc::clone(count);
+    move || (count.load(Ordering::Relaxed) > 0).then(|| id.clone())
 }

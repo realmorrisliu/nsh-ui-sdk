@@ -857,9 +857,10 @@ impl McpBridge {
                     self.config.socket_path.display()
                 )
             })?;
-            if let Ok(inst) = Self::probe_server_instance(&mut client, deadline) {
-                self.connected_instance = Some(inst);
-            }
+            // Always replace `connected_instance` with this connection's probe result
+            // (including `None` if an older/custom server omits `instanceId`), so a
+            // previous server's identity can never carry over onto an unverified socket.
+            self.connected_instance = Self::probe_server_instance(&mut client, deadline).ok();
             self.client = Some(client);
         }
 
@@ -875,9 +876,9 @@ impl McpBridge {
         let resp = match first_attempt {
             Ok(r) => r,
             Err(first_err) if had_existing => {
-                // Drop stale socket handle.
+                // Drop stale socket handle and capture its verified identity (if any).
                 self.client = None;
-                let prev_instance = self.connected_instance.clone();
+                let prev_instance = self.connected_instance.take();
                 // Never replay an `act` mutation when any bytes were already written (the
                 // server may have executed it); only reconnect & send when 0 bytes left the
                 // client (e.g. idle server closed socket) AND the reconnected server reports
@@ -909,8 +910,9 @@ impl McpBridge {
                         ));
                     }
                     self.connected_instance = Some(fresh_instance);
-                } else if let Ok(inst) = Self::probe_server_instance(&mut fresh, deadline) {
-                    self.connected_instance = Some(inst);
+                } else {
+                    self.connected_instance =
+                        Self::probe_server_instance(&mut fresh, deadline).ok();
                 }
                 let retry = fresh.send_until(&req, deadline).map_err(|retry_err| {
                     format!("IPC `{method}` failed after reconnect: {retry_err}")

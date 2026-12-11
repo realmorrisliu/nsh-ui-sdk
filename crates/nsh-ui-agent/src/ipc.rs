@@ -872,12 +872,10 @@ pub fn discover_sockets(probe_timeout: Duration) -> Vec<DiscoveredSocket> {
 
 /// Ensures an [`ActResult`] fits within [`MAX_RESPONSE_LINE_BYTES`] (leaving headroom for the
 /// [`IpcResponse`] envelope) in linear O(N) time by keeping the longest prefix of `changes`
-/// that fits and setting `changes_truncated = Some(true)` when trimmed.
+/// that fits, setting `changes_truncated = Some(true)` when trimmed, and stripping bulky
+/// per-step `state` snapshots if `results` alone would still exceed the frame limit.
 pub fn fit_act_result_to_ipc_frame(mut act_result: ActResult) -> ActResult {
     const MAX_ACT_PAYLOAD_BYTES: usize = MAX_RESPONSE_LINE_BYTES - 1024;
-    if act_result.changes.is_empty() {
-        return act_result;
-    }
     if serde_json::to_vec(&act_result)
         .map(|b| b.len() <= MAX_ACT_PAYLOAD_BYTES)
         .unwrap_or(true)
@@ -885,10 +883,25 @@ pub fn fit_act_result_to_ipc_frame(mut act_result: ActResult) -> ActResult {
         return act_result;
     }
     let all_changes = std::mem::take(&mut act_result.changes);
-    act_result.changes_truncated = Some(true);
-    let base_len = serde_json::to_vec(&act_result)
+    if !all_changes.is_empty() {
+        act_result.changes_truncated = Some(true);
+    }
+    let mut base_len = serde_json::to_vec(&act_result)
         .map(|b| b.len())
         .unwrap_or(MAX_ACT_PAYLOAD_BYTES);
+    // If `results[].state` alone exceeds the frame cap, omit per-step state payloads so
+    // the client still receives every step's exact `ok` / `error` / `confirmToken` outcome.
+    if base_len > MAX_ACT_PAYLOAD_BYTES {
+        for step in &mut act_result.results {
+            step.state = None;
+        }
+        base_len = serde_json::to_vec(&act_result)
+            .map(|b| b.len())
+            .unwrap_or(MAX_ACT_PAYLOAD_BYTES);
+    }
+    if all_changes.is_empty() || base_len >= MAX_ACT_PAYLOAD_BYTES {
+        return act_result;
+    }
     // Reserve overhead for `"changes":[...],` wrapper (16 bytes).
     let mut budget = MAX_ACT_PAYLOAD_BYTES.saturating_sub(base_len.saturating_add(16));
     let mut kept = Vec::new();

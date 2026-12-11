@@ -190,8 +190,6 @@ impl ComboboxPartsConfig {
 
 /// Composed headless combobox controller binding trigger, listbox, and options to
 /// `RovingFocus`, accessibility props, optional `open`/`query` states, and `AgentRegistry`.
-use std::sync::atomic::{AtomicBool, Ordering};
-
 #[derive(Clone)]
 pub struct ComboboxParts {
     id: String,
@@ -205,7 +203,7 @@ pub struct ComboboxParts {
     on_open_change: Option<BoolSetter>,
     trigger_ref: Arc<Mutex<Option<ElementRef>>>,
     list_ref: Arc<Mutex<Option<ElementRef>>>,
-    test_id_attached: Arc<AtomicBool>,
+    test_id_bindings: Arc<AtomicUsize>,
 }
 
 impl ComboboxParts {
@@ -264,7 +262,7 @@ impl ComboboxParts {
 
     /// Binds the combobox trigger (`Combobox` role, `has_popup`, `expanded`, `controls`).
     pub fn bind_trigger<V: Accessible + Interactive>(&self, view: V) -> V {
-        self.test_id_attached.store(true, Ordering::Relaxed);
+        let test_id_guard = TestIdBindingGuard::acquire(&self.test_id_bindings);
         let open_fn = self.open_fn.clone();
         let trigger_ref = self.trigger_ref();
         let list_ref = self.list_ref();
@@ -275,10 +273,13 @@ impl ComboboxParts {
             .test_id(&self.id)
             .element_ref(&trigger_ref)
             .accessibility_controls(Some(list_ref))
-            .accessibility_state(move || AccessibilityState {
-                has_popup: true,
-                expanded: open_fn.as_ref().map(|f| f()),
-                ..Default::default()
+            .accessibility_state(move || {
+                let _ = &test_id_guard;
+                AccessibilityState {
+                    has_popup: true,
+                    expanded: open_fn.as_ref().map(|f| f()),
+                    ..Default::default()
+                }
             })
             .on_press(move || {
                 let _ = this.toggle_open();
@@ -356,9 +357,7 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
     let closed = config.closed;
     let label = config.label.clone();
 
-    let test_id_attached = Arc::new(AtomicBool::new(false));
-    let test_id_flag = Arc::clone(&test_id_attached);
-    let test_id_val = part_id.clone();
+    let test_id_bindings = Arc::new(AtomicUsize::new(0));
 
     let handle = with_agent_scope(scope, || {
         let mut controlled = vec!["value"];
@@ -371,11 +370,7 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
 
         let mut desc = ComponentDescriptor::new("combobox")
             .id(config.id)
-            .test_id_fn(move || {
-                test_id_flag
-                    .load(Ordering::Relaxed)
-                    .then(|| test_id_val.clone())
-            })
+            .test_id_fn(test_id_provider(&test_id_bindings, part_id.clone()))
             .label(config.label)
             .closed(closed)
             .reveals(config.reveals)
@@ -473,7 +468,7 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
         on_open_change: open_cb_ui,
         trigger_ref: Arc::new(Mutex::new(None)),
         list_ref: Arc::new(Mutex::new(None)),
-        test_id_attached,
+        test_id_bindings,
     };
     register_part_handle(&part_id, parts.clone());
     parts

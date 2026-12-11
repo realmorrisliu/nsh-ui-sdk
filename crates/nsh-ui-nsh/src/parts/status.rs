@@ -139,15 +139,13 @@ impl StatusPartsConfig {
 
 /// Composed headless status/summary controller binding read-only domain summaries
 /// and optional status actions to accessibility metadata and `AgentRegistry`.
-use std::sync::atomic::{AtomicBool, Ordering};
-
 #[derive(Clone)]
 pub struct StatusParts {
     id: String,
     label: String,
     handle: Option<AgentControlHandle>,
     disabled_fn: Option<BoolPredicate>,
-    test_id_attached: Arc<AtomicBool>,
+    test_id_bindings: Arc<AtomicUsize>,
 }
 
 impl StatusParts {
@@ -159,22 +157,33 @@ impl StatusParts {
         self.handle.as_ref()
     }
 
-    /// Attaches `Summary` ARIA role, label, and disabled state onto a summary container view.
-    pub fn bind_status<V: Accessible>(&self, view: V) -> V {
+    fn bind_status_inner<V: Accessible>(
+        &self,
+        view: V,
+        test_id_guard: Option<TestIdBindingGuard>,
+    ) -> V {
         let disabled_fn = self.disabled_fn.clone();
         view.accessible(true)
             .role(AccessibilityRole::Summary)
             .label(SharedString::from(self.label.clone()))
-            .accessibility_state(move || AccessibilityState {
-                disabled: disabled_fn.as_ref().is_some_and(|f| f()),
-                ..Default::default()
+            .accessibility_state(move || {
+                let _ = &test_id_guard;
+                AccessibilityState {
+                    disabled: disabled_fn.as_ref().is_some_and(|f| f()),
+                    ..Default::default()
+                }
             })
+    }
+
+    /// Attaches `Summary` ARIA role, label, and disabled state onto a summary container view.
+    pub fn bind_status<V: Accessible>(&self, view: V) -> V {
+        self.bind_status_inner(view, None)
     }
 
     /// Attaches `Summary` ARIA role, label, stable `test_id`, and disabled state onto an interactive summary container view.
     pub fn bind_status_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
-        self.test_id_attached.store(true, Ordering::Relaxed);
-        self.bind_status(view).test_id(&self.id)
+        let guard = TestIdBindingGuard::acquire(&self.test_id_bindings);
+        self.bind_status_inner(view, Some(guard)).test_id(&self.id)
     }
 }
 
@@ -186,19 +195,14 @@ pub fn use_status_parts(config: StatusPartsConfig) -> StatusParts {
     let scope = scope_for(config.section.as_deref(), config.reveal_by.as_ref());
     let disabled_ui = config.disabled_fn.clone();
 
-    let test_id_attached = Arc::new(AtomicBool::new(false));
-    let test_id_flag = Arc::clone(&test_id_attached);
-    let test_id_val = part_id.clone();
+    let test_id_bindings = Arc::new(AtomicUsize::new(0));
+    let test_id_fn_provider = test_id_provider(&test_id_bindings, part_id.clone());
 
     let handle = with_agent_scope(scope, move || {
         let state_fn = Arc::clone(&config.state_fn);
         let mut desc = ComponentDescriptor::new(config.component)
             .id(config.id)
-            .test_id_fn(move || {
-                test_id_flag
-                    .load(Ordering::Relaxed)
-                    .then(|| test_id_val.clone())
-            })
+            .test_id_fn(test_id_fn_provider)
             .label(config.label)
             .auto_observe(true)
             .state_fn(move || state_fn());
@@ -233,7 +237,7 @@ pub fn use_status_parts(config: StatusPartsConfig) -> StatusParts {
         label,
         handle,
         disabled_fn: disabled_ui,
-        test_id_attached,
+        test_id_bindings,
     };
     register_part_handle(&part_id, parts.clone());
     parts

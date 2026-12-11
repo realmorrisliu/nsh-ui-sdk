@@ -138,8 +138,6 @@ impl DisclosurePartsConfig {
 
 /// Composed headless collapsible/disclosure controller unifying trigger ARIA
 /// (`expanded`), content region linking, `offPage` child declarations, and Agent `setOpen`.
-use std::sync::atomic::{AtomicBool, Ordering};
-
 #[derive(Clone)]
 pub struct DisclosureParts {
     id: String,
@@ -150,7 +148,7 @@ pub struct DisclosureParts {
     disabled_fn: Option<BoolPredicate>,
     trigger_ref: Arc<Mutex<Option<ElementRef>>>,
     content_ref: Arc<Mutex<Option<ElementRef>>>,
-    test_id_attached: Arc<AtomicBool>,
+    test_id_bindings: Arc<AtomicUsize>,
 }
 
 impl DisclosureParts {
@@ -206,7 +204,7 @@ impl DisclosureParts {
         view: V,
         label: impl Into<SharedString>,
     ) -> V {
-        self.test_id_attached.store(true, Ordering::Relaxed);
+        let test_id_guard = TestIdBindingGuard::acquire(&self.test_id_bindings);
         let get_state = Arc::clone(&self.get);
         let disabled_fn = self.disabled_fn.clone();
         let trigger_ref = self.trigger_ref();
@@ -218,10 +216,13 @@ impl DisclosureParts {
             .test_id(&self.id)
             .element_ref(&trigger_ref)
             .accessibility_controls(Some(content_ref))
-            .accessibility_state(move || AccessibilityState {
-                disabled: disabled_fn.as_ref().is_some_and(|f| f()),
-                expanded: Some(get_state()),
-                ..Default::default()
+            .accessibility_state(move || {
+                let _ = &test_id_guard;
+                AccessibilityState {
+                    disabled: disabled_fn.as_ref().is_some_and(|f| f()),
+                    expanded: Some(get_state()),
+                    ..Default::default()
+                }
             })
             .on_press(move || {
                 let _ = this.toggle();
@@ -252,18 +253,12 @@ pub fn use_disclosure_parts(config: DisclosurePartsConfig) -> DisclosureParts {
     let disabled_ui = config.disabled_fn.clone();
     let reveals = config.reveals || !config.off_page.is_empty();
 
-    let test_id_attached = Arc::new(AtomicBool::new(false));
-    let test_id_flag = Arc::clone(&test_id_attached);
-    let test_id_val = part_id.clone();
+    let test_id_bindings = Arc::new(AtomicUsize::new(0));
 
     let handle = with_agent_scope(scope, || {
         let mut desc = ComponentDescriptor::new(config.component)
             .id(config.id)
-            .test_id_fn(move || {
-                test_id_flag
-                    .load(Ordering::Relaxed)
-                    .then(|| test_id_val.clone())
-            })
+            .test_id_fn(test_id_provider(&test_id_bindings, part_id.clone()))
             .label(config.label)
             .reveals(reveals)
             .auto_observe(true)
@@ -313,7 +308,7 @@ pub fn use_disclosure_parts(config: DisclosurePartsConfig) -> DisclosureParts {
         disabled_fn: disabled_ui,
         trigger_ref: Arc::new(Mutex::new(None)),
         content_ref: Arc::new(Mutex::new(None)),
-        test_id_attached,
+        test_id_bindings,
     };
     register_part_handle(&part_id, parts.clone());
     parts

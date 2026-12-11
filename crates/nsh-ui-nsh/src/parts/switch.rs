@@ -120,8 +120,6 @@ impl SwitchPartsConfig {
 
 /// Composed headless switch controller binding custom toggle views to
 /// `Switch` ARIA semantics, reactive `Checked` state, and `AgentRegistry`.
-use std::sync::atomic::{AtomicBool, Ordering};
-
 #[derive(Clone)]
 pub struct SwitchParts {
     id: String,
@@ -131,7 +129,7 @@ pub struct SwitchParts {
     on_set: BoolSetter,
     on_before_set: Option<BoolBeforeHook>,
     disabled_fn: Option<BoolPredicate>,
-    test_id_attached: Arc<AtomicBool>,
+    test_id_bindings: Arc<AtomicUsize>,
 }
 
 impl SwitchParts {
@@ -173,7 +171,7 @@ impl SwitchParts {
     /// Binds a custom toggle view with `Switch` role, label, reactive `checked`/`disabled`
     /// accessibility state, and `on_press` toggle.
     pub fn bind<V: Accessible + Interactive>(&self, view: V) -> V {
-        self.test_id_attached.store(true, Ordering::Relaxed);
+        let test_id_guard = TestIdBindingGuard::acquire(&self.test_id_bindings);
         let get_state = Arc::clone(&self.get);
         let disabled_fn = self.disabled_fn.clone();
         let this_press = self.clone();
@@ -182,14 +180,17 @@ impl SwitchParts {
             .role(AccessibilityRole::Switch)
             .label(SharedString::from(self.label.clone()))
             .test_id(&self.id)
-            .accessibility_state(move || AccessibilityState {
-                disabled: disabled_fn.as_ref().is_some_and(|f| f()),
-                checked: Some(if get_state() {
-                    Checked::True
-                } else {
-                    Checked::False
-                }),
-                ..Default::default()
+            .accessibility_state(move || {
+                let _ = &test_id_guard;
+                AccessibilityState {
+                    disabled: disabled_fn.as_ref().is_some_and(|f| f()),
+                    checked: Some(if get_state() {
+                        Checked::True
+                    } else {
+                        Checked::False
+                    }),
+                    ..Default::default()
+                }
             })
             .on_press(move || {
                 let _ = this_press.toggle();
@@ -213,18 +214,12 @@ pub fn use_switch_parts(config: SwitchPartsConfig) -> SwitchParts {
     let disabled_ui = config.disabled_fn.clone();
     let label = config.label.clone();
 
-    let test_id_attached = Arc::new(AtomicBool::new(false));
-    let test_id_flag = Arc::clone(&test_id_attached);
-    let test_id_val = part_id.clone();
+    let test_id_bindings = Arc::new(AtomicUsize::new(0));
 
     let handle = with_agent_scope(scope, || {
         let mut desc = ComponentDescriptor::new("switch")
             .id(config.id)
-            .test_id_fn(move || {
-                test_id_flag
-                    .load(Ordering::Relaxed)
-                    .then(|| test_id_val.clone())
-            })
+            .test_id_fn(test_id_provider(&test_id_bindings, part_id.clone()))
             .label(config.label)
             .auto_observe(true)
             .controlled_keys(["checked"])
@@ -276,7 +271,7 @@ pub fn use_switch_parts(config: SwitchPartsConfig) -> SwitchParts {
         on_set: set_ui,
         on_before_set: before_ui,
         disabled_fn: disabled_ui,
-        test_id_attached,
+        test_id_bindings,
     };
     register_part_handle(&part_id, parts.clone());
     parts

@@ -3940,11 +3940,14 @@ impl AgentRegistry {
                 .chain(after_comp.state.keys())
                 .cloned()
                 .collect();
-            // Include keys already captured during this invocation (e.g. transient `pending: true`
-            // set during invoke and cleared back to omitted `pending: false` during settle).
+            // Include canonical transient snapshot keys whose falsy/empty value is omitted
+            // at both endpoints (e.g. `pending: true` set during invoke and cleared during
+            // settle), without fabricating `val -> null` for custom non-snapshot keys.
             if reconcile_reported {
                 for ev in &captured[change_start..] {
-                    if ev.r#ref == entry.r#ref {
+                    if ev.r#ref == entry.r#ref
+                        && matches!(ev.key.as_str(), "pending" | "error" | "disabled")
+                    {
                         keys.push(ev.key.clone());
                     }
                 }

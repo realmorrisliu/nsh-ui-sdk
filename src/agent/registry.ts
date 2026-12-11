@@ -1977,11 +1977,16 @@ function reconcileSettledEntryChanges(
       ...Object.keys(beforeTarget.state),
       ...Object.keys(afterState),
     ]);
-    // Include keys already captured during this invocation (e.g. transient `pending: true`
-    // set synchronously and cleared back to omitted `pending: false` during settle).
+    // Include canonical transient snapshot keys whose falsy/empty value is omitted at both
+    // endpoints (e.g. `pending: true` set synchronously and cleared during settle), without
+    // fabricating `val -> null` for custom non-snapshot keys emitted by action handlers.
     for (let i = invokeChangeStart; i < batchChanges.length; i++) {
-      if (batchChanges[i].ref === entry.ref) {
-        keys.add(batchChanges[i].key);
+      const ev = batchChanges[i];
+      if (
+        ev.ref === entry.ref &&
+        (ev.key === "pending" || ev.key === "error" || ev.key === "disabled")
+      ) {
+        keys.add(ev.key);
       }
     }
     for (const key of keys) {
