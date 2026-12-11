@@ -2136,9 +2136,18 @@ impl AgentRegistry {
     }
 
     /// Returns whether the live component identified by `ref_id` enforces `closed: true` options.
-    pub(crate) fn is_control_closed(&self, ref_id: &str) -> bool {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.entries_by_ref.get(ref_id).is_some_and(|e| e.closed)
+    /// Returns `(closed, items)` for a live control by runtime `ref`, distinguishing
+    /// an absent item provider (`None`) from a provider returning an empty list (`Some(vec![])`)
+    /// and returning the full uncapped option list for exact-value closed-control undo validation.
+    pub(crate) fn closed_control_items(
+        &self,
+        ref_id: &str,
+    ) -> Option<(bool, Option<Vec<crate::types::AgentItem>>)> {
+        let entry = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.entries_by_ref.get(ref_id).cloned()
+        }?;
+        Some((entry.closed, read_items(&entry)))
     }
 
     /// Clears any previously installed closed-subtree probe hook.
@@ -2943,261 +2952,19 @@ impl AgentRegistry {
             confirm: target_confirm,
         };
 
-        let mut approval_bound = false;
-        if let Some(decider) = options.allow_decision {
-            match decider(&auth_req) {
-                AllowDecision::Allow => {}
-                AllowDecision::Deny => {
-                    let err = if auth_req.confirm.is_some() {
-                        AgentErrorCode::ConfirmationDenied
-                    } else {
-                        AgentErrorCode::Denied
-                    };
-                    return AgentStepResult::failure(&target_ref, &step.action, err);
-                }
-                AllowDecision::RequireConfirmation => {
-                    if let Some(token) = step.confirm_token.as_deref() {
-                        if let Err(token_err) =
-                            self.verify_and_consume_confirm_token(token, &auth_req)
-                        {
-                            return AgentStepResult::failure(
-                                &target_ref,
-                                &step.action,
-                                AgentErrorCode::ConfirmationDenied,
-                            )
-                            .with_detail(confirm_token_error_detail(token_err));
-                        }
-                        approval_bound = true;
-                    } else {
-                        let token = match self.mint_registry_confirm_token(&auth_req, confirm_ttl) {
-                            Ok(t) => t,
-                            Err(err) => {
-                                return AgentStepResult::failure(
-                                    &target_ref,
-                                    &step.action,
-                                    AgentErrorCode::ConfirmationDenied,
-                                )
-                                .with_detail(err);
-                            }
-                        };
-                        if let Some(hook) = &confirm_hook {
-                            hook(&auth_req, &token);
-                        }
-                        let prompt = auth_req
-                            .confirm
-                            .clone()
-                            .unwrap_or_else(|| "Confirmation required".to_string());
-                        return AgentStepResult::failure(
-                            &target_ref,
-                            &step.action,
-                            AgentErrorCode::ConfirmationRequired,
-                        )
-                        .with_confirm_token(token)
-                        .with_detail(prompt);
-                    }
-                }
-                AllowDecision::RequireHostApproval => {
-                    let now_secs = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    let prompt = auth_req
-                        .confirm
-                        .clone()
-                        .unwrap_or_else(|| "Host approval required".to_string());
-                    if let Some(approval_id) = step.approval_id.as_deref() {
-                        let outcome = {
-                            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                            inner
-                                .host_approvals
-                                .retain(|_, info| info.expires_at_secs >= now_secs);
-                            match inner.host_approvals.get(approval_id) {
-                                None => Err((
-                                    AgentErrorCode::ConfirmationDenied,
-                                    "Approval request not found, expired, or already used"
-                                        .to_string(),
-                                )),
-                                Some(entry)
-                                    if entry.request.r#ref != auth_req.r#ref
-                                        || entry.request.action != auth_req.action
-                                        || entry.request.args != auth_req.args
-                                        || entry.request.confirm != auth_req.confirm =>
-                                {
-                                    Err((
-                                        AgentErrorCode::ConfirmationDenied,
-                                        "Approval request does not match requested action or arguments"
-                                            .to_string(),
-                                    ))
-                                }
-                                Some(entry) if entry.status == ApprovalStatus::Pending => Err((
-                                    AgentErrorCode::PendingApproval,
-                                    prompt.clone(),
-                                )),
-                                Some(entry) if entry.status == ApprovalStatus::Denied => {
-                                    inner.host_approvals.remove(approval_id);
-                                    Err((
-                                        AgentErrorCode::ConfirmationDenied,
-                                        "Host denied approval".to_string(),
-                                    ))
-                                }
-                                Some(_) => {
-                                    // Approved: consume atomically for single-use execution.
-                                    inner.host_approvals.remove(approval_id);
-                                    Ok(())
-                                }
-                            }
-                        };
-                        if let Err((code, detail)) = outcome {
-                            let mut res = AgentStepResult::failure(&target_ref, &step.action, code)
-                                .with_detail(detail);
-                            if res.error == Some(AgentErrorCode::PendingApproval) {
-                                res = res.with_approval_id(approval_id);
-                            }
-                            return res;
-                        }
-                        approval_bound = true;
-                    } else {
-                        const MAX_PENDING_HOST_APPROVALS: usize = 64;
-                        const MAX_APPROVAL_ARGS_BYTES: usize = 64 * 1024;
-                        let args_bytes = serde_json::to_vec(&auth_req.args)
-                            .map(|b| b.len())
-                            .unwrap_or(usize::MAX);
-                        if args_bytes > MAX_APPROVAL_ARGS_BYTES {
-                            return AgentStepResult::failure(
-                                &target_ref,
-                                &step.action,
-                                AgentErrorCode::ConfirmationDenied,
-                            )
-                            .with_detail("Host approval request arguments exceed size limit");
-                        }
-                        let expires_at_secs = now_secs.saturating_add(confirm_ttl.as_secs().max(1));
-                        let (approval_id, coalesced) = {
-                            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                            inner
-                                .host_approvals
-                                .retain(|_, info| info.expires_at_secs >= now_secs);
-                            // Coalesce identical pending requests so retries without `approvalId`
-                            // do not flood the host approval queue or UI.
-                            if let Some(existing) = inner.host_approvals.values().find(|info| {
-                                info.status == ApprovalStatus::Pending
-                                    && info.request.r#ref == auth_req.r#ref
-                                    && info.request.action == auth_req.action
-                                    && info.request.args == auth_req.args
-                                    && info.request.confirm == auth_req.confirm
-                            }) {
-                                (existing.id.clone(), true)
-                            } else {
-                                // Only active (`Pending` / `Approved`) entries consume prompt capacity;
-                                // prune denied entries if total map size exceeds 2x the active cap.
-                                let active_count = inner
-                                    .host_approvals
-                                    .values()
-                                    .filter(|info| info.status != ApprovalStatus::Denied)
-                                    .count();
-                                if active_count >= MAX_PENDING_HOST_APPROVALS {
-                                    return AgentStepResult::failure(
-                                        &target_ref,
-                                        &step.action,
-                                        AgentErrorCode::ConfirmationDenied,
-                                    )
-                                    .with_detail("Too many pending host approval requests");
-                                }
-                                if inner.host_approvals.len() >= MAX_PENDING_HOST_APPROVALS * 2 {
-                                    inner
-                                        .host_approvals
-                                        .retain(|_, info| info.status != ApprovalStatus::Denied);
-                                }
-                                let approval_id = match try_generate_approval_id() {
-                                    Ok(id) => id,
-                                    Err(err) => {
-                                        return AgentStepResult::failure(
-                                            &target_ref,
-                                            &step.action,
-                                            AgentErrorCode::ConfirmationDenied,
-                                        )
-                                        .with_detail(err);
-                                    }
-                                };
-                                inner.host_approvals.insert(
-                                    approval_id.clone(),
-                                    PendingApprovalInfo {
-                                        id: approval_id.clone(),
-                                        request: auth_req.clone(),
-                                        expires_at_secs,
-                                        status: ApprovalStatus::Pending,
-                                    },
-                                );
-                                (approval_id, false)
-                            }
-                        };
-                        if !coalesced && let Some(hook) = &host_approval_hook {
-                            hook(&approval_id, &auth_req);
-                        }
-                        return AgentStepResult::failure(
-                            &target_ref,
-                            &step.action,
-                            AgentErrorCode::PendingApproval,
-                        )
-                        .with_approval_id(approval_id)
-                        .with_detail(prompt);
-                    }
-                }
-            }
-        } else if auth_req.confirm.is_some() {
-            if let Some(token) = step.confirm_token.as_deref() {
-                if let Err(token_err) = self.verify_and_consume_confirm_token(token, &auth_req) {
-                    return AgentStepResult::failure(
-                        &target_ref,
-                        &step.action,
-                        AgentErrorCode::ConfirmationDenied,
-                    )
-                    .with_detail(confirm_token_error_detail(token_err));
-                }
-                approval_bound = true;
-            } else if let Some(allow) = options.allow {
-                if !allow(&auth_req) {
-                    return AgentStepResult::failure(
-                        &target_ref,
-                        &step.action,
-                        AgentErrorCode::ConfirmationDenied,
-                    );
-                }
-            } else if two_phase_enabled {
-                let token = match self.mint_registry_confirm_token(&auth_req, confirm_ttl) {
-                    Ok(t) => t,
-                    Err(err) => {
-                        return AgentStepResult::failure(
-                            &target_ref,
-                            &step.action,
-                            AgentErrorCode::ConfirmationDenied,
-                        )
-                        .with_detail(err);
-                    }
-                };
-                if let Some(hook) = &confirm_hook {
-                    hook(&auth_req, &token);
-                }
-                let prompt = auth_req
-                    .confirm
-                    .clone()
-                    .unwrap_or_else(|| "Confirmation required".to_string());
-                return AgentStepResult::failure(
-                    &target_ref,
-                    &step.action,
-                    AgentErrorCode::ConfirmationRequired,
-                )
-                .with_confirm_token(token)
-                .with_detail(prompt);
-            } else {
-                return AgentStepResult::failure(
-                    &target_ref,
-                    &step.action,
-                    AgentErrorCode::ConfirmationDenied,
-                );
-            }
-        } else if let Err(err) = authorize_action(&auth_req, options.allow) {
-            return AgentStepResult::failure(&target_ref, &step.action, err);
-        }
+        let approval_bound = match self.authorize_step_request(
+            &target_ref,
+            step,
+            &auth_req,
+            options,
+            two_phase_enabled,
+            confirm_ttl,
+            &confirm_hook,
+            &host_approval_hook,
+        ) {
+            Ok(bound) => bound,
+            Err(res) => return res,
+        };
 
         // Stage 6: Auto-expand offPage revealer chain outermost -> innermost.
         if live_entry.is_none()
@@ -3303,19 +3070,49 @@ impl AgentRegistry {
             final_args[0] = Value::String(canonical);
         }
 
-        // Verify post-reveal live resolution still matches the exact approved target, action, args & prompt.
-        if approval_bound
-            && (entry.r#ref != auth_req.r#ref
-                || resolved.action != auth_req.action
-                || final_args != auth_req.args
-                || effective_confirm(&entry) != auth_req.confirm)
-        {
-            return AgentStepResult::failure(
+        // Verify post-reveal live resolution still matches the exact authorized request.
+        // - If a single-use token/approval was already consumed (`approval_bound`), ANY
+        //   drift in ref, action, args, or confirm prompt fails closed (`confirmation-denied`).
+        // - Otherwise (e.g. an off-page stub had no `confirm` prompt and the newly mounted
+        //   live control DOES, or `toggle` resolved differently on live state), re-evaluate
+        //   authorization against the live control before invoking it.
+        let live_confirm = effective_confirm(&entry);
+        let drifted_from_auth = entry.r#ref != auth_req.r#ref
+            || resolved.action != auth_req.action
+            || final_args != auth_req.args
+            || live_confirm != auth_req.confirm;
+        if drifted_from_auth {
+            if approval_bound {
+                return AgentStepResult::failure(
+                    &entry.r#ref,
+                    &step.action,
+                    AgentErrorCode::ConfirmationDenied,
+                )
+                .with_detail(
+                    "Live control state changed after approval; fresh confirmation required",
+                );
+            }
+            let live_auth_req = AgentActionRequest {
+                r#ref: entry.r#ref.clone(),
+                component: entry.component.clone(),
+                label: read_label(&entry),
+                section: non_empty_opt(entry.scope.section.as_deref()),
+                action: resolved.action.clone(),
+                args: final_args.clone(),
+                confirm: live_confirm,
+            };
+            if let Err(res) = self.authorize_step_request(
                 &entry.r#ref,
-                &step.action,
-                AgentErrorCode::ConfirmationDenied,
-            )
-            .with_detail("Live control state changed after approval; fresh confirmation required");
+                step,
+                &live_auth_req,
+                options,
+                two_phase_enabled,
+                confirm_ttl,
+                &confirm_hook,
+                &host_approval_hook,
+            ) {
+                return res;
+            }
         }
 
         // Stage 7: Capture pre-action state and invoke under source = "agent".
@@ -3638,6 +3435,275 @@ impl AgentRegistry {
             approval_id: None,
             state: step_state,
         }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    fn authorize_step_request(
+        &self,
+        target_ref: &str,
+        step: &AgentStep,
+        auth_req: &AgentActionRequest,
+        options: &ActOptions<'_>,
+        two_phase_enabled: bool,
+        confirm_ttl: Duration,
+        confirm_hook: &Option<ConfirmRequestHook>,
+        host_approval_hook: &Option<HostApprovalHook>,
+    ) -> Result<bool, AgentStepResult> {
+        let mut approval_bound = false;
+        if let Some(decider) = options.allow_decision {
+            match decider(auth_req) {
+                AllowDecision::Allow => {}
+                AllowDecision::Deny => {
+                    let err = if auth_req.confirm.is_some() {
+                        AgentErrorCode::ConfirmationDenied
+                    } else {
+                        AgentErrorCode::Denied
+                    };
+                    return Err(AgentStepResult::failure(target_ref, &step.action, err));
+                }
+                AllowDecision::RequireConfirmation => {
+                    if let Some(token) = step.confirm_token.as_deref() {
+                        if let Err(token_err) =
+                            self.verify_and_consume_confirm_token(token, auth_req)
+                        {
+                            return Err(AgentStepResult::failure(
+                                target_ref,
+                                &step.action,
+                                AgentErrorCode::ConfirmationDenied,
+                            )
+                            .with_detail(confirm_token_error_detail(token_err)));
+                        }
+                        approval_bound = true;
+                    } else {
+                        let token = match self.mint_registry_confirm_token(auth_req, confirm_ttl) {
+                            Ok(t) => t,
+                            Err(err) => {
+                                return Err(AgentStepResult::failure(
+                                    target_ref,
+                                    &step.action,
+                                    AgentErrorCode::ConfirmationDenied,
+                                )
+                                .with_detail(err));
+                            }
+                        };
+                        if let Some(hook) = confirm_hook {
+                            hook(auth_req, &token);
+                        }
+                        let prompt = auth_req
+                            .confirm
+                            .clone()
+                            .unwrap_or_else(|| "Confirmation required".to_string());
+                        return Err(AgentStepResult::failure(
+                            target_ref,
+                            &step.action,
+                            AgentErrorCode::ConfirmationRequired,
+                        )
+                        .with_confirm_token(token)
+                        .with_detail(prompt));
+                    }
+                }
+                AllowDecision::RequireHostApproval => {
+                    let now_secs = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let prompt = auth_req
+                        .confirm
+                        .clone()
+                        .unwrap_or_else(|| "Host approval required".to_string());
+                    if let Some(approval_id) = step.approval_id.as_deref() {
+                        let outcome = {
+                            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            inner
+                                .host_approvals
+                                .retain(|_, info| info.expires_at_secs >= now_secs);
+                            match inner.host_approvals.get(approval_id) {
+                                None => Err((
+                                    AgentErrorCode::ConfirmationDenied,
+                                    "Approval request not found, expired, or already used"
+                                        .to_string(),
+                                )),
+                                Some(entry)
+                                    if entry.request.r#ref != auth_req.r#ref
+                                        || entry.request.action != auth_req.action
+                                        || entry.request.args != auth_req.args
+                                        || entry.request.confirm != auth_req.confirm =>
+                                {
+                                    Err((
+                                        AgentErrorCode::ConfirmationDenied,
+                                        "Approval request does not match requested action or arguments"
+                                            .to_string(),
+                                    ))
+                                }
+                                Some(entry) if entry.status == ApprovalStatus::Pending => {
+                                    Err((AgentErrorCode::PendingApproval, prompt.clone()))
+                                }
+                                Some(entry) if entry.status == ApprovalStatus::Denied => {
+                                    inner.host_approvals.remove(approval_id);
+                                    Err((
+                                        AgentErrorCode::ConfirmationDenied,
+                                        "Host denied approval".to_string(),
+                                    ))
+                                }
+                                Some(_) => {
+                                    // Approved: consume atomically for single-use execution.
+                                    inner.host_approvals.remove(approval_id);
+                                    Ok(())
+                                }
+                            }
+                        };
+                        if let Err((code, detail)) = outcome {
+                            let mut res = AgentStepResult::failure(target_ref, &step.action, code)
+                                .with_detail(detail);
+                            if res.error == Some(AgentErrorCode::PendingApproval) {
+                                res = res.with_approval_id(approval_id);
+                            }
+                            return Err(res);
+                        }
+                        approval_bound = true;
+                    } else {
+                        const MAX_PENDING_HOST_APPROVALS: usize = 64;
+                        const MAX_APPROVAL_ARGS_BYTES: usize = 64 * 1024;
+                        let args_bytes = serde_json::to_vec(&auth_req.args)
+                            .map(|b| b.len())
+                            .unwrap_or(usize::MAX);
+                        if args_bytes > MAX_APPROVAL_ARGS_BYTES {
+                            return Err(AgentStepResult::failure(
+                                target_ref,
+                                &step.action,
+                                AgentErrorCode::ConfirmationDenied,
+                            )
+                            .with_detail("Host approval request arguments exceed size limit"));
+                        }
+                        let expires_at_secs = now_secs.saturating_add(confirm_ttl.as_secs().max(1));
+                        let (approval_id, coalesced) = {
+                            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            inner
+                                .host_approvals
+                                .retain(|_, info| info.expires_at_secs >= now_secs);
+                            // Coalesce identical pending requests so retries without `approvalId`
+                            // do not flood the host approval queue or UI.
+                            if let Some(existing) = inner.host_approvals.values().find(|info| {
+                                info.status == ApprovalStatus::Pending
+                                    && info.request.r#ref == auth_req.r#ref
+                                    && info.request.action == auth_req.action
+                                    && info.request.args == auth_req.args
+                                    && info.request.confirm == auth_req.confirm
+                            }) {
+                                (existing.id.clone(), true)
+                            } else {
+                                // Only active (`Pending` / `Approved`) entries consume prompt capacity;
+                                // prune denied entries if total map size exceeds 2x the active cap.
+                                let active_count = inner
+                                    .host_approvals
+                                    .values()
+                                    .filter(|info| info.status != ApprovalStatus::Denied)
+                                    .count();
+                                if active_count >= MAX_PENDING_HOST_APPROVALS {
+                                    return Err(AgentStepResult::failure(
+                                        target_ref,
+                                        &step.action,
+                                        AgentErrorCode::ConfirmationDenied,
+                                    )
+                                    .with_detail("Too many pending host approval requests"));
+                                }
+                                if inner.host_approvals.len() >= MAX_PENDING_HOST_APPROVALS * 2 {
+                                    inner
+                                        .host_approvals
+                                        .retain(|_, info| info.status != ApprovalStatus::Denied);
+                                }
+                                let approval_id = match try_generate_approval_id() {
+                                    Ok(id) => id,
+                                    Err(err) => {
+                                        return Err(AgentStepResult::failure(
+                                            target_ref,
+                                            &step.action,
+                                            AgentErrorCode::ConfirmationDenied,
+                                        )
+                                        .with_detail(err));
+                                    }
+                                };
+                                inner.host_approvals.insert(
+                                    approval_id.clone(),
+                                    PendingApprovalInfo {
+                                        id: approval_id.clone(),
+                                        request: auth_req.clone(),
+                                        expires_at_secs,
+                                        status: ApprovalStatus::Pending,
+                                    },
+                                );
+                                (approval_id, false)
+                            }
+                        };
+                        if !coalesced && let Some(hook) = host_approval_hook {
+                            hook(&approval_id, auth_req);
+                        }
+                        return Err(AgentStepResult::failure(
+                            target_ref,
+                            &step.action,
+                            AgentErrorCode::PendingApproval,
+                        )
+                        .with_approval_id(approval_id)
+                        .with_detail(prompt));
+                    }
+                }
+            }
+        } else if auth_req.confirm.is_some() {
+            if let Some(token) = step.confirm_token.as_deref() {
+                if let Err(token_err) = self.verify_and_consume_confirm_token(token, auth_req) {
+                    return Err(AgentStepResult::failure(
+                        target_ref,
+                        &step.action,
+                        AgentErrorCode::ConfirmationDenied,
+                    )
+                    .with_detail(confirm_token_error_detail(token_err)));
+                }
+                approval_bound = true;
+            } else if let Some(allow) = options.allow {
+                if !allow(auth_req) {
+                    return Err(AgentStepResult::failure(
+                        target_ref,
+                        &step.action,
+                        AgentErrorCode::ConfirmationDenied,
+                    ));
+                }
+            } else if two_phase_enabled {
+                let token = match self.mint_registry_confirm_token(auth_req, confirm_ttl) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        return Err(AgentStepResult::failure(
+                            target_ref,
+                            &step.action,
+                            AgentErrorCode::ConfirmationDenied,
+                        )
+                        .with_detail(err));
+                    }
+                };
+                if let Some(hook) = confirm_hook {
+                    hook(auth_req, &token);
+                }
+                let prompt = auth_req
+                    .confirm
+                    .clone()
+                    .unwrap_or_else(|| "Confirmation required".to_string());
+                return Err(AgentStepResult::failure(
+                    target_ref,
+                    &step.action,
+                    AgentErrorCode::ConfirmationRequired,
+                )
+                .with_confirm_token(token)
+                .with_detail(prompt));
+            } else {
+                return Err(AgentStepResult::failure(
+                    target_ref,
+                    &step.action,
+                    AgentErrorCode::ConfirmationDenied,
+                ));
+            }
+        } else if let Err(err) = authorize_action(auth_req, options.allow) {
+            return Err(AgentStepResult::failure(target_ref, &step.action, err));
+        }
+        Ok(approval_bound)
     }
 
     fn expand_reveal_chain(&self, chain: &[ResolvedRevealLink], options: &ActOptions<'_>) -> bool {

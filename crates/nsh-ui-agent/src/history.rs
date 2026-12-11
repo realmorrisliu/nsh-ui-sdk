@@ -1286,50 +1286,37 @@ fn resolve_inverse_step(
                 } else {
                     None
                 }
-            } else if prev.as_str() == Some("") {
-                // Only restrict `""` on `closed: true` controls (open-domain/free-form
-                // comboboxes accept `setValue("")` even when suggestion items are present).
-                let empty_is_valid_value = if !registry.is_control_closed(ref_id) {
-                    true
-                } else if comp.more.is_some() {
-                    let q = registry.query(&crate::types::AgentQueryOptions {
-                        within: Some(ref_id.to_string()),
-                        include_off_page: Some(true),
-                        ..Default::default()
+            } else {
+                // On `closed: true` controls with an item provider, verify exact enabled
+                // option value availability directly against the uncapped option list:
+                // - Never allow `setValue` to silently match an unrelated option by label
+                //   when the previous option value has been removed.
+                // - When `prev == ""` and no enabled `""` option exists (including when the
+                //   closed option list became empty), use `clearSelection` if available.
+                if let Some((true, Some(items))) = registry.closed_control_items(ref_id) {
+                    let prev_str = prev.as_str();
+                    let exact_enabled_exists = prev_str.is_some_and(|target| {
+                        items
+                            .iter()
+                            .any(|item| !item.is_disabled() && item.value == target)
                     });
-                    q.items.as_ref().is_none_or(|items| {
-                        items.is_empty()
-                            || items
-                                .iter()
-                                .any(|item| !item.is_disabled() && item.value.is_empty())
-                    })
-                } else {
-                    comp.items.as_ref().is_none_or(|items| {
-                        items.is_empty()
-                            || items
-                                .iter()
-                                .any(|item| !item.is_disabled() && item.value.is_empty())
-                    })
-                };
-                if !empty_is_valid_value {
-                    if has("clearSelection") {
-                        Some(AgentStep::new(ref_id, "clearSelection"))
-                    } else {
-                        None
+                    if prev_str == Some("") && !exact_enabled_exists {
+                        if has("clearSelection") {
+                            return Some(AgentStep::new(ref_id, "clearSelection"));
+                        }
+                        return None;
                     }
-                } else if has("setValue") {
+                    if !exact_enabled_exists {
+                        return None;
+                    }
+                }
+                if has("setValue") {
                     Some(AgentStep::new(ref_id, "setValue").with_arg(prev))
                 } else if has("select") {
                     Some(AgentStep::new(ref_id, "select").with_arg(prev))
                 } else {
                     None
                 }
-            } else if has("setValue") {
-                Some(AgentStep::new(ref_id, "setValue").with_arg(prev))
-            } else if has("select") {
-                Some(AgentStep::new(ref_id, "select").with_arg(prev))
-            } else {
-                None
             }
         }
         "checked" if has("setChecked") && prev.is_boolean() => {

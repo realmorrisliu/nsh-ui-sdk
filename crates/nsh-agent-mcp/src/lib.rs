@@ -1424,8 +1424,14 @@ impl McpBridge {
                                   canon_ref: Option<&str>,
                                   list: &mut Vec<nsh_ui_agent::ObservedChange>,
                                   bytes: &mut usize,
-                                  truncated: &mut bool| {
+                                  truncated: &mut bool|
+         -> Result<Value, String> {
             drain_buffered_matching(client, canon_ref, list, bytes, truncated);
+            if client.is_subscription_dropped(&sub_id) {
+                return Err(format!(
+                    "IPC observe subscription `{sub_id}` was dropped by server due to event overflow while waiting"
+                ));
+            }
             if matched && change.is_none() {
                 change = match canon_ref {
                     Some(c) => list.iter().rev().find(|ev| ev.r#ref == c).cloned(),
@@ -1454,7 +1460,7 @@ impl McpBridge {
             if final_truncated {
                 obj.insert("changesTruncated".to_string(), json!(true));
             }
-            Value::Object(obj)
+            Ok(Value::Object(obj))
         };
 
         // Check immediately after subscribing to close subscribe-before-event races.
@@ -1473,7 +1479,7 @@ impl McpBridge {
                         &mut changes,
                         &mut changes_bytes,
                         &mut changes_truncated,
-                    );
+                    )?;
                     if changes.is_empty()
                         && let Some(obj) = payload.as_object_mut()
                     {
@@ -1482,7 +1488,7 @@ impl McpBridge {
                     return Ok(payload);
                 }
                 Ok(None) => {
-                    return Ok(build_wait_payload(
+                    return build_wait_payload(
                         &mut wait_client,
                         false,
                         true,
@@ -1491,7 +1497,7 @@ impl McpBridge {
                         &mut changes,
                         &mut changes_bytes,
                         &mut changes_truncated,
-                    ));
+                    );
                 }
                 Ok(Some((false, Some(canon)))) if !target_is_literal_ref => {
                     resolved_runtime_ref = Some(canon);
@@ -1519,7 +1525,7 @@ impl McpBridge {
             }
             let Some(rem) = remaining_budget(deadline) else {
                 // Deadline expired: drop connection immediately (server prunes subscription).
-                return Ok(build_wait_payload(
+                return build_wait_payload(
                     &mut wait_client,
                     false,
                     true,
@@ -1528,7 +1534,7 @@ impl McpBridge {
                     &mut changes,
                     &mut changes_bytes,
                     &mut changes_truncated,
-                ));
+                );
             };
             // Re-evaluate `expect` predicates on a fixed cadence independently of unrelated
             // event traffic so busy streams cannot starve non-emitting status checks.
@@ -1542,7 +1548,7 @@ impl McpBridge {
                     Ok(Some((true, canon))) => {
                         let unsub_id = next_req_id();
                         unobserve_within_budget(&mut wait_client, unsub_id, deadline);
-                        return Ok(build_wait_payload(
+                        return build_wait_payload(
                             &mut wait_client,
                             true,
                             false,
@@ -1551,10 +1557,10 @@ impl McpBridge {
                             &mut changes,
                             &mut changes_bytes,
                             &mut changes_truncated,
-                        ));
+                        );
                     }
                     Ok(None) => {
-                        return Ok(build_wait_payload(
+                        return build_wait_payload(
                             &mut wait_client,
                             false,
                             true,
@@ -1563,7 +1569,7 @@ impl McpBridge {
                             &mut changes,
                             &mut changes_bytes,
                             &mut changes_truncated,
-                        ));
+                        );
                     }
                     Ok(Some((false, canon))) => {
                         if !target_is_literal_ref {
@@ -1589,7 +1595,7 @@ impl McpBridge {
                     Ok(Some((true, canon))) => {
                         let unsub_id = next_req_id();
                         unobserve_within_budget(&mut wait_client, unsub_id, deadline);
-                        return Ok(build_wait_payload(
+                        return build_wait_payload(
                             &mut wait_client,
                             true,
                             false,
@@ -1598,10 +1604,10 @@ impl McpBridge {
                             &mut changes,
                             &mut changes_bytes,
                             &mut changes_truncated,
-                        ));
+                        );
                     }
                     Ok(None) => {
-                        return Ok(build_wait_payload(
+                        return build_wait_payload(
                             &mut wait_client,
                             false,
                             true,
@@ -1610,14 +1616,14 @@ impl McpBridge {
                             &mut changes,
                             &mut changes_bytes,
                             &mut changes_truncated,
-                        ));
+                        );
                     }
                     Ok(Some((false, canon))) => {
                         if !target_is_literal_ref {
                             resolved_runtime_ref = canon;
                         }
                         let Some(tail_rem) = remaining_budget(deadline) else {
-                            return Ok(build_wait_payload(
+                            return build_wait_payload(
                                 &mut wait_client,
                                 false,
                                 true,
@@ -1626,7 +1632,7 @@ impl McpBridge {
                                 &mut changes,
                                 &mut changes_bytes,
                                 &mut changes_truncated,
-                            ));
+                            );
                         };
                         let poll_slice = tail_rem.min(Duration::from_millis(5));
                         match wait_client.read_event_until(Instant::now() + poll_slice) {
@@ -1690,7 +1696,7 @@ impl McpBridge {
                         continue;
                     }
                     if Instant::now() > deadline {
-                        return Ok(build_wait_payload(
+                        return build_wait_payload(
                             &mut wait_client,
                             false,
                             true,
@@ -1699,7 +1705,7 @@ impl McpBridge {
                             &mut changes,
                             &mut changes_bytes,
                             &mut changes_truncated,
-                        ));
+                        );
                     }
                     let change_data = ev.data;
                     let matches_target = match (
@@ -1737,7 +1743,7 @@ impl McpBridge {
                                         &mut changes_truncated,
                                         change_data.clone(),
                                     );
-                                    return Ok(build_wait_payload(
+                                    return build_wait_payload(
                                         &mut wait_client,
                                         true,
                                         false,
@@ -1746,9 +1752,9 @@ impl McpBridge {
                                         &mut changes,
                                         &mut changes_bytes,
                                         &mut changes_truncated,
-                                    ));
+                                    );
                                 }
-                                return Ok(build_wait_payload(
+                                return build_wait_payload(
                                     &mut wait_client,
                                     true,
                                     false,
@@ -1757,7 +1763,7 @@ impl McpBridge {
                                     &mut changes,
                                     &mut changes_bytes,
                                     &mut changes_truncated,
-                                ));
+                                );
                             }
                             Ok(None) => {
                                 if target_is_literal_ref
@@ -1772,7 +1778,7 @@ impl McpBridge {
                                         change_data,
                                     );
                                 }
-                                return Ok(build_wait_payload(
+                                return build_wait_payload(
                                     &mut wait_client,
                                     false,
                                     true,
@@ -1781,7 +1787,7 @@ impl McpBridge {
                                     &mut changes,
                                     &mut changes_bytes,
                                     &mut changes_truncated,
-                                ));
+                                );
                             }
                             Ok(Some((false, canon_ref))) => {
                                 if !target_is_literal_ref {
@@ -1889,7 +1895,7 @@ impl McpBridge {
                                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                                     ) =>
                                 {
-                                    return Ok(build_wait_payload(
+                                    return build_wait_payload(
                                         &mut wait_client,
                                         false,
                                         true,
@@ -1898,7 +1904,7 @@ impl McpBridge {
                                         &mut changes,
                                         &mut changes_bytes,
                                         &mut changes_truncated,
-                                    ));
+                                    );
                                 }
                                 Err(err) => {
                                     let unsub_id = next_req_id();
@@ -1915,7 +1921,7 @@ impl McpBridge {
                         );
                         let unsub_id = next_req_id();
                         unobserve_within_budget(&mut wait_client, unsub_id, deadline);
-                        return Ok(build_wait_payload(
+                        return build_wait_payload(
                             &mut wait_client,
                             true,
                             false,
@@ -1924,7 +1930,7 @@ impl McpBridge {
                             &mut changes,
                             &mut changes_bytes,
                             &mut changes_truncated,
-                        ));
+                        );
                     }
                 }
                 Err(err)
