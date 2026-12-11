@@ -799,24 +799,32 @@ function dispatchObservedChange(change: ObservedChange) {
       entry.lastWriteToken = ++nextWriteToken;
     }
   }
+  const snapshotChange: ObservedChange = {
+    ...change,
+    value: cloneStateValue(change.value),
+    previous: cloneStateValue(change.previous),
+  };
   for (const sub of [...observeSubscriptions]) {
     const opts = sub.options;
     if (opts) {
-      if (opts.ref && change.ref !== opts.ref) continue;
+      if (opts.ref && snapshotChange.ref !== opts.ref) continue;
       if (
         opts.component &&
-        change.component.toLowerCase() !== opts.component.trim().toLowerCase()
+        snapshotChange.component.toLowerCase() !==
+          opts.component.trim().toLowerCase()
       ) {
         continue;
       }
       if (
         opts.section &&
-        !change.section?.toLowerCase().includes(opts.section.trim().toLowerCase())
+        !snapshotChange.section
+          ?.toLowerCase()
+          .includes(opts.section.trim().toLowerCase())
       ) {
         continue;
       }
     }
-    sub.listener(change);
+    sub.listener(snapshotChange);
   }
 }
 
