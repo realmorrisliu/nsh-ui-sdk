@@ -476,6 +476,11 @@ impl AgentHistory {
                 skipped += 1;
                 continue;
             };
+            // Snapshot pre-step live values of untouched protected controls so if THIS
+            // inverse step clobbers a sibling that was silently updated between earlier undo
+            // steps, repair restores that newer pre-clobber value rather than a stale snapshot.
+            let pre_step_by_ref: HashMap<&str, &crate::types::AgentComponent> =
+                snap_now.iter().map(|c| (c.r#ref.as_str(), c)).collect();
             let (step_res, sync_touched) = run_single_undo_step(&step);
             let step_ok = step_res.ok;
             let step_changes = step_res.changes;
@@ -485,6 +490,37 @@ impl AgentHistory {
             }
             let mut step_touched: HashSet<(String, String)> = HashSet::new();
             step_touched.insert(pair.clone());
+            let mut newly_clobbered_keys: HashSet<(String, String)> = HashSet::new();
+            for ev in &step_changes {
+                newly_clobbered_keys.insert((ev.r#ref.clone(), ev.key.clone()));
+            }
+            for k_pair in sync_touched.keys() {
+                newly_clobbered_keys.insert(k_pair.clone());
+            }
+            for k_pair in &newly_clobbered_keys {
+                if !touched_by_undo_steps.contains_key(k_pair)
+                    && let Some(comp_before) = pre_step_by_ref.get(k_pair.0.as_str())
+                    && let Some(slot) = protected_conflicts
+                        .iter_mut()
+                        .find(|(r, k, _, _)| r == &k_pair.0 && k == &k_pair.1)
+                {
+                    let live_before = comp_before
+                        .state
+                        .get(&k_pair.1)
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    if live_before != slot.2 {
+                        slot.2 = live_before.clone();
+                        slot.3 = resolve_inverse_step(
+                            &self.registry,
+                            &k_pair.0,
+                            &k_pair.1,
+                            live_before,
+                            comp_before,
+                        );
+                    }
+                }
+            }
             // Advance `expected_live` ONLY for keys attributable to this inverse step
             // (its own target + any sibling changes emitted or mutated synchronously inside
             // this step's handler invocation, never attributing independent settle updates).
@@ -722,51 +758,102 @@ impl AgentHistory {
                 }
             }
         }
-        sync_protected_with_external(&mut protected_conflicts);
-        let clobbered_conflicts =
-            find_clobbered_conflicts(&protected_conflicts, &touched_by_undo_steps);
-        for &c_idx in &clobbered_conflicts {
-            // Re-sync observed external edits and re-read live value before each repair so a
-            // newer edit made while an earlier repair settled is never overwritten with a stale value.
+        // Bounded multi-pass repair so if restoring protected sibling A cascades into
+        // untouched sibling B, a follow-up pass restores B too (each slot repaired at most once).
+        let mut repaired_conflict_indices: HashSet<usize> = HashSet::new();
+        let max_repair_passes = protected_conflicts.len().clamp(1, 8);
+        for _pass in 0..max_repair_passes {
             sync_protected_with_external(&mut protected_conflicts);
-            let (ref_id, key, preserved_val, restore_opt) = protected_conflicts[c_idx].clone();
-            let live_snap = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
-                include_off_page: Some(true),
-                limit: Some(0),
-                ..Default::default()
-            });
-            let Some(comp_now) = live_snap.iter().find(|c| c.r#ref == ref_id) else {
-                continue;
-            };
-            let current_val = comp_now.state.get(&key).cloned().unwrap_or(Value::Null);
-            if current_val == preserved_val {
-                continue;
+            let clobbered_conflicts: Vec<usize> =
+                find_clobbered_conflicts(&protected_conflicts, &touched_by_undo_steps)
+                    .into_iter()
+                    .filter(|idx| !repaired_conflict_indices.contains(idx))
+                    .collect();
+            if clobbered_conflicts.is_empty() {
+                break;
             }
-            // If a settle callback silently updated this sibling AFTER the clobbering inverse
-            // setter returned, `current_val` no longer matches what undo wrote — preserve the
-            // newer value instead of overwriting it with `preserved_val`.
-            if touched_by_undo_steps.get(&(ref_id.clone(), key.clone())) != Some(&current_val) {
-                continue;
+            let mut made_progress = false;
+            for c_idx in clobbered_conflicts {
+                // Re-sync observed external edits and re-read live value before each repair so a
+                // newer edit made while an earlier repair settled is never overwritten with a stale value.
+                sync_protected_with_external(&mut protected_conflicts);
+                let (ref_id, key, preserved_val, restore_opt) = protected_conflicts[c_idx].clone();
+                let live_snap = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
+                    include_off_page: Some(true),
+                    limit: Some(0),
+                    ..Default::default()
+                });
+                let Some(comp_now) = live_snap.iter().find(|c| c.r#ref == ref_id) else {
+                    continue;
+                };
+                let current_val = comp_now.state.get(&key).cloned().unwrap_or(Value::Null);
+                if current_val == preserved_val {
+                    continue;
+                }
+                // If a settle callback silently updated this sibling AFTER the clobbering inverse
+                // setter returned, `current_val` no longer matches what undo wrote — preserve the
+                // newer value instead of overwriting it with `preserved_val`.
+                if touched_by_undo_steps.get(&(ref_id.clone(), key.clone())) != Some(&current_val) {
+                    continue;
+                }
+                let restore_step =
+                    resolve_inverse_step(&self.registry, &ref_id, &key, preserved_val, comp_now)
+                        .or(restore_opt);
+                if let Some(step) = restore_step {
+                    repaired_conflict_indices.insert(c_idx);
+                    made_progress = true;
+                    let pre_repair_by_ref: HashMap<&str, &crate::types::AgentComponent> =
+                        live_snap.iter().map(|c| (c.r#ref.as_str(), c)).collect();
+                    let (restore_res, sync_touched) = run_single_undo_step(&step);
+                    let mut repair_cascades: HashSet<(String, String)> = HashSet::new();
+                    for ev in &restore_res.changes {
+                        repair_cascades.insert((ev.r#ref.clone(), ev.key.clone()));
+                    }
+                    for k_pair in sync_touched.keys() {
+                        repair_cascades.insert(k_pair.clone());
+                    }
+                    for k_pair in &repair_cascades {
+                        if !touched_by_undo_steps.contains_key(k_pair)
+                            && let Some(comp_before) = pre_repair_by_ref.get(k_pair.0.as_str())
+                            && let Some(slot) = protected_conflicts
+                                .iter_mut()
+                                .find(|(r, k, _, _)| r == &k_pair.0 && k == &k_pair.1)
+                        {
+                            let live_before = comp_before
+                                .state
+                                .get(&k_pair.1)
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            if live_before != slot.2 {
+                                slot.2 = live_before.clone();
+                                slot.3 = resolve_inverse_step(
+                                    &self.registry,
+                                    &k_pair.0,
+                                    &k_pair.1,
+                                    live_before,
+                                    comp_before,
+                                );
+                            }
+                        }
+                    }
+                    let after_restore = snapshot_all_live_values();
+                    touched_by_undo_steps.insert(
+                        (ref_id.clone(), key.clone()),
+                        after_restore
+                            .get(&(ref_id, key))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    );
+                    for ev in restore_res.changes {
+                        touched_by_undo_steps.insert((ev.r#ref, ev.key), ev.value);
+                    }
+                    for (k_pair, sync_val) in sync_touched {
+                        touched_by_undo_steps.insert(k_pair, sync_val);
+                    }
+                }
             }
-            let restore_step =
-                resolve_inverse_step(&self.registry, &ref_id, &key, preserved_val, comp_now)
-                    .or(restore_opt);
-            if let Some(step) = restore_step {
-                let (restore_res, sync_touched) = run_single_undo_step(&step);
-                let after_restore = snapshot_all_live_values();
-                touched_by_undo_steps.insert(
-                    (ref_id.clone(), key.clone()),
-                    after_restore
-                        .get(&(ref_id, key))
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                );
-                for ev in restore_res.changes {
-                    touched_by_undo_steps.insert((ev.r#ref, ev.key), ev.value);
-                }
-                for (k_pair, sync_val) in sync_touched {
-                    touched_by_undo_steps.insert(k_pair, sync_val);
-                }
+            if !made_progress {
+                break;
             }
         }
 

@@ -3060,8 +3060,7 @@ impl AgentRegistry {
                 }
             }
 
-            if ok
-                && still_mounted
+            if still_mounted
                 && !is_hidden(&entry)
                 && cur_invoke_gen == my_invoke_gen
                 && after_ext_change == before_ext_change
