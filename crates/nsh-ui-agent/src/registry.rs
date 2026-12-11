@@ -796,6 +796,7 @@ struct RegistryInner {
     confirm_key: Option<[u8; 32]>,
     consumed_confirm_nonces: HashMap<String, u64>,
     host_approvals: HashMap<String, PendingApprovalInfo>,
+    unmounted_secret_refs: HashSet<String>,
 }
 
 impl RegistryInner {
@@ -832,6 +833,7 @@ impl RegistryInner {
             confirm_key: None,
             consumed_confirm_nonces: HashMap::new(),
             host_approvals: HashMap::new(),
+            unmounted_secret_refs: HashSet::new(),
         }
     }
 
@@ -1427,7 +1429,7 @@ impl AgentRegistry {
     }
 
     fn unregister_entry(&self, token: u64, id: &str, ref_id: &str) {
-        let (entry, live_snapshot, off_page_snapshot) = {
+        let (entry, live_snapshot, off_page_snapshot, has_subscribers) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(existing) = inner.entries_by_ref.get(ref_id) else {
                 return;
@@ -1449,25 +1451,36 @@ impl AgentRegistry {
             inner.last_external_change_by_id.remove(id);
             inner.invocation_gen_by_id.remove(id);
 
-            (
-                entry,
-                inner.snapshot_live_entries(),
-                inner.snapshot_off_page_entries(),
-            )
+            let live_snapshot = inner.snapshot_live_entries();
+            let off_page_snapshot = inner.snapshot_off_page_entries();
+            let has_subscribers = !inner.subscriptions.is_empty();
+            (entry, live_snapshot, off_page_snapshot, has_subscribers)
         };
 
         // Evaluate callbacks strictly outside the lock.
-        // Only read live state for secret-unmount scrubbing while an `act_batch` is actively
-        // running on this thread (avoiding reading disposed reactive signals during Owner teardown).
+        // Detect controls that were secret/masked at unmount (guarding reactive signal reads
+        // with `catch_unwind` + `!panicking()` so Owner teardown never aborts on disposed signals).
         let registry_id = self.instance_id();
         let in_active_batch = ACTIVE_BATCH_CHANGES.with(|slot| {
             slot.borrow()
                 .as_ref()
                 .is_some_and(|c| c.registry_id == registry_id)
         });
-        if in_active_batch {
-            let unmount_raw = read_raw_state(&entry);
-            if is_secret(&entry, &unmount_raw) {
+        let was_secret = entry.secret
+            || entry.scope.secret.unwrap_or(false)
+            || ((in_active_batch || has_subscribers)
+                && !std::thread::panicking()
+                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let raw = read_raw_state(&entry);
+                    is_secret(&entry, &raw)
+                }))
+                .unwrap_or(false));
+        if was_secret {
+            {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.unmounted_secret_refs.insert(entry.r#ref.clone());
+            }
+            if in_active_batch {
                 ACTIVE_BATCH_CHANGES.with(|slot| {
                     if let Some(col) = slot.borrow_mut().as_mut()
                         && col.registry_id == registry_id
@@ -1708,14 +1721,18 @@ impl AgentRegistry {
         inner.closed_probe_hook = Some(Arc::new(hook));
     }
 
-    /// Returns whether the live component identified by `ref_id` is currently secret/masked.
+    /// Returns whether the control identified by `ref_id` is currently secret/masked
+    /// (or was secret/masked when it unmounted).
     pub(crate) fn is_control_secret(&self, ref_id: &str) -> bool {
-        let entry = {
+        let (entry, unmounted_secret) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.entries_by_ref.get(ref_id).cloned()
+            (
+                inner.entries_by_ref.get(ref_id).cloned(),
+                inner.unmounted_secret_refs.contains(ref_id),
+            )
         };
         let Some(entry) = entry else {
-            return false;
+            return unmounted_secret;
         };
         let raw = read_raw_state(&entry);
         is_secret(&entry, &raw)
@@ -3193,31 +3210,41 @@ impl AgentRegistry {
                     } else {
                         before_comp.state.get(key).cloned().unwrap_or(raw_prev)
                     };
-                    captured.push(ObservedChange {
-                        r#ref: after_comp.r#ref.clone(),
-                        component: after_comp.component.clone(),
-                        id: entry.id.clone(),
-                        label: after_comp.label.clone(),
-                        section: after_comp.section.clone(),
-                        key: key.clone(),
-                        value: next_val,
-                        previous: prev_val,
-                        reason: "agent-action".to_string(),
-                        source: exec_source,
-                    });
+                    if entry.auto_observe {
+                        // Publish unreported keys on auto-observed controls to observers
+                        // (including `AgentHistory`) and the active batch without duplicating
+                        // keys that already emitted an explicit change event.
+                        to_notify.push((key.clone(), next_val, prev_val));
+                    } else {
+                        captured.push(ObservedChange {
+                            r#ref: after_comp.r#ref.clone(),
+                            component: after_comp.component.clone(),
+                            id: entry.id.clone(),
+                            label: after_comp.label.clone(),
+                            section: after_comp.section.clone(),
+                            key: key.clone(),
+                            value: next_val,
+                            previous: prev_val,
+                            reason: "agent-action".to_string(),
+                            source: exec_source,
+                        });
+                    }
                 }
             }
         });
-        for (key, next_val, prev_val) in to_notify {
-            self.emit_change_with_redaction(
-                &entry.id,
-                key,
-                next_val,
-                prev_val,
-                "agent-action",
-                exec_source,
-                secret_event,
-            );
+        if !to_notify.is_empty() {
+            let _cap = CaptureScopeGuard::enter(self.instance_id());
+            for (key, next_val, prev_val) in to_notify {
+                self.emit_change_with_redaction(
+                    &entry.id,
+                    key,
+                    next_val,
+                    prev_val,
+                    "agent-action",
+                    exec_source,
+                    secret_event,
+                );
+            }
         }
     }
 

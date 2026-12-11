@@ -255,6 +255,23 @@ impl AgentHistory {
         }
         earliest_prev.reverse();
 
+        // Install the external-edit observer BEFORE taking the initial planning snapshot so
+        // any user edit arriving during planning or step execution is guaranteed to be seen.
+        let external_edited_during_undo: Arc<Mutex<HashMap<(String, String), Value>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let ext_writer = Arc::clone(&external_edited_during_undo);
+        let _ext_guard = self.registry.observe(
+            move |change| {
+                if change.source != ChangeSource::Programmatic {
+                    ext_writer.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                        (change.r#ref.clone(), change.key.clone()),
+                        change.value.clone(),
+                    );
+                }
+            },
+            ObserveOptions::default(),
+        );
+
         let live_snapshot = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
             include_off_page: Some(true),
             limit: Some(0),
@@ -371,23 +388,6 @@ impl AgentHistory {
             })
         };
 
-        // Track any non-Programmatic (external/user) edits emitted while undo runs along with
-        // their latest user-written value so undo NEVER overwrites or silently loses them.
-        let external_edited_during_undo: Arc<Mutex<HashMap<(String, String), Value>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let ext_writer = Arc::clone(&external_edited_during_undo);
-        let _ext_guard = self.registry.observe(
-            move |change| {
-                if change.source != ChangeSource::Programmatic {
-                    ext_writer.lock().unwrap_or_else(|e| e.into_inner()).insert(
-                        (change.r#ref.clone(), change.key.clone()),
-                        change.value.clone(),
-                    );
-                }
-            },
-            ObserveOptions::default(),
-        );
-
         let snapshot_all_live_values = || -> HashMap<(String, String), Value> {
             self.registry
                 .snapshot(&crate::types::AgentSnapshotOptions {
@@ -403,10 +403,19 @@ impl AgentHistory {
                 .collect()
         };
 
-        // Keep an up-to-date map of expected live values caused by our own earlier inverse
-        // steps so an earlier inverse side effect on a later planned key is NOT misclassified
-        // as an external conflict, while any non-Programmatic user edit IS preserved.
-        let mut expected_live = snapshot_all_live_values();
+        // Seed `expected_live` directly from the planning snapshot (`live_snapshot`) so any
+        // edit made between planning and step execution is caught as a conflict instead of
+        // silently adopted as baseline, while advancing only for keys attributable to our
+        // own inverse steps.
+        let mut expected_live: HashMap<(String, String), Value> = live_snapshot
+            .iter()
+            .flat_map(|c| {
+                let r = c.r#ref.clone();
+                c.state
+                    .iter()
+                    .map(move |(k, v)| ((r.clone(), k.clone()), v.clone()))
+            })
+            .collect();
 
         // Execute planned inverse steps one by one, rechecking each target immediately
         // before invocation so a user edit made while an earlier step settled is never overwritten.

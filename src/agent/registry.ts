@@ -1426,14 +1426,34 @@ interface VisibleInvokeSnapshot {
   secret: boolean;
 }
 
+function cloneStateValue(value: unknown, depth = 0): unknown {
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    depth >= 16
+  ) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => cloneStateValue(item, depth + 1));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    out[k] = cloneStateValue(v, depth + 1);
+  }
+  return out;
+}
+
 function snapshotVisibleRedactedStates(): Map<string, VisibleInvokeSnapshot> {
   const out = new Map<string, VisibleInvokeSnapshot>();
   for (const entry of entriesByRef.values()) {
     if (isHidden(entry)) continue;
-    const raw = readRawState(entry);
+    const raw = cloneStateValue(readRawState(entry)) as Record<string, unknown>;
     const secret = isSecret(entry);
     const comp = serializeEntry(entry);
-    const state = extractRedactedState(comp) ?? {};
+    const state = cloneStateValue(
+      extractRedactedState(comp) ?? {}
+    ) as Record<string, unknown>;
     out.set(entry.ref, { entry, comp, state, raw, secret });
   }
   return out;

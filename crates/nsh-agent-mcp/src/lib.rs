@@ -795,6 +795,12 @@ impl McpBridge {
             .ok_or_else(|| "IPC `observe` response missing `subscriptionId`".to_string())?
             .to_string();
 
+        let pinned_runtime_ref: Option<String> = if target_is_literal_ref {
+            resolved_runtime_ref.clone()
+        } else {
+            None
+        };
+
         let check_expect = |client: &mut IpcClient,
                             req_id: IpcId,
                             r: &str,
@@ -832,19 +838,28 @@ impl McpBridge {
             if !resp.ok {
                 return Err(format!("IPC `act` expect check rejected: {:?}", resp.error));
             }
-            let matched = resp
+            let step_res = resp
+                .result
+                .as_ref()
+                .and_then(|v| v.get("results"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first());
+            let mut matched = resp
                 .result
                 .as_ref()
                 .and_then(|v| v.get("ok"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            if matched
+                && let Some(expected_ref) = pinned_runtime_ref.as_deref()
+                && step_res.and_then(|s| s.get("ref")).and_then(Value::as_str) != Some(expected_ref)
+            {
+                // Pinned literal ref unmounted and `act(expect)` fell back to a different
+                // control whose label/id matched `expected_ref`.
+                matched = false;
+            }
             if !matched
-                && let Some(step_res) = resp
-                    .result
-                    .as_ref()
-                    .and_then(|v| v.get("results"))
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
+                && let Some(step_res) = step_res
                 && let Some(err_code) = step_res.get("error").and_then(Value::as_str)
                 && !matches!(err_code, "not-found" | "expectation-failed")
             {
@@ -1027,8 +1042,8 @@ impl McpBridge {
                     if !matches_target {
                         continue;
                     }
-                    changes.push(change_data.clone());
                     if let (Some(r), Some(exp)) = (expect_selector.as_deref(), expected.as_ref()) {
+                        changes.push(change_data.clone());
                         let id = next_req_id();
                         match check_expect(&mut wait_client, id, r, exp, deadline) {
                             Ok(Some(true)) => {
@@ -1057,7 +1072,7 @@ impl McpBridge {
                     } else if matches_target {
                         // For named selectors, always re-verify canonical resolution before
                         // accepting an event so newly mounted duplicate labels are caught as
-                        // ambiguous and remounted targets re-bind cleanly.
+                        // ambiguous and renamed/unmounted targets are rejected.
                         if !target_is_literal_ref && let Some(raw_target) = target_ref.as_deref() {
                             let resolve_id = next_req_id();
                             match wait_client.send_until(
@@ -1075,43 +1090,54 @@ impl McpBridge {
                                 deadline,
                             ) {
                                 Ok(resp) if resp.ok => {
-                                    if let Some(step_res) = resp
+                                    let step_res = resp
                                         .result
                                         .as_ref()
                                         .and_then(|v| v.get("results"))
                                         .and_then(Value::as_array)
-                                        .and_then(|arr| arr.first())
+                                        .and_then(|arr| arr.first());
+                                    let err_code = step_res
+                                        .and_then(|s| s.get("error"))
+                                        .and_then(Value::as_str);
+                                    if err_code == Some("ambiguous") {
+                                        let detail = step_res
+                                            .and_then(|s| s.get("detail"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("multiple controls matched target");
+                                        let unsub_id = next_req_id();
+                                        unobserve_within_budget(
+                                            &mut wait_client,
+                                            unsub_id,
+                                            deadline,
+                                        );
+                                        return Err(format!(
+                                            "Ambiguous `nsh_wait` target `{raw_target}`: {detail}"
+                                        ));
+                                    }
+                                    if err_code == Some("not-found") {
+                                        resolved_runtime_ref = None;
+                                        continue;
+                                    }
+                                    match step_res
+                                        .and_then(|s| s.get("ref"))
+                                        .and_then(Value::as_str)
+                                        .filter(|r| is_runtime_ref(r))
                                     {
-                                        let err_code =
-                                            step_res.get("error").and_then(Value::as_str);
-                                        if err_code == Some("ambiguous") {
-                                            let detail = step_res
-                                                .get("detail")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or("multiple controls matched target");
-                                            let unsub_id = next_req_id();
-                                            unobserve_within_budget(
-                                                &mut wait_client,
-                                                unsub_id,
-                                                deadline,
-                                            );
-                                            return Err(format!(
-                                                "Ambiguous `nsh_wait` target `{raw_target}`: {detail}"
-                                            ));
-                                        }
-                                        if err_code != Some("not-found")
-                                            && let Some(canon_ref) =
-                                                step_res.get("ref").and_then(Value::as_str)
-                                            && is_runtime_ref(canon_ref)
-                                        {
+                                        Some(canon_ref) => {
                                             resolved_runtime_ref = Some(canon_ref.to_string());
                                             if change_data.r#ref != canon_ref {
                                                 continue;
                                             }
                                         }
+                                        None => {
+                                            resolved_runtime_ref = None;
+                                            continue;
+                                        }
                                     }
                                 }
-                                Ok(_) => {}
+                                Ok(_) => {
+                                    continue;
+                                }
                                 Err(err)
                                     if matches!(
                                         err.kind(),
@@ -1131,6 +1157,7 @@ impl McpBridge {
                                 }
                             }
                         }
+                        changes.push(change_data.clone());
                         let unsub_id = next_req_id();
                         unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                         return Ok(json!({
