@@ -1423,6 +1423,21 @@ function finalizeTsxInvokeChanges(
   batchChanges: ObservedChange[]
 ): void {
   const afterVisibleStates = snapshotVisibleRedactedStates();
+  // First scrub captured events for any ref that was secret BEFORE invocation,
+  // even if the control unmounted or became hidden before returning.
+  for (const [ref, before] of beforeVisibleStates) {
+    if (before.secret) {
+      for (let i = invokeChangeStart; i < batchChanges.length; i++) {
+        if (batchChanges[i].ref === ref) {
+          batchChanges[i] = {
+            ...batchChanges[i],
+            value: REDACTED,
+            previous: REDACTED,
+          };
+        }
+      }
+    }
+  }
   for (const [ref, after] of afterVisibleStates) {
     const before = beforeVisibleStates.get(ref);
     if (!before) continue;

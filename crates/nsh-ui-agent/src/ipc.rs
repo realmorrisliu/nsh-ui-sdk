@@ -228,11 +228,32 @@ fn connect_unix_nonblocking_until(path: &Path, deadline: Instant) -> io::Result<
         return Err(io::Error::last_os_error());
     }
 
-    let rc = unsafe { connect(fd.0, (&addr as *const SockAddrUn).cast(), addr_len) };
-    if rc < 0 {
+    loop {
+        let rc = unsafe { connect(fd.0, (&addr as *const SockAddrUn).cast(), addr_len) };
+        if rc == 0 {
+            break;
+        }
         let err = io::Error::last_os_error();
-        let in_progress =
-            err.kind() == io::ErrorKind::WouldBlock || matches!(err.raw_os_error(), Some(36 | 115));
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        // On Linux, a full AF_UNIX listen backlog yields EAGAIN/EWOULDBLOCK and does NOT
+        // queue the connect attempt; retry connect() until the deadline expires rather than
+        // polling an unqueued socket.
+        let backlog_full =
+            err.kind() == io::ErrorKind::WouldBlock || matches!(err.raw_os_error(), Some(11 | 35));
+        if backlog_full {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "IPC connect exceeded deadline (listener backlog full)",
+                ));
+            }
+            thread::sleep(rem.min(Duration::from_millis(5)));
+            continue;
+        }
+        let in_progress = matches!(err.raw_os_error(), Some(36 | 115));
         if !in_progress {
             return Err(err);
         }
@@ -283,6 +304,7 @@ fn connect_unix_nonblocking_until(path: &Path, deadline: Instant) -> io::Result<
             }
             break;
         }
+        break;
     }
 
     if unsafe { fcntl(fd.0, F_SETFL, orig_flags) } < 0 {

@@ -4,9 +4,10 @@
 //! reversible `ChangeSource::Agent` transitions (strictly ignoring non-agent changes and
 //! `[redacted]` secrets), and replays inverse setter actions in reverse order on demand.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 
 use serde_json::Value;
 
@@ -39,8 +40,9 @@ pub struct UndoBatchResult {
 struct HistoryState {
     max_batches: usize,
     batches: VecDeque<AgentHistoryBatch>,
-    active_batch: Option<Vec<ObservedChange>>,
-    batch_depth: usize,
+    /// Per-thread active `record_batch` buffers (`depth`, `changes`) so concurrent
+    /// threads never coalesce unrelated operations into one undo batch.
+    active_batches: HashMap<ThreadId, (usize, Vec<ObservedChange>)>,
 }
 
 impl HistoryState {
@@ -77,8 +79,7 @@ impl AgentHistory {
         let state = Arc::new(Mutex::new(HistoryState {
             max_batches,
             batches: VecDeque::new(),
-            active_batch: None,
-            batch_depth: 0,
+            active_batches: HashMap::new(),
         }));
         let undoing = Arc::new(AtomicBool::new(false));
 
@@ -98,8 +99,9 @@ impl AgentHistory {
                 if is_redacted_value(&change.value) || is_redacted_value(&change.previous) {
                     return;
                 }
+                let tid = std::thread::current().id();
                 let mut st = state_cb.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(active) = st.active_batch.as_mut() {
+                if let Some((_, active)) = st.active_batches.get_mut(&tid) {
                     active.push(change.clone());
                 } else {
                     st.push_batch(vec![change.clone()]);
@@ -116,30 +118,43 @@ impl AgentHistory {
         }
     }
 
-    /// Groups all `ChangeSource::Agent` changes emitted during `f` into a single undoable batch.
+    /// Groups all `ChangeSource::Agent` changes emitted on the current thread during `f`
+    /// into a single undoable batch.
     ///
-    /// Nested calls coalesce into the outermost batch and flush only when the outer call returns.
+    /// Nested calls on the same thread coalesce into the outermost batch; concurrent
+    /// threads keep independent batches.
     pub fn record_batch<R>(&self, f: impl FnOnce() -> R) -> R {
+        let tid = std::thread::current().id();
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.batch_depth == 0 {
-                st.active_batch = Some(Vec::new());
-            }
-            st.batch_depth += 1;
+            let entry = st
+                .active_batches
+                .entry(tid)
+                .or_insert_with(|| (0, Vec::new()));
+            entry.0 += 1;
         }
-        struct BatchFlush<'a>(&'a Mutex<HistoryState>);
+        struct BatchFlush<'a> {
+            state: &'a Mutex<HistoryState>,
+            tid: ThreadId,
+        }
         impl Drop for BatchFlush<'_> {
             fn drop(&mut self) {
-                let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
-                st.batch_depth = st.batch_depth.saturating_sub(1);
-                if st.batch_depth == 0
-                    && let Some(changes) = st.active_batch.take()
-                {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let should_remove = if let Some((depth, _)) = st.active_batches.get_mut(&self.tid) {
+                    *depth = depth.saturating_sub(1);
+                    *depth == 0
+                } else {
+                    false
+                };
+                if should_remove && let Some((_, changes)) = st.active_batches.remove(&self.tid) {
                     st.push_batch(changes);
                 }
             }
         }
-        let _flush = BatchFlush(&self.state);
+        let _flush = BatchFlush {
+            state: &self.state,
+            tid,
+        };
         f()
     }
 
@@ -234,16 +249,16 @@ impl AgentHistory {
                 skipped += 1;
                 continue;
             };
-            let Some(action) = resolve_inverse_action(&key, &comp.actions) else {
-                skipped += 1;
-                continue;
-            };
             let current_val = comp.state.get(&key).cloned().unwrap_or(Value::Null);
             if current_val != expected_current {
                 conflicts += 1;
                 continue;
             }
-            steps.push(AgentStep::new(ref_id, action).with_arg(prev));
+            let Some(step) = resolve_inverse_step(&ref_id, &key, prev, &comp.actions) else {
+                skipped += 1;
+                continue;
+            };
+            steps.push(step);
         }
 
         if steps.is_empty() {
@@ -299,23 +314,54 @@ fn is_reversible_key(key: &str) -> bool {
     )
 }
 
-fn resolve_inverse_action(key: &str, available_actions: &[String]) -> Option<&'static str> {
+fn resolve_inverse_step(
+    ref_id: &str,
+    key: &str,
+    prev: Value,
+    available_actions: &[String],
+) -> Option<AgentStep> {
     let has = |name: &str| available_actions.iter().any(|a| a == name);
     match key {
         "value" => {
-            if has("setValue") {
-                Some("setValue")
+            if prev.is_null() {
+                if has("clear") {
+                    Some(AgentStep::new(ref_id, "clear"))
+                } else {
+                    None
+                }
+            } else if has("setValue") {
+                Some(AgentStep::new(ref_id, "setValue").with_arg(prev))
             } else if has("select") {
-                Some("select")
+                Some(AgentStep::new(ref_id, "select").with_arg(prev))
             } else {
                 None
             }
         }
-        "checked" if has("setChecked") => Some("setChecked"),
-        "open" if has("setOpen") => Some("setOpen"),
-        "pressed" if has("setPressed") => Some("setPressed"),
-        "query" if has("setQuery") => Some("setQuery"),
-        "order" if has("reorder") => Some("reorder"),
+        "checked" if has("setChecked") && prev.is_boolean() => {
+            Some(AgentStep::new(ref_id, "setChecked").with_arg(prev))
+        }
+        "open" if has("setOpen") && prev.is_boolean() => {
+            Some(AgentStep::new(ref_id, "setOpen").with_arg(prev))
+        }
+        "pressed" if has("setPressed") && prev.is_boolean() => {
+            Some(AgentStep::new(ref_id, "setPressed").with_arg(prev))
+        }
+        "query" => {
+            if prev.is_null() {
+                if has("clear") {
+                    Some(AgentStep::new(ref_id, "clear"))
+                } else {
+                    None
+                }
+            } else if has("setQuery") && prev.is_string() {
+                Some(AgentStep::new(ref_id, "setQuery").with_arg(prev))
+            } else {
+                None
+            }
+        }
+        "order" if has("reorder") && prev.is_array() => {
+            Some(AgentStep::new(ref_id, "reorder").with_arg(prev))
+        }
         _ => None,
     }
 }

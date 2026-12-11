@@ -33,12 +33,49 @@ fn confirm_token_error_detail(err: ConfirmTokenError) -> &'static str {
     }
 }
 
+struct ActiveBatchCollector {
+    registry_id: u64,
+    capturing: bool,
+    changes: Vec<ObservedChange>,
+}
+
 thread_local! {
     static ACTIVE_SOURCE: Cell<Option<ChangeSource>> = const { Cell::new(None) };
-    // Per-thread active batch change collector keyed by registry instance_id, so
-    // `ActResult.changes` captures ONLY events emitted during this thread's `act_batch`
-    // and never mixes concurrent pointer or sibling-client updates.
-    static ACTIVE_BATCH_CHANGES: RefCell<Option<(u64, Vec<ObservedChange>)>> = const { RefCell::new(None) };
+    // Per-thread active batch change collector keyed by registry instance_id, with
+    // `capturing` toggled strictly around synchronous handler invocation + diffing so
+    // `on_settle` pointer updates never leak into `ActResult.changes`.
+    static ACTIVE_BATCH_CHANGES: RefCell<Option<ActiveBatchCollector>> = const { RefCell::new(None) };
+}
+
+struct CaptureScopeGuard {
+    prev_capturing: bool,
+}
+
+impl CaptureScopeGuard {
+    fn enter(registry_id: u64) -> Self {
+        let prev_capturing = ACTIVE_BATCH_CHANGES.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if let Some(col) = guard.as_mut()
+                && col.registry_id == registry_id
+            {
+                let prev = col.capturing;
+                col.capturing = true;
+                return prev;
+            }
+            false
+        });
+        Self { prev_capturing }
+    }
+}
+
+impl Drop for CaptureScopeGuard {
+    fn drop(&mut self) {
+        ACTIVE_BATCH_CHANGES.with(|slot| {
+            if let Some(col) = slot.borrow_mut().as_mut() {
+                col.capturing = self.prev_capturing;
+            }
+        });
+    }
 }
 
 struct SourceResetGuard(Option<ChangeSource>);
@@ -1487,6 +1524,20 @@ impl AgentRegistry {
         reason: impl Into<String>,
         source: ChangeSource,
     ) {
+        self.emit_change_with_redaction(id, key, value, previous, reason, source, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_change_with_redaction(
+        &self,
+        id: &str,
+        key: impl Into<String>,
+        value: Value,
+        previous: Value,
+        reason: impl Into<String>,
+        source: ChangeSource,
+        force_secret: bool,
+    ) {
         let (entry, subs) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = inner.entries_by_id.get(id).cloned() else {
@@ -1503,7 +1554,7 @@ impl AgentRegistry {
         }
 
         let raw_state = read_raw_state(&entry);
-        let secret = is_secret(&entry, &raw_state);
+        let secret = force_secret || is_secret(&entry, &raw_state);
         let change = ObservedChange {
             r#ref: entry.r#ref.clone(),
             component: entry.component.clone(),
@@ -1520,10 +1571,11 @@ impl AgentRegistry {
         let registry_id = self.instance_id();
         ACTIVE_BATCH_CHANGES.with(|slot| {
             let mut guard = slot.borrow_mut();
-            if let Some((active_reg_id, buf)) = guard.as_mut()
-                && *active_reg_id == registry_id
+            if let Some(col) = guard.as_mut()
+                && col.registry_id == registry_id
+                && col.capturing
             {
-                buf.push(change.clone());
+                col.changes.push(change.clone());
             }
         });
 
@@ -2010,34 +2062,42 @@ impl AgentRegistry {
         };
 
         struct BatchCollectorGuard {
-            prev: Option<(u64, Vec<ObservedChange>)>,
+            prev: Option<ActiveBatchCollector>,
+            finished: bool,
         }
         impl BatchCollectorGuard {
             fn enter(registry_id: u64) -> Self {
-                let prev = ACTIVE_BATCH_CHANGES
-                    .with(|slot| slot.borrow_mut().replace((registry_id, Vec::new())));
-                Self { prev }
+                let prev = ACTIVE_BATCH_CHANGES.with(|slot| {
+                    slot.borrow_mut().replace(ActiveBatchCollector {
+                        registry_id,
+                        capturing: false,
+                        changes: Vec::new(),
+                    })
+                });
+                Self {
+                    prev,
+                    finished: false,
+                }
             }
             fn finish(mut self) -> Vec<ObservedChange> {
-                let taken = ACTIVE_BATCH_CHANGES.with(|slot| slot.borrow_mut().take());
+                self.finished = true;
                 let prev = self.prev.take();
-                ACTIVE_BATCH_CHANGES.with(|slot| {
-                    *slot.borrow_mut() = prev;
+                let taken = ACTIVE_BATCH_CHANGES.with(|slot| {
+                    let mut guard = slot.borrow_mut();
+                    std::mem::replace(&mut *guard, prev)
                 });
-                taken.map(|(_, v)| v).unwrap_or_default()
+                taken.map(|col| col.changes).unwrap_or_default()
             }
         }
         impl Drop for BatchCollectorGuard {
             fn drop(&mut self) {
-                if let Some(prev) = self.prev.take() {
-                    ACTIVE_BATCH_CHANGES.with(|slot| {
-                        *slot.borrow_mut() = Some(prev);
-                    });
-                } else {
-                    ACTIVE_BATCH_CHANGES.with(|slot| {
-                        let _ = slot.borrow_mut().take();
-                    });
+                if self.finished {
+                    return;
                 }
+                let prev = self.prev.take();
+                ACTIVE_BATCH_CHANGES.with(|slot| {
+                    *slot.borrow_mut() = prev;
+                });
             }
         }
 
@@ -2626,19 +2686,27 @@ impl AgentRegistry {
         let exec_source = options.source.unwrap_or(ChangeSource::Agent);
         let invoke_visible_before = self.snapshot_visible_before_invoke();
         let invoke_change_start = ACTIVE_BATCH_CHANGES
-            .with(|slot| slot.borrow().as_ref().map(|(_, v)| v.len()).unwrap_or(0));
+            .with(|slot| slot.borrow().as_ref().map(|c| c.changes.len()).unwrap_or(0));
         let ctx = ActionContext {
             registry: self.clone(),
             r#ref: entry.r#ref.clone(),
             id: entry.id.clone(),
         };
-        let outcome = with_source(exec_source, || handler.invoke(&ctx, &final_args));
-        // Diff synchronous handler invocation effects BEFORE host `run_settle` callbacks
-        // so unrelated settle-time user edits are never misattributed to the agent, and
-        // scrub both endpoints of any event on controls that were secret before or after.
-        if matches!(outcome, ActionOutcome::Ok) {
-            self.finalize_invoke_changes(invoke_visible_before, invoke_change_start, exec_source);
-        }
+        let outcome = {
+            let _cap = CaptureScopeGuard::enter(self.instance_id());
+            let out = with_source(exec_source, || handler.invoke(&ctx, &final_args));
+            // Diff synchronous handler invocation effects BEFORE host `run_settle` callbacks
+            // (including `ActionOutcome::Pending` synchronous updates) and scrub both endpoints
+            // of any event on controls that were secret before or after.
+            if matches!(out, ActionOutcome::Ok | ActionOutcome::Pending) {
+                self.finalize_invoke_changes(
+                    invoke_visible_before,
+                    invoke_change_start,
+                    exec_source,
+                );
+            }
+            out
+        };
 
         let mut ok = true;
         let mut is_pending = false;
@@ -2696,7 +2764,14 @@ impl AgentRegistry {
             }
 
             if ok && !is_pending && still_mounted {
-                self.emit_auto_observe_diff(&entry, &before_state, before_change, exec_source);
+                let was_secret = is_secret(&entry, &before_state);
+                self.emit_auto_observe_diff(
+                    &entry,
+                    &before_state,
+                    before_change,
+                    exec_source,
+                    was_secret,
+                );
             }
         }
 
@@ -2809,14 +2884,31 @@ impl AgentRegistry {
                 let exec_source = options.source.unwrap_or(ChangeSource::Agent);
                 let reveal_before = self.snapshot_visible_before_invoke();
                 let reveal_change_start = ACTIVE_BATCH_CHANGES
-                    .with(|slot| slot.borrow().as_ref().map(|(_, v)| v.len()).unwrap_or(0));
-                let outcome = with_source(exec_source, || handler.invoke(&ctx, &resolved.args));
+                    .with(|slot| slot.borrow().as_ref().map(|c| c.changes.len()).unwrap_or(0));
+                let outcome = {
+                    let _cap = CaptureScopeGuard::enter(self.instance_id());
+                    let out = with_source(exec_source, || handler.invoke(&ctx, &resolved.args));
+                    if matches!(out, ActionOutcome::Ok) {
+                        self.finalize_invoke_changes(
+                            reveal_before,
+                            reveal_change_start,
+                            exec_source,
+                        );
+                    }
+                    out
+                };
                 if !matches!(outcome, ActionOutcome::Ok) {
                     return false;
                 }
-                self.finalize_invoke_changes(reveal_before, reveal_change_start, exec_source);
                 self.run_settle(options);
-                self.emit_auto_observe_diff(&revealer, &current_state, before_change, exec_source);
+                let rev_was_secret = is_secret(&revealer, &current_state);
+                self.emit_auto_observe_diff(
+                    &revealer,
+                    &current_state,
+                    before_change,
+                    exec_source,
+                    rev_was_secret,
+                );
             }
         }
         true
@@ -2874,21 +2966,43 @@ impl AgentRegistry {
                     .is_some_and(|cur| cur.token == entry.token)
             };
             if !still_live || is_hidden(&entry) {
+                // Even if the control unmounted or became hidden mid-step, scrub any
+                // already-captured event if it was secret prior to invocation.
+                if was_secret {
+                    ACTIVE_BATCH_CHANGES.with(|slot| {
+                        let mut guard = slot.borrow_mut();
+                        if let Some(col) = guard.as_mut() {
+                            for ev in &mut col.changes[change_start..] {
+                                if ev.r#ref == before_comp.r#ref {
+                                    ev.value = Value::String(REDACTED.to_string());
+                                    ev.previous = Value::String(REDACTED.to_string());
+                                }
+                            }
+                        }
+                    });
+                }
                 continue;
-            }
-            if entry.auto_observe {
-                self.emit_auto_observe_diff(&entry, &before_raw, before_seq, exec_source);
             }
             let after_raw = read_raw_state(&entry);
             let now_secret = is_secret(&entry, &after_raw);
             let secret_event = was_secret || now_secret;
+            if entry.auto_observe {
+                self.emit_auto_observe_diff(
+                    &entry,
+                    &before_raw,
+                    before_seq,
+                    exec_source,
+                    secret_event,
+                );
+            }
             let after_comp = serialize_entry(&entry);
 
             ACTIVE_BATCH_CHANGES.with(|slot| {
                 let mut guard = slot.borrow_mut();
-                let Some((_, captured)) = guard.as_mut() else {
+                let Some(col) = guard.as_mut() else {
                     return;
                 };
+                let captured = &mut col.changes;
                 // Scrub both endpoints of any already-captured event if the control was
                 // secret before OR after the invocation (e.g. unmasked mid-step).
                 if secret_event {
@@ -2954,6 +3068,7 @@ impl AgentRegistry {
         before_state: &BTreeMap<String, Value>,
         before_change: u64,
         source: ChangeSource,
+        force_secret: bool,
     ) {
         if !entry.auto_observe {
             return;
@@ -2966,6 +3081,8 @@ impl AgentRegistry {
             return;
         }
         let after_state = read_raw_state(entry);
+        let secret =
+            force_secret || is_secret(entry, before_state) || is_secret(entry, &after_state);
         let mut keys: Vec<String> = before_state
             .keys()
             .chain(after_state.keys())
@@ -2977,7 +3094,15 @@ impl AgentRegistry {
             let prev = before_state.get(&key).cloned().unwrap_or(Value::Null);
             let next = after_state.get(&key).cloned().unwrap_or(Value::Null);
             if prev != next {
-                self.emit_change(&entry.id, key, next, prev, "agent-action", source);
+                self.emit_change_with_redaction(
+                    &entry.id,
+                    key,
+                    next,
+                    prev,
+                    "agent-action",
+                    source,
+                    secret,
+                );
             }
         }
     }
