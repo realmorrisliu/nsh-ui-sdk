@@ -562,8 +562,8 @@ pub fn discover_sockets(probe_timeout: Duration) -> Vec<DiscoveredSocket> {
 }
 
 /// Ensures an [`ActResult`] fits within [`MAX_LINE_BYTES`] (leaving headroom for the
-/// [`IpcResponse`] envelope) by trimming trailing `changes` entries and setting
-/// `changes_truncated = Some(true)` if needed, so large mutations never fail IPC framing.
+/// [`IpcResponse`] envelope) in linear O(N) time by keeping the longest prefix of `changes`
+/// that fits and setting `changes_truncated = Some(true)` when trimmed.
 pub fn fit_act_result_to_ipc_frame(mut act_result: ActResult) -> ActResult {
     const MAX_ACT_PAYLOAD_BYTES: usize = MAX_LINE_BYTES - 1024;
     if act_result.changes.is_empty() {
@@ -575,16 +575,25 @@ pub fn fit_act_result_to_ipc_frame(mut act_result: ActResult) -> ActResult {
     {
         return act_result;
     }
+    let all_changes = std::mem::take(&mut act_result.changes);
     act_result.changes_truncated = Some(true);
-    while !act_result.changes.is_empty() {
-        act_result.changes.pop();
-        if serde_json::to_vec(&act_result)
-            .map(|b| b.len() <= MAX_ACT_PAYLOAD_BYTES)
-            .unwrap_or(true)
-        {
+    let base_len = serde_json::to_vec(&act_result)
+        .map(|b| b.len())
+        .unwrap_or(MAX_ACT_PAYLOAD_BYTES);
+    // Reserve overhead for `"changes":[...],` wrapper (16 bytes).
+    let mut budget = MAX_ACT_PAYLOAD_BYTES.saturating_sub(base_len.saturating_add(16));
+    let mut kept = Vec::new();
+    for ch in all_changes {
+        let item_len = serde_json::to_vec(&ch)
+            .map(|b| b.len() + 1)
+            .unwrap_or(usize::MAX);
+        if item_len > budget {
             break;
         }
+        budget -= item_len;
+        kept.push(ch);
     }
+    act_result.changes = kept;
     act_result
 }
 

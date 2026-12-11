@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use nsh_ui_agent::ipc::{
-    DiscoveredSocket, IpcClient, default_socket_dir, default_socket_path, discover_sockets_in,
-    discover_sockets_in_until,
+    DiscoveredSocket, IpcClient, PingResult, default_socket_dir, default_socket_path,
+    discover_sockets_in, discover_sockets_in_until,
 };
-use nsh_ui_agent::{IpcId, IpcRequest, mcp_tool_definitions};
+use nsh_ui_agent::{IpcId, IpcRequest, PROTOCOL_VERSION, mcp_tool_definitions};
 use serde_json::{Value, json};
 
 /// Environment variable specifying the default Unix domain socket path when `--socket` is omitted.
@@ -331,14 +331,79 @@ impl McpBridge {
         }
     }
 
-    /// If `--app` selector is configured, rediscovers the app's current live socket
-    /// (optionally bounded by an absolute `deadline`).
-    fn refresh_socket_path_if_app_selected(&mut self, deadline: Option<Instant>) {
-        if let Some((ref app, ref dir)) = self.config.app_selector
-            && let Ok(updated) = resolve_socket_path_bounded(None, Some(app), dir, deadline)
-        {
-            self.config.socket_path = updated;
+    /// Validates that a freshly connected IPC client actually belongs to `expected_app`
+    /// (preventing requests from routing to a different app that reused a socket path).
+    fn verify_connected_app(
+        client: &mut IpcClient,
+        expected_app: &str,
+        deadline: Option<Instant>,
+    ) -> Result<bool, io::Error> {
+        let ping_req = IpcRequest::new(IpcId::Number(0), "ping", json!({}));
+        let resp = match deadline {
+            Some(dl) => client.send_until(&ping_req, dl)?,
+            None => client.send(&ping_req)?,
+        };
+        if !resp.ok {
+            return Ok(false);
         }
+        let Ok(ping) = serde_json::from_value::<PingResult>(resp.result.unwrap_or(Value::Null))
+        else {
+            return Ok(false);
+        };
+        if ping.protocol != PROTOCOL_VERSION {
+            return Ok(false);
+        }
+        Ok(ping
+            .app
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(expected_app)))
+    }
+
+    /// Connects a new [`IpcClient`], revalidating the target app via `ping` when `--app`
+    /// is configured and propagating rediscovery errors instead of falling back to a stale path.
+    fn connect_client(&mut self, deadline: Option<Instant>) -> Result<IpcClient, io::Error> {
+        let connect_once = |path: &Path, timeout: Duration, dl: Option<Instant>| match dl {
+            Some(d) => IpcClient::connect_until(path, d),
+            None => IpcClient::connect(path, timeout),
+        };
+
+        let Some((app, dir)) = self.config.app_selector.clone() else {
+            return connect_once(&self.config.socket_path, self.config.timeout, deadline);
+        };
+
+        // Fast path: cached path still connects AND `ping` confirms it is the same app.
+        if let Ok(mut client) =
+            connect_once(&self.config.socket_path, self.config.timeout, deadline)
+            && Self::verify_connected_app(&mut client, &app, deadline).unwrap_or(false)
+        {
+            return Ok(client);
+        }
+
+        // Rediscover strictly within deadline and propagate no-match / ambiguity errors.
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "IPC app rediscovery exceeded deadline",
+            ));
+        }
+        let updated = resolve_socket_path_bounded(None, Some(&app), &dir, deadline)
+            .map_err(|msg| io::Error::new(io::ErrorKind::NotFound, msg))?;
+        self.config.socket_path = updated;
+
+        let mut fresh = connect_once(&self.config.socket_path, self.config.timeout, deadline)?;
+        let matches = Self::verify_connected_app(&mut fresh, &app, deadline)?;
+        if !matches {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Socket `{}` did not identify as app `{app}`",
+                    self.config.socket_path.display()
+                ),
+            ));
+        }
+        Ok(fresh)
     }
 
     /// Sends one `nsh-agent/0.3` request to the Unix domain socket, transparently
@@ -353,26 +418,12 @@ impl McpBridge {
 
         let had_existing = self.client.is_some();
         if self.client.is_none() {
-            let client = match IpcClient::connect(&self.config.socket_path, self.config.timeout) {
-                Ok(c) => c,
-                Err(_) if self.config.app_selector.is_some() => {
-                    self.refresh_socket_path_if_app_selected(None);
-                    IpcClient::connect(&self.config.socket_path, self.config.timeout).map_err(
-                        |err| {
-                            format!(
-                                "Failed to connect to NSH agent socket `{}`: {err}",
-                                self.config.socket_path.display()
-                            )
-                        },
-                    )?
-                }
-                Err(err) => {
-                    return Err(format!(
-                        "Failed to connect to NSH agent socket `{}`: {err}",
-                        self.config.socket_path.display()
-                    ));
-                }
-            };
+            let client = self.connect_client(None).map_err(|err| {
+                format!(
+                    "Failed to connect to NSH agent socket `{}`: {err}",
+                    self.config.socket_path.display()
+                )
+            })?;
             self.client = Some(client);
         }
 
@@ -384,9 +435,8 @@ impl McpBridge {
         let resp = match first_attempt {
             Ok(r) => r,
             Err(first_err) if had_existing => {
-                // Drop stale socket handle and refresh path for subsequent calls.
+                // Drop stale socket handle.
                 self.client = None;
-                self.refresh_socket_path_if_app_selected(None);
                 // Never replay an in-flight `act` mutation on reconnect: the original
                 // process may have executed it and a new PID may assign different refs.
                 if method == "act" {
@@ -394,8 +444,7 @@ impl McpBridge {
                         "Lost IPC connection during in-flight `act` ({first_err}); refusing to replay mutation automatically — inspect state via `nsh_snapshot` before retrying"
                     ));
                 }
-                let mut fresh = IpcClient::connect(&self.config.socket_path, self.config.timeout)
-                    .map_err(|conn_err| {
+                let mut fresh = self.connect_client(None).map_err(|conn_err| {
                     format!(
                         "Lost IPC connection ({first_err}) and failed to reconnect to `{}`: {conn_err}",
                         self.config.socket_path.display()
@@ -525,40 +574,9 @@ impl McpBridge {
         };
 
         // Use a dedicated IPC connection bounded strictly by the wait deadline
-        // (including socket connect) so slow/saturated servers cannot exceed `timeoutMs`.
-        let mut wait_client = match IpcClient::connect_until(&self.config.socket_path, deadline) {
+        // (including socket connect + app validation) so slow/saturated servers cannot exceed `timeoutMs`.
+        let mut wait_client = match self.connect_client(Some(deadline)) {
             Ok(client) => client,
-            Err(_) if self.config.app_selector.is_some() => {
-                self.refresh_socket_path_if_app_selected(Some(deadline));
-                if Instant::now() >= deadline {
-                    return Ok(json!({
-                        "matched": false,
-                        "timedOut": true,
-                        "changes": []
-                    }));
-                }
-                match IpcClient::connect_until(&self.config.socket_path, deadline) {
-                    Ok(client) => client,
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        return Ok(json!({
-                            "matched": false,
-                            "timedOut": true,
-                            "changes": []
-                        }));
-                    }
-                    Err(err) => {
-                        return Err(format!(
-                            "Failed to connect to NSH agent socket `{}`: {err}",
-                            self.config.socket_path.display()
-                        ));
-                    }
-                }
-            }
             Err(err)
                 if matches!(
                     err.kind(),

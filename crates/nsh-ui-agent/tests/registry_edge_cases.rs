@@ -1368,6 +1368,7 @@ fn act_batch_captures_cascading_changes_redacts_secrets_and_filters_hidden() {
     let sib_w = Arc::clone(&sibling_enabled);
     let sec_w = Arc::clone(&secret_key);
     let hid_w = Arc::clone(&hidden_flag);
+    let reg_cascade = registry.clone();
 
     let _g1 = registry.register(
         ComponentDescriptor::new("select")
@@ -1382,10 +1383,36 @@ fn act_batch_captures_cascading_changes_redacts_secrets_and_filters_hidden() {
             .action("setValue", move |args| {
                 let next = args[0].as_str().unwrap().to_string();
                 *p_w.lock().unwrap() = next.clone();
-                // Cascading side effects on sibling, secret, and hidden controls!
-                *sib_w.lock().unwrap() = next == "enterprise";
-                *sec_w.lock().unwrap() = "new-top-secret".to_string();
+                // Causally attributed cascading side effects on sibling, secret, and hidden controls.
+                let next_sso = next == "enterprise";
+                let prev_sso = std::mem::replace(&mut *sib_w.lock().unwrap(), next_sso);
+                reg_cascade.emit_change(
+                    "sso",
+                    "checked",
+                    json!(next_sso),
+                    json!(prev_sso),
+                    "cascade",
+                    ChangeSource::Agent,
+                );
+                let prev_sec =
+                    std::mem::replace(&mut *sec_w.lock().unwrap(), "new-top-secret".to_string());
+                reg_cascade.emit_change(
+                    "token",
+                    "value",
+                    json!("new-top-secret"),
+                    json!(prev_sec),
+                    "cascade",
+                    ChangeSource::Agent,
+                );
                 *hid_w.lock().unwrap() = true;
+                reg_cascade.emit_change(
+                    "internal",
+                    "checked",
+                    json!(true),
+                    json!(false),
+                    "cascade",
+                    ChangeSource::Agent,
+                );
                 ActionOutcome::Ok
             }),
     );
@@ -1699,12 +1726,21 @@ fn host_approval_rejects_post_reveal_live_action_drift_and_per_step_auto_observe
                 ActionOutcome::Ok
             }),
     );
+    let reg_reset = registry.clone();
     let _g_reset = registry.register(
         ComponentDescriptor::new("button")
             .id("multi.reset")
             .label("Reset Flag")
             .action("press", move |_| {
-                *fw2.lock().unwrap() = false;
+                let prev = std::mem::replace(&mut *fw2.lock().unwrap(), false);
+                reg_reset.emit_change(
+                    "multi.flag",
+                    "checked",
+                    json!(false),
+                    json!(prev),
+                    "cascade",
+                    ChangeSource::Agent,
+                );
                 ActionOutcome::Ok
             }),
     );
@@ -1759,31 +1795,26 @@ fn host_approval_rejects_post_reveal_live_action_drift_and_per_step_auto_observe
     assert_eq!(cross[0].error, Some(AgentErrorCode::ConfirmationDenied));
     assert_eq!(*b_presses.lock().unwrap(), 0);
 
-    // Non-auto_observe sibling state change is still captured in ActResult.changes.
+    // Non-auto_observe target state change is still captured in ActResult.changes.
     let sib_val = Arc::new(Mutex::new("v0".to_string()));
     let sv_r = Arc::clone(&sib_val);
     let sv_w = Arc::clone(&sib_val);
     let _g_no_auto = reg_a.register(
-        ComponentDescriptor::new("status")
+        ComponentDescriptor::new("input")
             .id("non.auto")
             .label("Non Auto")
             .state_fn(move || {
                 let mut m = BTreeMap::new();
                 m.insert("value".to_string(), json!(sv_r.lock().unwrap().clone()));
                 m
-            }),
-    );
-    let _g_drv = reg_a.register(
-        ComponentDescriptor::new("button")
-            .id("non.auto.drv")
-            .label("Drive Non Auto")
-            .action("press", move |_| {
-                *sv_w.lock().unwrap() = "v1".to_string();
+            })
+            .action("setValue", move |args| {
+                *sv_w.lock().unwrap() = args[0].as_str().unwrap().to_string();
                 ActionOutcome::Ok
             }),
     );
     let b_no_auto = reg_a.act_batch(
-        &[AgentStep::new("non.auto.drv", "press")],
+        &[AgentStep::new("non.auto", "setValue").with_arg(json!("v1"))],
         ActOptions::default(),
     );
     assert!(b_no_auto.ok);

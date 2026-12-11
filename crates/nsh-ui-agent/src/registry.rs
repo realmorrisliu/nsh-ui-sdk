@@ -703,14 +703,6 @@ impl EntryAction {
     }
 }
 
-struct VisibleInvokeSnapshot {
-    entry: Arc<LiveEntry>,
-    raw: BTreeMap<String, Value>,
-    was_secret: bool,
-    comp: AgentComponent,
-    before_seq: u64,
-}
-
 struct LiveEntry {
     token: u64,
     r#ref: String,
@@ -2715,7 +2707,7 @@ impl AgentRegistry {
         };
 
         let exec_source = options.source.unwrap_or(ChangeSource::Agent);
-        let invoke_visible_before = self.snapshot_visible_before_invoke();
+        let secret_refs_before = self.snapshot_secret_refs();
         let invoke_change_start = ACTIVE_BATCH_CHANGES
             .with(|slot| slot.borrow().as_ref().map(|c| c.changes.len()).unwrap_or(0));
         let ctx = ActionContext {
@@ -2726,19 +2718,27 @@ impl AgentRegistry {
         let outcome = {
             let _cap = CaptureScopeGuard::enter(self.instance_id());
             let out = with_source(exec_source, || handler.invoke(&ctx, &final_args));
-            // Always scrub pre/post secret events (even when handler returns Canceled/Error).
-            // Synthesize sibling diffs immediately (and primary target diff for Pending);
-            // for Ok, Stage 8 emits the primary target's final post-settle state so settle
-            // normalizers publish the settled value rather than a stale intermediate value.
-            let emit_diffs = matches!(out, ActionOutcome::Ok | ActionOutcome::Pending);
-            let skip_primary = matches!(out, ActionOutcome::Ok);
-            self.finalize_invoke_changes(
-                invoke_visible_before,
-                invoke_change_start,
-                exec_source,
-                emit_diffs,
-                if skip_primary { Some(&entry.id) } else { None },
-            );
+            // Always scrub pre/post secret events (even on Canceled/Error).
+            // For Pending, capture only the invoked target's synchronous updates (never
+            // scraping unrelated siblings that could be mutated concurrently by other threads);
+            // for Ok, Stage 8 captures the target's final settled state.
+            self.scrub_captured_secret_events(&secret_refs_before, invoke_change_start);
+            if matches!(out, ActionOutcome::Pending) && !is_hidden(&entry) {
+                let was_secret = is_secret(&entry, &before_state);
+                let after_raw = read_raw_state(&entry);
+                let secret_event = was_secret || is_secret(&entry, &after_raw);
+                let after_comp = serialize_entry(&entry);
+                self.append_diff_into_batch(
+                    &entry,
+                    &before_state,
+                    &before_comp,
+                    &after_raw,
+                    &after_comp,
+                    secret_event,
+                    invoke_change_start,
+                    exec_source,
+                );
+            }
             out
         };
 
@@ -2933,20 +2933,13 @@ impl AgentRegistry {
                 };
                 let exec_source = options.source.unwrap_or(ChangeSource::Agent);
                 let rev_before_comp = serialize_entry(&revealer);
-                let reveal_before = self.snapshot_visible_before_invoke();
+                let rev_secret_refs_before = self.snapshot_secret_refs();
                 let reveal_change_start = ACTIVE_BATCH_CHANGES
                     .with(|slot| slot.borrow().as_ref().map(|c| c.changes.len()).unwrap_or(0));
                 let outcome = {
                     let _cap = CaptureScopeGuard::enter(self.instance_id());
                     let out = with_source(exec_source, || handler.invoke(&ctx, &resolved.args));
-                    let emit_diffs = matches!(out, ActionOutcome::Ok);
-                    self.finalize_invoke_changes(
-                        reveal_before,
-                        reveal_change_start,
-                        exec_source,
-                        emit_diffs,
-                        Some(&revealer.id),
-                    );
+                    self.scrub_captured_secret_events(&rev_secret_refs_before, reveal_change_start);
                     out
                 };
                 if !matches!(outcome, ActionOutcome::Ok) {
@@ -2982,121 +2975,57 @@ impl AgentRegistry {
         true
     }
 
-    fn snapshot_visible_before_invoke(&self) -> Vec<VisibleInvokeSnapshot> {
-        let entries_with_seq = {
+    fn snapshot_secret_refs(&self) -> HashSet<String> {
+        let live_entries = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner
-                .snapshot_live_entries()
-                .into_iter()
-                .map(|e| {
-                    let seq = inner.last_change_by_id.get(&e.id).copied().unwrap_or(0);
-                    (e, seq)
-                })
-                .collect::<Vec<_>>()
+            inner.snapshot_live_entries()
         };
-        entries_with_seq
+        live_entries
             .into_iter()
-            .filter(|(e, _)| !is_hidden(e))
-            .map(|(e, seq)| {
+            .filter(|e| !is_hidden(e))
+            .filter_map(|e| {
                 let raw = read_raw_state(&e);
-                let was_secret = is_secret(&e, &raw);
-                let comp = serialize_entry(&e);
-                VisibleInvokeSnapshot {
-                    entry: e,
-                    raw,
-                    was_secret,
-                    comp,
-                    before_seq: seq,
+                if is_secret(&e, &raw) {
+                    Some(e.r#ref.clone())
+                } else {
+                    None
                 }
             })
             .collect()
     }
 
-    fn finalize_invoke_changes(
+    fn scrub_captured_secret_events(
         &self,
-        visible_before: Vec<VisibleInvokeSnapshot>,
+        secret_refs_before: &HashSet<String>,
         change_start: usize,
-        exec_source: ChangeSource,
-        emit_diffs: bool,
-        defer_primary_id: Option<&str>,
     ) {
-        for snap in visible_before {
-            let VisibleInvokeSnapshot {
-                entry,
-                raw: before_raw,
-                was_secret,
-                comp: before_comp,
-                before_seq,
-            } = snap;
-            let still_live = {
-                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                inner
-                    .entries_by_id
-                    .get(&entry.id)
-                    .is_some_and(|cur| cur.token == entry.token)
-            };
-            if !still_live || is_hidden(&entry) {
-                // Even if the control unmounted or became hidden mid-step, scrub any
-                // already-captured event if it was secret prior to invocation.
-                if was_secret {
-                    ACTIVE_BATCH_CHANGES.with(|slot| {
-                        let mut guard = slot.borrow_mut();
-                        if let Some(col) = guard.as_mut() {
-                            for ev in &mut col.changes[change_start..] {
-                                if ev.r#ref == before_comp.r#ref {
-                                    ev.value = Value::String(REDACTED.to_string());
-                                    ev.previous = Value::String(REDACTED.to_string());
-                                }
-                            }
-                        }
-                    });
+        let live_entries = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.snapshot_live_entries()
+        };
+        let mut secret_refs = secret_refs_before.clone();
+        for e in live_entries {
+            if !is_hidden(&e) {
+                let raw = read_raw_state(&e);
+                if is_secret(&e, &raw) {
+                    secret_refs.insert(e.r#ref.clone());
                 }
-                continue;
-            }
-            let after_raw = read_raw_state(&entry);
-            let now_secret = is_secret(&entry, &after_raw);
-            let secret_event = was_secret || now_secret;
-            let is_deferred_primary = defer_primary_id == Some(entry.id.as_str());
-            if emit_diffs && !is_deferred_primary && entry.auto_observe {
-                self.emit_auto_observe_diff(
-                    &entry,
-                    &before_raw,
-                    before_seq,
-                    exec_source,
-                    secret_event,
-                );
-            }
-            let after_comp = serialize_entry(&entry);
-
-            // Always scrub both endpoints of already-captured events if secret before or after
-            // (even when the action returned Canceled or Error).
-            if secret_event {
-                ACTIVE_BATCH_CHANGES.with(|slot| {
-                    let mut guard = slot.borrow_mut();
-                    if let Some(col) = guard.as_mut() {
-                        for ev in &mut col.changes[change_start..] {
-                            if ev.r#ref == after_comp.r#ref {
-                                ev.value = Value::String(REDACTED.to_string());
-                                ev.previous = Value::String(REDACTED.to_string());
-                            }
-                        }
-                    }
-                });
-            }
-
-            if emit_diffs && !is_deferred_primary {
-                self.append_diff_into_batch(
-                    &entry,
-                    &before_raw,
-                    &before_comp,
-                    &after_raw,
-                    &after_comp,
-                    secret_event,
-                    change_start,
-                    exec_source,
-                );
             }
         }
+        if secret_refs.is_empty() {
+            return;
+        }
+        ACTIVE_BATCH_CHANGES.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if let Some(col) = guard.as_mut() {
+                for ev in &mut col.changes[change_start..] {
+                    if secret_refs.contains(&ev.r#ref) {
+                        ev.value = Value::String(REDACTED.to_string());
+                        ev.previous = Value::String(REDACTED.to_string());
+                    }
+                }
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]

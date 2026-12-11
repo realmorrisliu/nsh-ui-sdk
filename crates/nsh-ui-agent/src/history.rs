@@ -259,11 +259,13 @@ impl AgentHistory {
             if broken_chain || current_val != expected_current {
                 conflicts += 1;
                 let restore_user_step =
-                    resolve_inverse_step(&ref_id, &key, current_val.clone(), comp);
+                    resolve_inverse_step(&self.registry, &ref_id, &key, current_val.clone(), comp);
                 protected_conflicts.push((ref_id, key, current_val, restore_user_step));
                 continue;
             }
-            let Some(step) = resolve_inverse_step(&ref_id, &key, prev.clone(), comp) else {
+            let Some(step) =
+                resolve_inverse_step(&self.registry, &ref_id, &key, prev.clone(), comp)
+            else {
                 skipped += 1;
                 continue;
             };
@@ -430,6 +432,7 @@ fn is_reversible_key(key: &str) -> bool {
 }
 
 fn resolve_inverse_step(
+    registry: &AgentRegistry,
     ref_id: &str,
     key: &str,
     prev: Value,
@@ -448,14 +451,28 @@ fn resolve_inverse_step(
                 }
             } else if prev.as_str() == Some("") {
                 // On collection controls with items (e.g. closed combobox/select), `""` may
-                // represent "no selection" rather than an actual item; only send `setValue("")`
-                // if there are no items or `""` is an enabled item, otherwise use `clearSelection`.
-                let empty_is_valid_value = comp.items.as_ref().is_none_or(|items| {
-                    items.is_empty()
-                        || items
-                            .iter()
-                            .any(|item| !item.is_disabled() && item.value.is_empty())
-                });
+                // represent "no selection" rather than an actual item; check the uncapped
+                // item list when the 25-item snapshot cap truncated `comp.items`.
+                let empty_is_valid_value = if comp.more.is_some() {
+                    let q = registry.query(&crate::types::AgentQueryOptions {
+                        within: Some(ref_id.to_string()),
+                        include_off_page: Some(true),
+                        ..Default::default()
+                    });
+                    q.items.as_ref().is_none_or(|items| {
+                        items.is_empty()
+                            || items
+                                .iter()
+                                .any(|item| !item.is_disabled() && item.value.is_empty())
+                    })
+                } else {
+                    comp.items.as_ref().is_none_or(|items| {
+                        items.is_empty()
+                            || items
+                                .iter()
+                                .any(|item| !item.is_disabled() && item.value.is_empty())
+                    })
+                };
                 if !empty_is_valid_value {
                     if has("clearSelection") {
                         Some(AgentStep::new(ref_id, "clearSelection"))

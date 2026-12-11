@@ -145,6 +145,8 @@ interface RegistryEntry {
   scope: AgentScopeMeta;
   instance?: PrimitiveInstance;
   external?: ExternalAgentTarget;
+  /** Monotonic write token tying settle reconciliation to the owning invocation (reclaimed on unmount). */
+  lastWriteToken: number;
 }
 
 interface ResolvedRevealLink {
@@ -778,14 +780,16 @@ export function captureScopeFor(
   return merged;
 }
 
+let nextWriteToken = 1;
+let activeInvokeWriteToken: number | undefined;
+
 function dispatchObservedChange(change: ObservedChange) {
-  // Bump per-ref invocation epoch on non-agent writes so an overlapping pointer/keyboard
-  // edit during an async settle window is never attributed to an in-flight agent batch.
-  if (change.source !== "agent") {
-    invocationEpochByRef.set(
-      change.ref,
-      (invocationEpochByRef.get(change.ref) ?? 0) + 1
-    );
+  // Stamp the entry's write token on every observed write (using the active invocation
+  // token during synchronous execution, or a fresh token for external/pointer/other-batch
+  // writes) so an older settling action never claims a write made by another actor.
+  const entry = entriesByRef.get(change.ref);
+  if (entry) {
+    entry.lastWriteToken = activeInvokeWriteToken ?? ++nextWriteToken;
   }
   for (const sub of [...observeSubscriptions]) {
     const opts = sub.options;
@@ -846,6 +850,7 @@ export function ensureRegistryInstalled() {
       component: instance.name,
       scope,
       instance,
+      lastWriteToken: 0,
     };
     entriesById.set(instance.id, entry);
     entriesByRef.set(ref, entry);
@@ -933,6 +938,7 @@ export function registerExternal(target: ExternalAgentTarget): () => void {
     component: target.component,
     scope,
     external: target,
+    lastWriteToken: 0,
   };
   if (explicitId) {
     const prev = entriesById.get(target.id);
@@ -1428,7 +1434,8 @@ function snapshotVisibleRedactedStates(): Map<string, VisibleInvokeSnapshot> {
 function finalizeTsxInvokeChanges(
   beforeVisibleStates: Map<string, VisibleInvokeSnapshot>,
   invokeChangeStart: number,
-  batchChanges: ObservedChange[]
+  batchChanges: ObservedChange[],
+  writeToken: number
 ): void {
   const afterVisibleStates = snapshotVisibleRedactedStates();
   // First scrub captured events for any ref that was secret BEFORE invocation,
@@ -1468,6 +1475,7 @@ function finalizeTsxInvokeChanges(
       ...Object.keys(before.state),
       ...Object.keys(after.state),
     ]);
+    let entryMutated = false;
     for (const key of keys) {
       if (RESERVED_COMPONENT_FIELDS.has(key)) continue;
       const rawPrev =
@@ -1485,6 +1493,7 @@ function finalizeTsxInvokeChanges(
       const serPrev = key in before.state ? before.state[key] : null;
       const serNext = key in after.state ? after.state[key] : null;
       if (sameValue(rawPrev, rawNext) && sameValue(serPrev, serNext)) continue;
+      entryMutated = true;
       const prevVal = secretEvent
         ? REDACTED
         : key in before.state
@@ -1514,6 +1523,9 @@ function finalizeTsxInvokeChanges(
           source: "agent",
         });
       }
+    }
+    if (entryMutated) {
+      after.entry.lastWriteToken = writeToken;
     }
   }
 }
@@ -1559,6 +1571,7 @@ async function expandRevealChain(
 
     if (!alreadyRevealed) {
       let ok = true;
+      const revealWriteToken = ++nextWriteToken;
       const revealBefore = batchChanges
         ? snapshotVisibleRedactedStates()
         : undefined;
@@ -1568,6 +1581,9 @@ async function expandRevealChain(
             batchChanges.push(ch);
           })
         : undefined;
+      const prevToken = activeInvokeWriteToken;
+      activeInvokeWriteToken = revealWriteToken;
+      revealer.lastWriteToken = revealWriteToken;
       try {
         withSource("agent", () => {
           try {
@@ -1586,10 +1602,16 @@ async function expandRevealChain(
           }
         });
       } finally {
+        activeInvokeWriteToken = prevToken;
         unsubReveal?.();
       }
       if (batchChanges && revealBefore) {
-        finalizeTsxInvokeChanges(revealBefore, revealChangeStart, batchChanges);
+        finalizeTsxInvokeChanges(
+          revealBefore,
+          revealChangeStart,
+          batchChanges,
+          revealWriteToken
+        );
       }
       if (!ok) return false;
       await settleTick();
@@ -1812,7 +1834,6 @@ interface HostApprovalRecord {
 // and process HMAC key (prevents cross-handle token replay).
 const sharedConsumedConfirmNonces = new Map<string, number>();
 const sharedHostApprovals = new Map<string, HostApprovalRecord>();
-const invocationEpochByRef = new Map<string, number>();
 
 function deepCloneActionRequest(req: AgentActionRequest): {
   cloned: AgentActionRequest;
@@ -2384,8 +2405,8 @@ export function createAgentRegistryApi(): Agent {
       ? snapshotVisibleRedactedStates()
       : undefined;
     const invokeChangeStart = batchChanges ? batchChanges.length : 0;
-    const myInvokeEpoch = (invocationEpochByRef.get(entry.ref) ?? 0) + 1;
-    invocationEpochByRef.set(entry.ref, myInvokeEpoch);
+    const myWriteToken = ++nextWriteToken;
+    entry.lastWriteToken = myWriteToken;
     const mutation = inferStateMutation(
       resolved.action,
       finalArgs,
@@ -2404,6 +2425,8 @@ export function createAgentRegistryApi(): Agent {
           batchChanges.push(ch);
         })
       : undefined;
+    const prevActiveToken = activeInvokeWriteToken;
+    activeInvokeWriteToken = myWriteToken;
     try {
       withSource("agent", () => {
         try {
@@ -2431,6 +2454,7 @@ export function createAgentRegistryApi(): Agent {
         }
       });
     } finally {
+      activeInvokeWriteToken = prevActiveToken;
       unsubInvoke?.();
     }
 
@@ -2440,7 +2464,8 @@ export function createAgentRegistryApi(): Agent {
       finalizeTsxInvokeChanges(
         beforeVisibleStates,
         invokeChangeStart,
-        batchChanges
+        batchChanges,
+        myWriteToken
       );
     }
 
@@ -2497,12 +2522,12 @@ export function createAgentRegistryApi(): Agent {
       }
 
       // Reconcile ONLY the target control's settled state if no overlapping invocation
-      // wrote this same control during our async settle window.
+      // or external/pointer write modified this control during our async settle window.
       if (
         ok &&
         batchChanges &&
         beforeVisibleStates &&
-        invocationEpochByRef.get(entry.ref) === myInvokeEpoch &&
+        entry.lastWriteToken === myWriteToken &&
         entriesById.get(entry.id) === entry
       ) {
         const beforeTarget = beforeVisibleStates.get(entry.ref);
