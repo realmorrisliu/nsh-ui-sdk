@@ -257,7 +257,7 @@ impl TabsParts {
         view.role(AccessibilityRole::Tablist)
             .test_id(tid)
             .accessibility_orientation(move || {
-                let _ = &test_id_guard;
+                test_id_guard.mark_mounted();
                 axis
             })
     }

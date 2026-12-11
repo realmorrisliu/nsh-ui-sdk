@@ -290,7 +290,9 @@ impl ComboboxParts {
             .element_ref(&trigger_ref)
             .accessibility_controls(Some(list_ref))
             .accessibility_state(move || {
-                let _ = &test_id_guard;
+                if let Some(ref g) = test_id_guard {
+                    g.mark_mounted();
+                }
                 AccessibilityState {
                     has_popup: true,
                     expanded: open_fn.as_ref().map(|f| f()),

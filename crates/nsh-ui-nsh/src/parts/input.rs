@@ -321,7 +321,9 @@ impl InputParts {
             .label(SharedString::from(self.label.clone()))
             .element_ref(&input_ref)
             .accessibility_state(move || {
-                let _ = &test_id_guard;
+                if let Some(ref g) = test_id_guard {
+                    g.mark_mounted();
+                }
                 AccessibilityState {
                     disabled: disabled_fn.as_ref().is_some_and(|f| f()),
                     ..Default::default()

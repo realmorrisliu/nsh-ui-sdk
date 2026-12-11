@@ -1851,23 +1851,31 @@ impl McpBridge {
                                         ));
                                     }
                                     if err_code == Some("not-found") {
-                                        resolved_runtime_ref = None;
-                                        continue;
-                                    }
-                                    match step_res
-                                        .and_then(|s| s.get("ref"))
-                                        .and_then(Value::as_str)
-                                        .filter(|r| is_runtime_ref(r))
-                                    {
-                                        Some(canon_ref) => {
-                                            resolved_runtime_ref = Some(canon_ref.to_string());
-                                            if change_data.r#ref != canon_ref {
-                                                continue;
-                                            }
-                                        }
-                                        None => {
+                                        // If this event came from the already-resolved ref and the
+                                        // control unmounted/closed right after emitting its final
+                                        // change, accept the event instead of discarding it.
+                                        if resolved_runtime_ref.as_deref()
+                                            != Some(change_data.r#ref.as_str())
+                                        {
                                             resolved_runtime_ref = None;
                                             continue;
+                                        }
+                                    } else {
+                                        match step_res
+                                            .and_then(|s| s.get("ref"))
+                                            .and_then(Value::as_str)
+                                            .filter(|r| is_runtime_ref(r))
+                                        {
+                                            Some(canon_ref) => {
+                                                resolved_runtime_ref = Some(canon_ref.to_string());
+                                                if change_data.r#ref != canon_ref {
+                                                    continue;
+                                                }
+                                            }
+                                            None => {
+                                                resolved_runtime_ref = None;
+                                                continue;
+                                            }
                                         }
                                     }
                                 }

@@ -297,7 +297,7 @@ impl SelectParts {
         view.role(AccessibilityRole::Radiogroup)
             .test_id(tid)
             .accessibility_orientation(move || {
-                let _ = &test_id_guard;
+                test_id_guard.mark_mounted();
                 axis
             })
     }

@@ -1566,8 +1566,21 @@ test("nsh-agent/0.3 fail-fast, expect, Section > Label + row + ambiguous, confir
   expect(
     silentBatch.changes?.some((c) => c.id === "silent-status" && c.key === "value" && c.value === "done")
   ).toBe(true);
+  const pendingCase = actV03Fixture.cases.find(
+    (c) => c.id === "status-pending-clears-true-to-false"
+  ) as {
+    expectedChangeKey: string;
+    expectedChangeValue: unknown;
+    expectedChangePrevious: unknown;
+  };
   expect(
-    silentBatch.changes?.some((c) => c.id === "silent-status" && c.key === "pending" && c.value === null)
+    silentBatch.changes?.some(
+      (c) =>
+        c.id === "silent-status" &&
+        c.key === pendingCase.expectedChangeKey &&
+        c.previous === pendingCase.expectedChangePrevious &&
+        c.value === pendingCase.expectedChangeValue
+    )
   ).toBe(true);
 
   // Unrelated pointer/background updates during a denied async `allow` MUST NOT leak into batch changes.

@@ -75,6 +75,13 @@
       "expectedChangeKey": "checked",
       "expectedChangeValue": false,
       "expectedChangePrevious": true
+    },
+    {
+      "id": "status-pending-clears-true-to-false",
+      "step": { "ref": "Finish Pending Task", "action": "press" },
+      "expectedChangeKey": "pending",
+      "expectedChangeValue": false,
+      "expectedChangePrevious": true
     }
   ]
 }

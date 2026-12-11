@@ -2020,14 +2020,22 @@ function finalizeTsxInvokeChanges(
           : key in after.state
             ? after.state[key]
             : null;
-      const serPrev =
-        key in before.state && before.state[key] !== undefined
-          ? before.state[key]
-          : null;
-      const serNext =
-        key in after.state && after.state[key] !== undefined
-          ? after.state[key]
-          : null;
+      const normalizeDiffEndpoint = (
+        k: string,
+        stateObj: Record<string, unknown>
+      ): unknown => {
+        if (k === "pending" || k === "disabled") {
+          return stateObj[k] === true;
+        }
+        if (k === "error") {
+          return typeof stateObj.error === "string" && stateObj.error.length > 0
+            ? stateObj.error
+            : null;
+        }
+        return k in stateObj && stateObj[k] !== undefined ? stateObj[k] : null;
+      };
+      const serPrev = normalizeDiffEndpoint(key, before.state);
+      const serNext = normalizeDiffEndpoint(key, after.state);
       const nextVal = secretEvent ? REDACTED : serNext;
       let lastReported: ObservedChange | undefined;
       for (let i = batchChanges.length - 1; i >= invokeChangeStart; i--) {
@@ -2164,14 +2172,24 @@ function reconcileSettledEntryChanges(
           : key in afterState
             ? afterState[key]
             : null;
-      const serPrev =
-        key in beforeTarget.state && beforeTarget.state[key] !== undefined
-          ? beforeTarget.state[key]
+      const normalizeDiffEndpoint = (
+        k: string,
+        stateObj: Record<string, unknown>
+      ): unknown => {
+        if (k === "pending" || k === "disabled") {
+          return stateObj[k] === true;
+        }
+        if (k === "error") {
+          return typeof stateObj.error === "string" && stateObj.error.length > 0
+            ? stateObj.error
+            : null;
+        }
+        return k in stateObj && stateObj[k] !== undefined
+          ? cloneStateValue(stateObj[k])
           : null;
-      const serNext =
-        key in afterState && afterState[key] !== undefined
-          ? cloneStateValue(afterState[key])
-          : null;
+      };
+      const serPrev = normalizeDiffEndpoint(key, beforeTarget.state);
+      const serNext = normalizeDiffEndpoint(key, afterState);
       const nextVal = secretEvent ? REDACTED : serNext;
       let lastReported: ObservedChange | undefined;
       for (let i = batchChanges.length - 1; i >= invokeChangeStart; i--) {

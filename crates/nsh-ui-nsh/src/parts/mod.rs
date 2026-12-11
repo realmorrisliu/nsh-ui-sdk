@@ -34,7 +34,7 @@ pub use switch::{SwitchParts, SwitchPartsConfig, use_switch_parts};
 pub use tabs::{TabsParts, TabsPartsConfig, use_tabs_parts};
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nsh_core::Checked;
@@ -150,35 +150,45 @@ pub(super) fn new_test_id_slot() -> TestIdBindingSlot {
 }
 
 /// Ref-counted RAII guard held inside a bound native element's reactive attribute closure
-/// so semantic `testId` publication tracks both the exact effective ID attached to the
-/// native view AND its exact mount/unmount lifetime (never advertising a dangling `testId`).
+/// so semantic `testId` publication activates ONLY once the view mounts (first reactive
+/// attribute evaluation by `nsh-core`) and withdraws automatically on unmount/drop — never
+/// advertising a dangling `testId` for prebuilt unmounted or unmounted views.
 pub(super) struct TestIdBindingGuard {
     slot: TestIdBindingSlot,
     token: u64,
+    test_id: String,
+    mounted: AtomicBool,
 }
 
 impl TestIdBindingGuard {
     pub(super) fn acquire(slot: &TestIdBindingSlot, test_id: &str) -> Self {
         let token = NEXT_TEST_ID_BINDING_TOKEN.fetch_add(1, Ordering::Relaxed);
-        let trimmed = test_id.trim();
-        if !trimmed.is_empty() {
-            slot.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((token, trimmed.to_string()));
-        }
         Self {
             slot: Arc::clone(slot),
             token,
+            test_id: test_id.trim().to_string(),
+            mounted: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn mark_mounted(&self) {
+        if !self.test_id.is_empty() && !self.mounted.swap(true, Ordering::Relaxed) {
+            self.slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((self.token, self.test_id.clone()));
         }
     }
 }
 
 impl Drop for TestIdBindingGuard {
     fn drop(&mut self) {
-        self.slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(t, _)| *t != self.token);
+        if self.mounted.load(Ordering::Relaxed) {
+            self.slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(t, _)| *t != self.token);
+        }
     }
 }
 

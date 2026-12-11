@@ -195,7 +195,9 @@ impl SwitchParts {
             .role(AccessibilityRole::Switch)
             .label(SharedString::from(self.label.clone()))
             .accessibility_state(move || {
-                let _ = &test_id_guard;
+                if let Some(ref g) = test_id_guard {
+                    g.mark_mounted();
+                }
                 AccessibilityState {
                     disabled: disabled_fn.as_ref().is_some_and(|f| f()),
                     checked: Some(if get_state() {

@@ -4225,15 +4225,34 @@ impl AgentRegistry {
                         .map(|t| serde_json::to_value(t).unwrap_or(Value::Null))
                         .unwrap_or_else(|| raw_next.clone());
                     (prev_text, next_text)
+                } else if key == "pending" || key == "disabled" {
+                    // Normalize omitted falsy boolean status keys consistently across Rust
+                    // and TSX so clearing `pending` / `disabled` always emits `true -> false`.
+                    (
+                        Value::Bool(before_comp.state.get(key) == Some(&Value::Bool(true))),
+                        Value::Bool(after_comp.state.get(key) == Some(&Value::Bool(true))),
+                    )
+                } else if key == "error" {
+                    // Normalize empty/absent `error` to `null` consistently across Rust and TSX.
+                    let norm_err = |v: Option<&Value>| match v {
+                        Some(Value::String(s)) if !s.is_empty() => Value::String(s.clone()),
+                        _ => Value::Null,
+                    };
+                    (
+                        norm_err(before_comp.state.get(key)),
+                        norm_err(after_comp.state.get(key)),
+                    )
                 } else {
                     (
                         before_comp.state.get(key).cloned().unwrap_or(Value::Null),
                         after_comp.state.get(key).cloned().unwrap_or(Value::Null),
                     )
                 };
+                let is_normalized_status =
+                    matches!(key.as_str(), "text" | "pending" | "disabled" | "error");
                 let next_val = if secret_event {
                     Value::String(REDACTED.to_string())
-                } else if key == "text" {
+                } else if is_normalized_status {
                     ser_next.clone()
                 } else {
                     after_comp
@@ -4284,13 +4303,19 @@ impl AgentRegistry {
                         });
                     }
                 } else {
-                    // Detect changes in EITHER raw state OR predicate-derived serialized fields (e.g. `disabled`).
-                    if raw_prev == raw_next && ser_prev == ser_next {
+                    // Detect changes in serialized normalized values (or raw state for
+                    // secret/non-normalized keys so secret transitions still emit redacted diffs).
+                    let unchanged = if is_normalized_status && !secret_event {
+                        ser_prev == ser_next
+                    } else {
+                        raw_prev == raw_next && ser_prev == ser_next
+                    };
+                    if unchanged {
                         continue;
                     }
                     let prev_val = if secret_event {
                         Value::String(REDACTED.to_string())
-                    } else if key == "text" {
+                    } else if is_normalized_status {
                         ser_prev
                     } else {
                         before_comp.state.get(key).cloned().unwrap_or(raw_prev)

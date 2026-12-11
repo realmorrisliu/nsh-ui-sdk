@@ -190,7 +190,9 @@ impl DialogParts {
             .label(label.into())
             .element_ref(&trigger_ref)
             .accessibility_state(move || {
-                let _ = &test_id_guard;
+                if let Some(ref g) = test_id_guard {
+                    g.mark_mounted();
+                }
                 AccessibilityState {
                     expanded: Some(open_sig.try_get().unwrap_or(false)),
                     has_popup: true,

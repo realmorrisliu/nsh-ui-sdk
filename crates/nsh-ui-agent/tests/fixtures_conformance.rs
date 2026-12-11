@@ -857,6 +857,35 @@ fn conformance_act_v03() {
                     batch.changes
                 );
             }
+            "status-pending-clears-true-to-false" => {
+                use std::sync::atomic::{AtomicBool, Ordering};
+                let pending_flag = Arc::new(AtomicBool::new(true));
+                let p_read = Arc::clone(&pending_flag);
+                let p_write = Arc::clone(&pending_flag);
+                let _pending_btn = registry.register(
+                    ComponentDescriptor::new("button")
+                        .id("pending-task-btn")
+                        .label("Finish Pending Task")
+                        .pending_fn(move || p_read.load(Ordering::SeqCst))
+                        .action("press", move |_| {
+                            p_write.store(false, Ordering::SeqCst);
+                            ActionOutcome::Ok
+                        })
+                        .auto_observe(true),
+                );
+                let step: AgentStep = serde_json::from_value(case["step"].clone()).unwrap();
+                let batch = registry.act_batch(&[step], nsh_ui_agent::ActOptions::default());
+                assert!(batch.ok);
+                assert!(
+                    batch.changes.iter().any(|ch| {
+                        ch.key == case["expectedChangeKey"].as_str().unwrap()
+                            && ch.value == case["expectedChangeValue"]
+                            && ch.previous == case["expectedChangePrevious"]
+                    }),
+                    "expected normalized pending true->false change, got {:?}",
+                    batch.changes
+                );
+            }
             other => panic!("unhandled act-v03 case: {other}"),
         }
     }

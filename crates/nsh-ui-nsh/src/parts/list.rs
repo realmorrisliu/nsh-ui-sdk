@@ -212,7 +212,7 @@ impl ListParts {
         view.role(AccessibilityRole::List)
             .test_id(tid)
             .accessibility_orientation(move || {
-                let _ = &test_id_guard;
+                test_id_guard.mark_mounted();
                 axis
             })
     }

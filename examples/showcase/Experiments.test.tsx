@@ -216,6 +216,24 @@ test("Experiment 2 (P1 Efficiency): actBatch.changes + pending/error eliminates 
 
     const changes = batch.changes ?? [];
     expect(changes.some((c) => c.id === "exp2-deploy" && c.value === true)).toBe(true);
+    expect(
+      changes.some(
+        (c) =>
+          c.id === "exp2-env" &&
+          c.key === "pending" &&
+          c.previous === true &&
+          c.value === false
+      )
+    ).toBe(true);
+    expect(
+      changes.some(
+        (c) =>
+          c.id === "exp2-env" &&
+          c.key === "error" &&
+          c.previous === "Awaiting production region check" &&
+          c.value === null
+      )
+    ).toBe(true);
     const secretEv = changes.find((c) => c.id === "exp2-secret");
     expect(secretEv?.value).toBe(REDACTED);
     expect(secretEv?.previous).toBe(REDACTED);
