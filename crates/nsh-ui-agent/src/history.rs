@@ -697,7 +697,9 @@ impl AgentHistory {
                 }
             };
 
-        let find_unrestored = |skipped_conflicts: &HashSet<usize>| -> (Vec<usize>, usize) {
+        let find_unrestored = |skipped_conflicts: &HashSet<usize>,
+                               clobbered_set: &HashSet<usize>|
+         -> (Vec<usize>, usize) {
             let after_snap = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
                 include_off_page: Some(true),
                 limit: Some(0),
@@ -735,8 +737,7 @@ impl AgentHistory {
                     .cloned()
                     .unwrap_or(Value::Null);
                 if &current != expected_prev {
-                    if restored_ok_indices.contains(&idx) && !clobbered_after_restore.contains(&idx)
-                    {
+                    if restored_ok_indices.contains(&idx) && !clobbered_set.contains(&idx) {
                         // Already restored, then changed silently outside any later inverse
                         // invocation (e.g. an independent settle hook edit) -> preserve it.
                         settle_conflicts += 1;
@@ -787,7 +788,7 @@ impl AgentHistory {
             };
 
         sync_protected_with_external(&mut protected_conflicts, &mut applied_ext_seq);
-        let (clobbered, _) = find_unrestored(&skipped_due_to_conflict);
+        let (clobbered, _) = find_unrestored(&skipped_due_to_conflict, &clobbered_after_restore);
         // Only repair planned keys that previously succeeded in restoring AND were
         // subsequently clobbered by a later inverse invocation (never overwriting independent
         // settle edits or re-running failed/canceled setters).
@@ -933,10 +934,11 @@ impl AgentHistory {
                 }
             }
         }
-        // Bounded multi-pass repair so if restoring protected sibling A cascades into
-        // untouched sibling B, a follow-up pass restores B too (each slot repaired at most once).
+        // Bounded multi-pass repair covering BOTH clobbered protected siblings AND
+        // previously-restored planned keys clobbered by a sibling repair (bounded by
+        // `max_repair_passes` to prevent cycling between mutually dependent setters).
         let mut repaired_conflict_indices: HashSet<usize> = HashSet::new();
-        let max_repair_passes = protected_conflicts.len().clamp(1, 8);
+        let max_repair_passes = (protected_conflicts.len() + planned.len()).clamp(1, 8);
         for _pass in 0..max_repair_passes {
             sync_protected_with_external(&mut protected_conflicts, &mut applied_ext_seq);
             let clobbered_conflicts: Vec<usize> =
@@ -944,9 +946,6 @@ impl AgentHistory {
                     .into_iter()
                     .filter(|idx| !repaired_conflict_indices.contains(idx))
                     .collect();
-            if clobbered_conflicts.is_empty() {
-                break;
-            }
             let mut made_progress = false;
             for c_idx in clobbered_conflicts {
                 // Re-sync observed external edits and re-read live value before each repair so a
@@ -994,6 +993,7 @@ impl AgentHistory {
                     for k_pair in sync_touched.keys() {
                         repair_cascades.insert(k_pair.clone());
                     }
+                    let mut promoted_during_repair: HashSet<(String, String)> = HashSet::new();
                     for k_pair in &repair_cascades {
                         if let Some((other_c_idx, _)) =
                             protected_conflicts
@@ -1042,6 +1042,7 @@ impl AgentHistory {
                                     expected_live.get(k_pair).cloned().unwrap_or(Value::Null);
                                 if live_before != expected_before {
                                     skipped_due_to_conflict.insert(planned_idx);
+                                    promoted_during_repair.insert(k_pair.clone());
                                     applied_ext_seq.insert(k_pair.clone(), pre_repair_ext_seq);
                                     let restore_step = resolve_inverse_step(
                                         &self.registry,
@@ -1056,6 +1057,8 @@ impl AgentHistory {
                                         live_before,
                                         restore_step,
                                     ));
+                                } else if restored_ok_indices.contains(&planned_idx) {
+                                    clobbered_after_restore.insert(planned_idx);
                                 }
                             }
                         }
@@ -1069,10 +1072,103 @@ impl AgentHistory {
                             .unwrap_or(Value::Null),
                     );
                     for ev in restore_res.changes {
-                        touched_by_undo_steps.insert((ev.r#ref, ev.key), ev.value);
+                        let ev_pair = (ev.r#ref, ev.key);
+                        touched_by_undo_steps.insert(ev_pair.clone(), ev.value.clone());
+                        if !promoted_during_repair.contains(&ev_pair) {
+                            expected_live.insert(ev_pair, ev.value);
+                        }
                     }
                     for (k_pair, sync_val) in sync_touched {
-                        touched_by_undo_steps.insert(k_pair, sync_val);
+                        touched_by_undo_steps.insert(k_pair.clone(), sync_val.clone());
+                        if !promoted_during_repair.contains(&k_pair) {
+                            expected_live.insert(k_pair, sync_val);
+                        }
+                    }
+                }
+            }
+            // Retry any previously-restored planned keys that a sibling repair just clobbered.
+            let (reclobbered_planned, _) =
+                find_unrestored(&skipped_due_to_conflict, &clobbered_after_restore);
+            for idx in reclobbered_planned {
+                if !restored_ok_indices.contains(&idx) || !clobbered_after_restore.contains(&idx) {
+                    continue;
+                }
+                let (ref_id, key, expected_prev, _) = &planned[idx];
+                let ext_touched = external_edited_during_undo
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .1
+                    .contains_key(&(ref_id.clone(), key.clone()));
+                if ext_touched {
+                    skipped_due_to_conflict.insert(idx);
+                    continue;
+                }
+                let snap_now = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
+                    include_off_page: Some(true),
+                    limit: Some(0),
+                    ..Default::default()
+                });
+                let Some(comp_now) = snap_now
+                    .iter()
+                    .find(|c| c.r#ref == *ref_id && c.off_page != Some(true))
+                else {
+                    continue;
+                };
+                let live_val = comp_now.state.get(key).cloned().unwrap_or(Value::Null);
+                let expected_val = expected_live
+                    .get(&(ref_id.clone(), key.clone()))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                if live_val != expected_val {
+                    skipped_due_to_conflict.insert(idx);
+                    continue;
+                }
+                let Some(step) = resolve_inverse_step(
+                    &self.registry,
+                    ref_id,
+                    key,
+                    expected_prev.clone(),
+                    comp_now,
+                ) else {
+                    continue;
+                };
+                made_progress = true;
+                let (retry_res, sync_touched) = run_single_undo_step(&step);
+                let after_retry = snapshot_all_live_values();
+                let target_pair = (ref_id.clone(), key.clone());
+                let after_target_val = after_retry
+                    .get(&target_pair)
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                expected_live.insert(target_pair.clone(), after_target_val.clone());
+                touched_by_undo_steps.insert(target_pair, after_target_val);
+                for ev in retry_res.changes {
+                    let ev_pair = (ev.r#ref, ev.key);
+                    if let Some((other_c_idx, _)) = protected_conflicts
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (r, k, _, _))| r == &ev_pair.0 && k == &ev_pair.1)
+                    {
+                        repaired_conflict_indices.remove(&other_c_idx);
+                    }
+                    touched_by_undo_steps.insert(ev_pair, ev.value);
+                }
+                for (k_pair, sync_val) in sync_touched {
+                    if let Some((other_c_idx, _)) = protected_conflicts
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (r, k, _, _))| r == &k_pair.0 && k == &k_pair.1)
+                    {
+                        repaired_conflict_indices.remove(&other_c_idx);
+                    }
+                    touched_by_undo_steps.insert(k_pair, sync_val);
+                }
+                if let Some(r) = retry_res.results.into_iter().next() {
+                    if let Some(&res_idx) = result_idx_by_planned.get(&idx) {
+                        results[res_idx] = r;
+                    } else {
+                        result_idx_by_planned.insert(idx, results.len());
+                        results.push(r);
                     }
                 }
             }
@@ -1082,7 +1178,8 @@ impl AgentHistory {
         }
 
         sync_protected_with_external(&mut protected_conflicts, &mut applied_ext_seq);
-        let (still_unrestored, settle_conflicts) = find_unrestored(&skipped_due_to_conflict);
+        let (still_unrestored, settle_conflicts) =
+            find_unrestored(&skipped_due_to_conflict, &clobbered_after_restore);
         let still_clobbered_conflicts =
             find_clobbered_conflicts(&protected_conflicts, &touched_by_undo_steps);
         conflicts += settle_conflicts + still_clobbered_conflicts.len();

@@ -3619,15 +3619,19 @@ impl AgentRegistry {
                 return;
             };
             let captured = &mut col.changes;
-            let mut keys: Vec<&String> = before_raw
+            let mut keys: Vec<String> = before_raw
                 .keys()
                 .chain(after_raw.keys())
                 .chain(before_comp.state.keys())
                 .chain(after_comp.state.keys())
+                .cloned()
                 .collect();
+            if before_comp.text.is_some() || after_comp.text.is_some() {
+                keys.push("text".to_string());
+            }
             keys.sort();
             keys.dedup();
-            for key in keys {
+            for key in &keys {
                 if is_reserved_component_field(key) && key != "text" {
                     continue;
                 }

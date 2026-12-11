@@ -2168,6 +2168,7 @@ async function expandRevealChain(
       if (!ok) return false;
       await settleTick();
       if (batchChanges && revealBefore) {
+        const reconciledRefs = new Set<string>([revealer.ref]);
         reconcileSettledEntryChanges(
           revealer,
           revealBefore,
@@ -2175,6 +2176,21 @@ async function expandRevealChain(
           revealChangeStart,
           batchChanges
         );
+        for (let i = revealChangeStart; i < batchChanges.length; i++) {
+          const sibRef = batchChanges[i].ref;
+          if (reconciledRefs.has(sibRef)) continue;
+          reconciledRefs.add(sibRef);
+          const sibEntry = entriesByRef.get(sibRef);
+          if (sibEntry) {
+            reconcileSettledEntryChanges(
+              sibEntry,
+              revealBefore,
+              revealWriteToken,
+              revealChangeStart,
+              batchChanges
+            );
+          }
+        }
         const revealSecrets = new Set<string>();
         for (const [ref, snap] of revealBefore) {
           if (snap.secret) revealSecrets.add(ref);
@@ -3219,14 +3235,16 @@ export function createAgentRegistryApi(): Agent {
         }
       }
 
-      // Reconcile ONLY the target control's settled state if no overlapping invocation
-      // or external/pointer write modified this control during our async settle window
-      // (including `did-not-take` so validation errors set during settle appear in `changes`).
+      // Reconcile the target control AND any siblings that emitted changes during this
+      // invocation (strictly gated by `lastWriteToken === myWriteToken` so unrelated later
+      // edits are never attributed to this batch, and including `did-not-take` so settled
+      // validation errors appear in `changes`).
       if (
         (ok || error === "did-not-take") &&
         batchChanges &&
         beforeVisibleStates
       ) {
+        const reconciledRefs = new Set<string>([entry.ref]);
         reconcileSettledEntryChanges(
           entry,
           beforeVisibleStates,
@@ -3234,6 +3252,21 @@ export function createAgentRegistryApi(): Agent {
           invokeChangeStart,
           batchChanges
         );
+        for (let i = invokeChangeStart; i < batchChanges.length; i++) {
+          const sibRef = batchChanges[i].ref;
+          if (reconciledRefs.has(sibRef)) continue;
+          reconciledRefs.add(sibRef);
+          const sibEntry = entriesByRef.get(sibRef);
+          if (sibEntry) {
+            reconcileSettledEntryChanges(
+              sibEntry,
+              beforeVisibleStates,
+              myWriteToken,
+              invokeChangeStart,
+              batchChanges
+            );
+          }
+        }
       }
     }
 
