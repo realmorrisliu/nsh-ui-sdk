@@ -109,6 +109,7 @@ impl DialogPartsConfig {
 #[derive(Clone)]
 pub struct DialogParts {
     id: String,
+    custom_test_id: Option<String>,
     handle: Option<AgentControlHandle>,
     open: Signal<bool>,
     on_set_open: Arc<dyn Fn(bool) + Send + Sync>,
@@ -117,10 +118,26 @@ pub struct DialogParts {
     trap_focus: bool,
     restore_focus: bool,
     close_on_backdrop: bool,
-    test_id_bindings: Arc<AtomicUsize>,
+    test_id_bindings: TestIdBindingSlot,
 }
 
 impl DialogParts {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Overrides the shared `test_id` used by [`Self::bind_trigger_with_test_id`]
+    /// (defaults to [`Self::id`]).
+    pub fn with_test_id(mut self, test_id: impl Into<String>) -> Self {
+        let tid = test_id.into();
+        self.custom_test_id = (!tid.trim().is_empty()).then_some(tid);
+        self
+    }
+
+    fn effective_test_id(&self) -> &str {
+        self.custom_test_id.as_deref().unwrap_or(&self.id)
+    }
+
     pub fn handle(&self) -> Option<&AgentControlHandle> {
         self.handle.as_ref()
     }
@@ -158,20 +175,18 @@ impl DialogParts {
         lazy_element_ref(&self.container_ref)
     }
 
-    /// Binds the trigger element that opens/toggles the dialog (`has_popup: true`, `expanded`).
-    pub fn bind_trigger<V: Accessible + Interactive>(
+    fn bind_trigger_inner<V: Accessible + Interactive>(
         &self,
         view: V,
         label: impl Into<SharedString>,
+        test_id_guard: Option<TestIdBindingGuard>,
     ) -> V {
-        let test_id_guard = TestIdBindingGuard::acquire(&self.test_id_bindings);
         let open_sig = self.open;
         let trigger_ref = self.trigger_ref();
         let this = self.clone();
         view.accessible(true)
             .role(AccessibilityRole::Button)
             .label(label.into())
-            .test_id(&self.id)
             .element_ref(&trigger_ref)
             .accessibility_state(move || {
                 let _ = &test_id_guard;
@@ -182,6 +197,29 @@ impl DialogParts {
                 }
             })
             .on_press(move || this.toggle())
+    }
+
+    /// Binds the trigger element that opens/toggles the dialog (`has_popup: true`, `expanded`)
+    /// without overwriting any `test_id` already set on `view`.
+    pub fn bind_trigger<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        label: impl Into<SharedString>,
+    ) -> V {
+        self.bind_trigger_inner(view, label, None)
+    }
+
+    /// Binds the dialog trigger element and attaches the shared `test_id` (defaulting to [`Self::id`])
+    /// to both the native element and the semantic snapshot for the element's mounted lifetime.
+    pub fn bind_trigger_with_test_id<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        label: impl Into<SharedString>,
+    ) -> V {
+        let tid = self.effective_test_id();
+        let guard = TestIdBindingGuard::acquire(&self.test_id_bindings, tid);
+        self.bind_trigger_inner(view, label, Some(guard))
+            .test_id(tid)
     }
 
     /// Binds a backdrop scrim view to dismiss the dialog when clicked (if `close_on_backdrop`).
@@ -228,7 +266,6 @@ impl DialogParts {
         view.accessible(true)
             .role(AccessibilityRole::Button)
             .label(label.into())
-            .test_id(&format!("{}.close", self.id))
             .on_press(move || this.close())
     }
 }
@@ -246,8 +283,8 @@ pub fn use_dialog_parts(config: DialogPartsConfig) -> DialogParts {
     let close_on_escape = config.close_on_escape;
     let close_on_backdrop = config.close_on_backdrop;
 
-    let test_id_bindings = Arc::new(AtomicUsize::new(0));
-    let test_id_fn_provider = test_id_provider(&test_id_bindings, config.id.clone());
+    let test_id_bindings = new_test_id_slot();
+    let test_id_fn_provider = test_id_provider(&test_id_bindings);
 
     let mount_layer = move || {
         let setter = Arc::clone(&on_set);
@@ -339,6 +376,7 @@ pub fn use_dialog_parts(config: DialogPartsConfig) -> DialogParts {
 
     let parts = DialogParts {
         id: config.id.clone(),
+        custom_test_id: None,
         handle,
         open: config.open,
         on_set_open: config.on_set_open,

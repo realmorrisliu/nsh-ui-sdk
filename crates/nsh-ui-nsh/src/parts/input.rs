@@ -195,6 +195,7 @@ impl InputPartsConfig {
 #[derive(Clone)]
 pub struct InputParts {
     id: String,
+    custom_test_id: Option<String>,
     handle: Option<AgentControlHandle>,
     state_key: String,
     secret: bool,
@@ -205,12 +206,24 @@ pub struct InputParts {
     on_before_set: Option<StringBeforeHook>,
     disabled_fn: Option<BoolPredicate>,
     input_ref: Arc<Mutex<Option<ElementRef>>>,
-    test_id_bindings: Arc<AtomicUsize>,
+    test_id_bindings: TestIdBindingSlot,
 }
 
 impl InputParts {
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Overrides the shared `test_id` used by [`Self::bind_input_with_test_id`]
+    /// and [`Self::bind_text_input_with_test_id`] (defaults to [`Self::id`]).
+    pub fn with_test_id(mut self, test_id: impl Into<String>) -> Self {
+        let tid = test_id.into();
+        self.custom_test_id = (!tid.trim().is_empty()).then_some(tid);
+        self
+    }
+
+    fn effective_test_id(&self) -> &str {
+        self.custom_test_id.as_deref().unwrap_or(&self.id)
     }
 
     pub fn handle(&self) -> Option<&AgentControlHandle> {
@@ -320,15 +333,28 @@ impl InputParts {
         self.bind_input_inner(view, None)
     }
 
-    /// Attaches accessibility role, label, stable `test_id`, disabled state, and `element_ref` to an interactive input view.
+    /// Attaches accessibility role, label, shared `test_id` (defaulting to [`Self::id`]), disabled state, and `element_ref` to an interactive input view.
     pub fn bind_input_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
-        let guard = TestIdBindingGuard::acquire(&self.test_id_bindings);
-        self.bind_input_inner(view, Some(guard)).test_id(&self.id)
+        let tid = self.effective_test_id();
+        let guard = TestIdBindingGuard::acquire(&self.test_id_bindings, tid);
+        self.bind_input_inner(view, Some(guard)).test_id(tid)
     }
 
-    /// Attaches accessibility metadata, stable `test_id`, plus `on_change` -> `set_value` (`ChangeSource::Pointer`)
-    /// directly onto an [`nsh_core::element::Input`].
+    /// Attaches accessibility metadata plus `on_change` -> `set_value` (`ChangeSource::Pointer`)
+    /// directly onto an [`nsh_core::element::Input`] without overwriting any `test_id` on `input`.
     pub fn bind_text_input(&self, input: nsh_core::element::Input) -> nsh_core::element::Input {
+        let this = self.clone();
+        self.bind_input(input).on_change(move |val: &str| {
+            let _ = this.set_value(val);
+        })
+    }
+
+    /// Attaches accessibility metadata, shared `test_id` (defaulting to [`Self::id`]), plus
+    /// `on_change` -> `set_value` (`ChangeSource::Pointer`) onto an [`nsh_core::element::Input`].
+    pub fn bind_text_input_with_test_id(
+        &self,
+        input: nsh_core::element::Input,
+    ) -> nsh_core::element::Input {
         let this = self.clone();
         self.bind_input_with_test_id(input)
             .on_change(move |val: &str| {
@@ -346,7 +372,6 @@ impl InputParts {
         view.accessible(true)
             .role(AccessibilityRole::Button)
             .label(label.into())
-            .test_id(&format!("{}.clear", self.id))
             .on_press(move || {
                 let _ = this.clear();
             })
@@ -376,12 +401,12 @@ pub fn use_input_parts(config: InputPartsConfig) -> InputParts {
     let label = config.label.clone();
     let secret = config.secret;
 
-    let test_id_bindings = Arc::new(AtomicUsize::new(0));
+    let test_id_bindings = new_test_id_slot();
 
     let handle = with_agent_scope(scope, || {
         let mut desc = ComponentDescriptor::new(config.component)
             .id(config.id)
-            .test_id_fn(test_id_provider(&test_id_bindings, part_id.clone()))
+            .test_id_fn(test_id_provider(&test_id_bindings))
             .label(config.label)
             .secret(secret)
             .auto_observe(true)
@@ -465,6 +490,7 @@ pub fn use_input_parts(config: InputPartsConfig) -> InputParts {
 
     let parts = InputParts {
         id: part_id.clone(),
+        custom_test_id: None,
         handle,
         state_key: key,
         secret,

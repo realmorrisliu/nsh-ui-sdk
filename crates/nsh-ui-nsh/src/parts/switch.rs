@@ -123,18 +123,31 @@ impl SwitchPartsConfig {
 #[derive(Clone)]
 pub struct SwitchParts {
     id: String,
+    custom_test_id: Option<String>,
     handle: Option<AgentControlHandle>,
     label: String,
     get: BoolGetter,
     on_set: BoolSetter,
     on_before_set: Option<BoolBeforeHook>,
     disabled_fn: Option<BoolPredicate>,
-    test_id_bindings: Arc<AtomicUsize>,
+    test_id_bindings: TestIdBindingSlot,
 }
 
 impl SwitchParts {
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Overrides the shared `test_id` used by [`Self::bind_with_test_id`]
+    /// (defaults to [`Self::id`]).
+    pub fn with_test_id(mut self, test_id: impl Into<String>) -> Self {
+        let tid = test_id.into();
+        self.custom_test_id = (!tid.trim().is_empty()).then_some(tid);
+        self
+    }
+
+    fn effective_test_id(&self) -> &str {
+        self.custom_test_id.as_deref().unwrap_or(&self.id)
     }
 
     pub fn handle(&self) -> Option<&AgentControlHandle> {
@@ -168,10 +181,11 @@ impl SwitchParts {
         self.set_checked(next)
     }
 
-    /// Binds a custom toggle view with `Switch` role, label, reactive `checked`/`disabled`
-    /// accessibility state, and `on_press` toggle.
-    pub fn bind<V: Accessible + Interactive>(&self, view: V) -> V {
-        let test_id_guard = TestIdBindingGuard::acquire(&self.test_id_bindings);
+    fn bind_inner<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        test_id_guard: Option<TestIdBindingGuard>,
+    ) -> V {
         let get_state = Arc::clone(&self.get);
         let disabled_fn = self.disabled_fn.clone();
         let this_press = self.clone();
@@ -179,7 +193,6 @@ impl SwitchParts {
         view.accessible(true)
             .role(AccessibilityRole::Switch)
             .label(SharedString::from(self.label.clone()))
-            .test_id(&self.id)
             .accessibility_state(move || {
                 let _ = &test_id_guard;
                 AccessibilityState {
@@ -195,6 +208,20 @@ impl SwitchParts {
             .on_press(move || {
                 let _ = this_press.toggle();
             })
+    }
+
+    /// Binds a custom toggle view with `Switch` role, label, reactive `checked`/`disabled`
+    /// accessibility state, and `on_press` toggle without overwriting any `test_id` on `view`.
+    pub fn bind<V: Accessible + Interactive>(&self, view: V) -> V {
+        self.bind_inner(view, None)
+    }
+
+    /// Binds a custom toggle view and attaches the shared `test_id` (defaulting to [`Self::id`])
+    /// to both the native element and the semantic snapshot for the element's mounted lifetime.
+    pub fn bind_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
+        let tid = self.effective_test_id();
+        let guard = TestIdBindingGuard::acquire(&self.test_id_bindings, tid);
+        self.bind_inner(view, Some(guard)).test_id(tid)
     }
 }
 
@@ -214,12 +241,12 @@ pub fn use_switch_parts(config: SwitchPartsConfig) -> SwitchParts {
     let disabled_ui = config.disabled_fn.clone();
     let label = config.label.clone();
 
-    let test_id_bindings = Arc::new(AtomicUsize::new(0));
+    let test_id_bindings = new_test_id_slot();
 
     let handle = with_agent_scope(scope, || {
         let mut desc = ComponentDescriptor::new("switch")
             .id(config.id)
-            .test_id_fn(test_id_provider(&test_id_bindings, part_id.clone()))
+            .test_id_fn(test_id_provider(&test_id_bindings))
             .label(config.label)
             .auto_observe(true)
             .controlled_keys(["checked"])
@@ -265,6 +292,7 @@ pub fn use_switch_parts(config: SwitchPartsConfig) -> SwitchParts {
 
     let parts = SwitchParts {
         id: part_id.clone(),
+        custom_test_id: None,
         handle,
         label,
         get: get_ui,

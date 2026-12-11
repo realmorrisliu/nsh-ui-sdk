@@ -151,16 +151,29 @@ impl ButtonPartsConfig {
 #[derive(Clone)]
 pub struct ButtonParts {
     id: String,
+    custom_test_id: Option<String>,
     handle: Option<AgentControlHandle>,
     label: String,
     on_press: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     disabled_fn: Option<BoolPredicate>,
-    test_id_bindings: Arc<AtomicUsize>,
+    test_id_bindings: TestIdBindingSlot,
 }
 
 impl ButtonParts {
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Overrides the shared `test_id` used by [`Self::bind_trigger_with_test_id`]
+    /// (defaults to [`Self::id`]).
+    pub fn with_test_id(mut self, test_id: impl Into<String>) -> Self {
+        let tid = test_id.into();
+        self.custom_test_id = (!tid.trim().is_empty()).then_some(tid);
+        self
+    }
+
+    fn effective_test_id(&self) -> &str {
+        self.custom_test_id.as_deref().unwrap_or(&self.id)
     }
 
     pub fn handle(&self) -> Option<&AgentControlHandle> {
@@ -181,14 +194,16 @@ impl ButtonParts {
     }
 
     /// Attaches `Button` role, label, disabled state, and `on_press` onto `view`.
-    pub fn bind_trigger<V: Accessible + Interactive>(&self, view: V) -> V {
-        let test_id_guard = TestIdBindingGuard::acquire(&self.test_id_bindings);
+    fn bind_trigger_inner<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        test_id_guard: Option<TestIdBindingGuard>,
+    ) -> V {
         let disabled_fn = self.disabled_fn.clone();
         let this = self.clone();
         view.accessible(true)
             .role(AccessibilityRole::Button)
             .label(SharedString::from(self.label.clone()))
-            .test_id(&self.id)
             .accessibility_state(move || {
                 let _ = &test_id_guard;
                 AccessibilityState {
@@ -199,6 +214,20 @@ impl ButtonParts {
             .on_press(move || {
                 let _ = this.press();
             })
+    }
+
+    /// Binds a button trigger view with `Button` role, label, disabled state, and `on_press`
+    /// without overwriting any `test_id` already set on `view`.
+    pub fn bind_trigger<V: Accessible + Interactive>(&self, view: V) -> V {
+        self.bind_trigger_inner(view, None)
+    }
+
+    /// Binds a button trigger view and attaches the shared `test_id` (defaulting to [`Self::id`])
+    /// to both the native element and the semantic snapshot for the element's mounted lifetime.
+    pub fn bind_trigger_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
+        let tid = self.effective_test_id();
+        let guard = TestIdBindingGuard::acquire(&self.test_id_bindings, tid);
+        self.bind_trigger_inner(view, Some(guard)).test_id(tid)
     }
 }
 
@@ -213,12 +242,12 @@ pub fn use_button_parts(config: ButtonPartsConfig) -> ButtonParts {
     let disabled_ui = config.disabled_fn.clone();
     let label = config.label.clone();
 
-    let test_id_bindings = Arc::new(AtomicUsize::new(0));
+    let test_id_bindings = new_test_id_slot();
 
     let handle = with_agent_scope(scope, || {
         let mut desc = ComponentDescriptor::new(config.component)
             .id(config.id)
-            .test_id_fn(test_id_provider(&test_id_bindings, part_id.clone()))
+            .test_id_fn(test_id_provider(&test_id_bindings))
             .label(config.label)
             .auto_observe(config.auto_observe);
 
@@ -262,6 +291,7 @@ pub fn use_button_parts(config: ButtonPartsConfig) -> ButtonParts {
 
     let parts = ButtonParts {
         id: part_id.clone(),
+        custom_test_id: None,
         handle,
         label,
         on_press: on_press_ui,

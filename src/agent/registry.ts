@@ -3336,78 +3336,81 @@ export function createAgentRegistryApi(): Agent {
     }
 
     if (ok) {
-      if (batchChanges) {
-        const settleEntry = {
-          collector: batchChanges,
-          writeToken: myWriteToken,
-        };
+      const settleEntry = batchChanges
+        ? { collector: batchChanges, writeToken: myWriteToken }
+        : undefined;
+      if (settleEntry) {
         activeSettleCollectors.push(settleEntry);
-        try {
-          await settleTick();
-        } finally {
+      }
+      try {
+        await settleTick();
+
+        // Post-action settle & key-specific verification (with bounded async patience).
+        if (mutation.verifiable && !mutation.isIdempotent) {
+          const checkTook = (): boolean => {
+            const stillMounted = entriesById.get(entry.id) === entry;
+            if (!stillMounted) return true;
+            const afterState = readRawState(entry);
+            const mutationKeyChanged = mutation.key
+              ? !sameSlotState(beforeState[mutation.key], afterState[mutation.key])
+              : !sameSlotState(beforeState, afterState);
+
+            if (entry.instance) {
+              const afterVersion = entry.instance.store.version();
+              const stateChanged = mutation.key
+                ? mutationKeyChanged
+                : afterVersion !== beforeVersion || mutationKeyChanged;
+              const isControlledKey = Boolean(
+                mutation.key &&
+                  entry.instance.controlledKeys.includes(mutation.key) &&
+                  (entry.instance.options() as Record<string, unknown>)[
+                    mutation.key
+                  ] !== undefined
+              );
+              const committed =
+                (lastCommitById.get(entry.id) ?? 0) !== beforeCommit;
+              return isControlledKey ? stateChanged : stateChanged || committed;
+            }
+
+            const extChanged =
+              (lastExternalChangeById.get(entry.id) ?? 0) !== beforeExtChange;
+            return mutationKeyChanged || extChanged;
+          };
+
+          let took = checkTook();
+          const MAX_ASYNC_SETTLE_POLLS = 4;
+          for (
+            let attempt = 0;
+            !took && attempt < MAX_ASYNC_SETTLE_POLLS;
+            attempt++
+          ) {
+            if (typeof setTimeout === "function") {
+              await new Promise<void>((resolve) => setTimeout(resolve, 4));
+            } else {
+              await Promise.resolve();
+            }
+            took = checkTook();
+          }
+
+          if (!took) {
+            ok = false;
+            error = "did-not-take";
+          }
+        }
+      } finally {
+        if (settleEntry) {
           const idx = activeSettleCollectors.lastIndexOf(settleEntry);
           if (idx >= 0) activeSettleCollectors.splice(idx, 1);
         }
-      } else {
-        await settleTick();
       }
 
-      // Re-scrub ALL captured refs after settle (e.g. if settle masked a sibling).
+      // Re-scrub ALL captured refs after settle + verification (e.g. if settle masked a sibling).
       if (batchChanges && beforeVisibleStates) {
         const preSecrets = new Set<string>();
         for (const [ref, snap] of beforeVisibleStates) {
           if (snap.secret) preSecrets.add(ref);
         }
         scrubTsxBatchSecrets(batchChanges, invokeChangeStart, preSecrets);
-      }
-
-      // Post-action settle & key-specific verification (with bounded async patience).
-      if (mutation.verifiable && !mutation.isIdempotent) {
-        const checkTook = (): boolean => {
-          const stillMounted = entriesById.get(entry.id) === entry;
-          if (!stillMounted) return true;
-          const afterState = readRawState(entry);
-          const mutationKeyChanged = mutation.key
-            ? !sameSlotState(beforeState[mutation.key], afterState[mutation.key])
-            : !sameSlotState(beforeState, afterState);
-
-          if (entry.instance) {
-            const afterVersion = entry.instance.store.version();
-            const stateChanged = mutation.key
-              ? mutationKeyChanged
-              : afterVersion !== beforeVersion || mutationKeyChanged;
-            const isControlledKey = Boolean(
-              mutation.key &&
-                entry.instance.controlledKeys.includes(mutation.key) &&
-                (entry.instance.options() as Record<string, unknown>)[
-                  mutation.key
-                ] !== undefined
-            );
-            const committed =
-              (lastCommitById.get(entry.id) ?? 0) !== beforeCommit;
-            return isControlledKey ? stateChanged : stateChanged || committed;
-          }
-
-          const extChanged =
-            (lastExternalChangeById.get(entry.id) ?? 0) !== beforeExtChange;
-          return mutationKeyChanged || extChanged;
-        };
-
-        let took = checkTook();
-        const MAX_ASYNC_SETTLE_POLLS = 4;
-        for (let attempt = 0; !took && attempt < MAX_ASYNC_SETTLE_POLLS; attempt++) {
-          if (typeof setTimeout === "function") {
-            await new Promise<void>((resolve) => setTimeout(resolve, 4));
-          } else {
-            await Promise.resolve();
-          }
-          took = checkTook();
-        }
-
-        if (!took) {
-          ok = false;
-          error = "did-not-take";
-        }
       }
 
       // Reconcile the target control AND any siblings that emitted changes during this

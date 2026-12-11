@@ -537,6 +537,34 @@ impl McpBridge {
         Ok((ping.pid, instance_id))
     }
 
+    /// Best-effort bounded identity probe used on fresh explicit-socket connections and
+    /// read-only reconnects. Reserves at least 75% of the remaining call deadline for the
+    /// requested RPC; returns `Err` on transport/timeout failure so the caller drops the
+    /// potentially desynchronized stream and reconnects cleanly without re-probing.
+    fn probe_server_instance_optional(
+        client: &mut IpcClient,
+        call_deadline: Instant,
+    ) -> io::Result<Option<(u32, String)>> {
+        let rem = call_deadline.saturating_duration_since(Instant::now());
+        let probe_budget = (rem / 4)
+            .min(Duration::from_millis(250))
+            .max(Duration::from_millis(1));
+        let probe_deadline = Instant::now() + probe_budget;
+        let ping_req = IpcRequest::new(IpcId::Number(0), "ping", json!({}));
+        let resp = client.send_until(&ping_req, probe_deadline)?;
+        if !resp.ok {
+            return Ok(None);
+        }
+        let Ok(ping) = serde_json::from_value::<PingResult>(resp.result.unwrap_or(Value::Null))
+        else {
+            return Ok(None);
+        };
+        if ping.protocol != PROTOCOL_VERSION {
+            return Ok(None);
+        }
+        Ok(ping.instance_id.map(|id| (ping.pid, id)))
+    }
+
     /// Validates that a freshly connected IPC client matches `expected_app`:
     /// - Rejects any incompatible protocol version.
     /// - When `ping.app` is present, requires case-insensitive equality (rejecting mismatches).
@@ -864,12 +892,31 @@ impl McpBridge {
                 )
             })?;
             // Reuse the `ping` already exchanged by `connect_client` (when `--app` or
-            // discovery verified the stream) instead of sending a redundant second `ping`,
-            // while always replacing `connected_instance` (including `None` on failure).
-            self.connected_instance = match pre_probed {
-                Some(inst) => inst,
-                None => Self::probe_server_instance(&mut client, deadline).ok(),
-            };
+            // discovery verified the stream); on explicit `--socket` paths, bound the
+            // optional `ping` probe so at least 75% of the call deadline remains for the
+            // requested RPC, and discard+reconnect on transport failure so a late `ping`
+            // reply can never desync stream framing.
+            match pre_probed {
+                Some(inst) => {
+                    self.connected_instance = inst;
+                }
+                None => match Self::probe_server_instance_optional(&mut client, deadline) {
+                    Ok(inst) => {
+                        self.connected_instance = inst;
+                    }
+                    Err(_) => {
+                        drop(client);
+                        self.connected_instance = None;
+                        client = IpcClient::connect_until(&self.config.socket_path, deadline)
+                            .map_err(|err| {
+                                format!(
+                                    "Failed to reconnect to NSH agent socket `{}` after identity probe failure: {err}",
+                                    self.config.socket_path.display()
+                                )
+                            })?;
+                    }
+                },
+            }
             self.client = Some(client);
         }
 
@@ -930,10 +977,28 @@ impl McpBridge {
                     }
                     self.connected_instance = Some(fresh_instance);
                 } else {
-                    self.connected_instance = match pre_probed {
-                        Some(inst) => inst,
-                        None => Self::probe_server_instance(&mut fresh, deadline).ok(),
-                    };
+                    match pre_probed {
+                        Some(inst) => {
+                            self.connected_instance = inst;
+                        }
+                        None => match Self::probe_server_instance_optional(&mut fresh, deadline) {
+                            Ok(inst) => {
+                                self.connected_instance = inst;
+                            }
+                            Err(_) => {
+                                drop(fresh);
+                                self.connected_instance = None;
+                                fresh =
+                                    IpcClient::connect_until(&self.config.socket_path, deadline)
+                                        .map_err(|conn_err| {
+                                            format!(
+                                                "Lost IPC connection ({first_err}) and failed to reconnect cleanly to `{}`: {conn_err}",
+                                                self.config.socket_path.display()
+                                            )
+                                        })?;
+                            }
+                        },
+                    }
                 }
                 let retry = fresh.send_until(&req, deadline).map_err(|retry_err| {
                     format!("IPC `{method}` failed after reconnect: {retry_err}")

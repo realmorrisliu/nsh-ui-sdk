@@ -4179,14 +4179,11 @@ fn read_label(entry: &LiveEntry) -> Option<String> {
 
 fn read_raw_state(entry: &LiveEntry) -> BTreeMap<String, Value> {
     let mut state = (entry.state)();
+    // Preserve raw status values (`pending: false`, `error: ""`/`null`) in `read_raw_state`
+    // so setter verification (e.g. idempotent `setPending(false)`) compares against the
+    // actual state; public snapshot normalization omits falsy/empty status keys in `serialize_entry`.
     if let Some(pf) = &entry.pending {
-        if pf() {
-            state.insert("pending".to_string(), Value::Bool(true));
-        } else {
-            state.remove("pending");
-        }
-    } else if state.get("pending") != Some(&Value::Bool(true)) {
-        state.remove("pending");
+        state.insert("pending".to_string(), Value::Bool(pf()));
     }
     if let Some(ef) = &entry.error {
         match ef() {
@@ -4194,11 +4191,9 @@ fn read_raw_state(entry: &LiveEntry) -> BTreeMap<String, Value> {
                 state.insert("error".to_string(), Value::String(msg));
             }
             _ => {
-                state.remove("error");
+                state.insert("error".to_string(), Value::Null);
             }
         }
-    } else if !matches!(state.get("error"), Some(Value::String(s)) if !s.is_empty()) {
-        state.remove("error");
     }
     state
 }
@@ -4288,6 +4283,14 @@ fn serialize_entry(entry: &LiveEntry) -> AgentComponent {
             continue;
         }
         if is_reserved_component_field(&k) {
+            continue;
+        }
+        // Normalize semantic status keys in public snapshot projection: omit falsy `pending`
+        // and empty/null `error` while keeping raw values intact in `read_raw_state`.
+        if k == "pending" && v != Value::Bool(true) {
+            continue;
+        }
+        if k == "error" && !matches!(&v, Value::String(s) if !s.is_empty()) {
             continue;
         }
         let val = if is_redacted_field(&k) {

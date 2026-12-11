@@ -193,6 +193,7 @@ impl ComboboxPartsConfig {
 #[derive(Clone)]
 pub struct ComboboxParts {
     id: String,
+    custom_test_id: Option<String>,
     handle: Option<AgentControlHandle>,
     roving: RovingFocus,
     orientation: RovingOrientation,
@@ -203,12 +204,24 @@ pub struct ComboboxParts {
     on_open_change: Option<BoolSetter>,
     trigger_ref: Arc<Mutex<Option<ElementRef>>>,
     list_ref: Arc<Mutex<Option<ElementRef>>>,
-    test_id_bindings: Arc<AtomicUsize>,
+    test_id_bindings: TestIdBindingSlot,
 }
 
 impl ComboboxParts {
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Overrides the shared `test_id` used by [`Self::bind_trigger_with_test_id`]
+    /// (defaults to [`Self::id`]).
+    pub fn with_test_id(mut self, test_id: impl Into<String>) -> Self {
+        let tid = test_id.into();
+        self.custom_test_id = (!tid.trim().is_empty()).then_some(tid);
+        self
+    }
+
+    fn effective_test_id(&self) -> &str {
+        self.custom_test_id.as_deref().unwrap_or(&self.id)
     }
 
     pub fn handle(&self) -> Option<&AgentControlHandle> {
@@ -261,8 +274,11 @@ impl ComboboxParts {
     }
 
     /// Binds the combobox trigger (`Combobox` role, `has_popup`, `expanded`, `controls`).
-    pub fn bind_trigger<V: Accessible + Interactive>(&self, view: V) -> V {
-        let test_id_guard = TestIdBindingGuard::acquire(&self.test_id_bindings);
+    fn bind_trigger_inner<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        test_id_guard: Option<TestIdBindingGuard>,
+    ) -> V {
         let open_fn = self.open_fn.clone();
         let trigger_ref = self.trigger_ref();
         let list_ref = self.list_ref();
@@ -270,7 +286,6 @@ impl ComboboxParts {
         view.accessible(true)
             .role(AccessibilityRole::Combobox)
             .label(SharedString::from(self.label.clone()))
-            .test_id(&self.id)
             .element_ref(&trigger_ref)
             .accessibility_controls(Some(list_ref))
             .accessibility_state(move || {
@@ -284,6 +299,19 @@ impl ComboboxParts {
             .on_press(move || {
                 let _ = this.toggle_open();
             })
+    }
+
+    /// Binds a combobox trigger view without overwriting any `test_id` already set on `view`.
+    pub fn bind_trigger<V: Accessible + Interactive>(&self, view: V) -> V {
+        self.bind_trigger_inner(view, None)
+    }
+
+    /// Binds a combobox trigger view and attaches the shared `test_id` (defaulting to [`Self::id`])
+    /// to both the native element and the semantic snapshot for the element's mounted lifetime.
+    pub fn bind_trigger_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
+        let tid = self.effective_test_id();
+        let guard = TestIdBindingGuard::acquire(&self.test_id_bindings, tid);
+        self.bind_trigger_inner(view, Some(guard)).test_id(tid)
     }
 
     /// Binds the listbox container (`Listbox` role, orientation, `list_ref`).
@@ -323,7 +351,6 @@ impl ComboboxParts {
             .accessible(true)
             .role(AccessibilityRole::Option)
             .label(label)
-            .test_id(&format!("{}.{key_press}", self.id))
             .accessibility_state(move || AccessibilityState {
                 selected: get_state().as_deref() == Some(&key_state),
                 ..Default::default()
@@ -357,7 +384,7 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
     let closed = config.closed;
     let label = config.label.clone();
 
-    let test_id_bindings = Arc::new(AtomicUsize::new(0));
+    let test_id_bindings = new_test_id_slot();
 
     let handle = with_agent_scope(scope, || {
         let mut controlled = vec!["value"];
@@ -370,7 +397,7 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
 
         let mut desc = ComponentDescriptor::new("combobox")
             .id(config.id)
-            .test_id_fn(test_id_provider(&test_id_bindings, part_id.clone()))
+            .test_id_fn(test_id_provider(&test_id_bindings))
             .label(config.label)
             .closed(closed)
             .reveals(config.reveals)
@@ -458,6 +485,7 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
 
     let parts = ComboboxParts {
         id: part_id.clone(),
+        custom_test_id: None,
         handle,
         roving,
         orientation: config.roving_options.orientation,

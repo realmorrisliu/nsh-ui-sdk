@@ -142,15 +142,28 @@ impl StatusPartsConfig {
 #[derive(Clone)]
 pub struct StatusParts {
     id: String,
+    custom_test_id: Option<String>,
     label: String,
     handle: Option<AgentControlHandle>,
     disabled_fn: Option<BoolPredicate>,
-    test_id_bindings: Arc<AtomicUsize>,
+    test_id_bindings: TestIdBindingSlot,
 }
 
 impl StatusParts {
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Overrides the shared `test_id` used by [`Self::bind_status_with_test_id`]
+    /// (defaults to [`Self::id`]).
+    pub fn with_test_id(mut self, test_id: impl Into<String>) -> Self {
+        let tid = test_id.into();
+        self.custom_test_id = (!tid.trim().is_empty()).then_some(tid);
+        self
+    }
+
+    fn effective_test_id(&self) -> &str {
+        self.custom_test_id.as_deref().unwrap_or(&self.id)
     }
 
     pub fn handle(&self) -> Option<&AgentControlHandle> {
@@ -180,10 +193,11 @@ impl StatusParts {
         self.bind_status_inner(view, None)
     }
 
-    /// Attaches `Summary` ARIA role, label, stable `test_id`, and disabled state onto an interactive summary container view.
+    /// Attaches `Summary` ARIA role, label, shared `test_id` (defaulting to [`Self::id`]), and disabled state onto an interactive summary container view.
     pub fn bind_status_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
-        let guard = TestIdBindingGuard::acquire(&self.test_id_bindings);
-        self.bind_status_inner(view, Some(guard)).test_id(&self.id)
+        let tid = self.effective_test_id();
+        let guard = TestIdBindingGuard::acquire(&self.test_id_bindings, tid);
+        self.bind_status_inner(view, Some(guard)).test_id(tid)
     }
 }
 
@@ -195,8 +209,8 @@ pub fn use_status_parts(config: StatusPartsConfig) -> StatusParts {
     let scope = scope_for(config.section.as_deref(), config.reveal_by.as_ref());
     let disabled_ui = config.disabled_fn.clone();
 
-    let test_id_bindings = Arc::new(AtomicUsize::new(0));
-    let test_id_fn_provider = test_id_provider(&test_id_bindings, part_id.clone());
+    let test_id_bindings = new_test_id_slot();
+    let test_id_fn_provider = test_id_provider(&test_id_bindings);
 
     let handle = with_agent_scope(scope, move || {
         let state_fn = Arc::clone(&config.state_fn);
@@ -234,6 +248,7 @@ pub fn use_status_parts(config: StatusPartsConfig) -> StatusParts {
 
     let parts = StatusParts {
         id: part_id.clone(),
+        custom_test_id: None,
         label,
         handle,
         disabled_fn: disabled_ui,

@@ -2676,7 +2676,7 @@ fn parts_expose_pending_and_error_state_keys_for_snapshot_and_expect() {
             );
             nsh_core::prelude::view()
                 .child(input.bind_input_with_test_id(nsh_core::prelude::view()))
-                .child(btn.bind_trigger(nsh_core::prelude::view()))
+                .child(btn.bind_trigger_with_test_id(nsh_core::prelude::view()))
                 .child(sel.bind_group_with_test_id(nsh_core::prelude::view()))
         });
         (root, (pending, error))

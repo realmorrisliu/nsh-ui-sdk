@@ -186,17 +186,30 @@ impl TabsPartsConfig {
 #[derive(Clone)]
 pub struct TabsParts {
     id: String,
+    custom_test_id: Option<String>,
     handle: Option<AgentControlHandle>,
     roving: RovingFocus,
     orientation: RovingOrientation,
     get: StringGetter,
     on_select: StringSetter,
-    test_id_bindings: Arc<AtomicUsize>,
+    test_id_bindings: TestIdBindingSlot,
 }
 
 impl TabsParts {
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Overrides the shared `test_id` used by [`Self::bind_list_with_test_id`]
+    /// (defaults to [`Self::id`]).
+    pub fn with_test_id(mut self, test_id: impl Into<String>) -> Self {
+        let tid = test_id.into();
+        self.custom_test_id = (!tid.trim().is_empty()).then_some(tid);
+        self
+    }
+
+    fn effective_test_id(&self) -> &str {
+        self.custom_test_id.as_deref().unwrap_or(&self.id)
     }
 
     pub fn handle(&self) -> Option<&AgentControlHandle> {
@@ -235,12 +248,13 @@ impl TabsParts {
             .accessibility_orientation(axis_for_orientation(self.orientation))
     }
 
-    /// Attaches tablist ARIA role, stable `test_id`, and orientation to an interactive tab group container.
+    /// Attaches tablist ARIA role, shared `test_id` (defaulting to [`Self::id`]), and orientation to an interactive tab group container.
     pub fn bind_list_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
-        let test_id_guard = TestIdBindingGuard::acquire(&self.test_id_bindings);
+        let tid = self.effective_test_id();
+        let test_id_guard = TestIdBindingGuard::acquire(&self.test_id_bindings, tid);
         let axis = axis_for_orientation(self.orientation);
         view.role(AccessibilityRole::Tablist)
-            .test_id(&self.id)
+            .test_id(tid)
             .accessibility_orientation(move || {
                 let _ = &test_id_guard;
                 axis
@@ -275,7 +289,6 @@ impl TabsParts {
             .accessible(true)
             .role(AccessibilityRole::Tab)
             .label(label)
-            .test_id(&format!("{}.{key_press}", self.id))
             .accessibility_state(move || AccessibilityState {
                 selected: get_state() == key_state,
                 ..Default::default()
@@ -302,12 +315,12 @@ pub fn use_tabs_parts(config: TabsPartsConfig) -> TabsParts {
     let extra_state = config.extra_state_fn.clone();
     let closed = config.closed;
 
-    let test_id_bindings = Arc::new(AtomicUsize::new(0));
+    let test_id_bindings = new_test_id_slot();
 
     let handle = with_agent_scope(scope.clone(), || {
         let mut desc = ComponentDescriptor::new("tabs")
             .id(config.id)
-            .test_id_fn(test_id_provider(&test_id_bindings, part_id.clone()))
+            .test_id_fn(test_id_provider(&test_id_bindings))
             .label(config.label)
             .closed(closed)
             .reveals(config.reveals)
@@ -362,6 +375,7 @@ pub fn use_tabs_parts(config: TabsPartsConfig) -> TabsParts {
 
     let parts = TabsParts {
         id: part_id.clone(),
+        custom_test_id: None,
         handle,
         roving,
         orientation: config.roving_options.orientation,
