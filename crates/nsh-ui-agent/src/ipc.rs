@@ -879,10 +879,11 @@ pub fn discover_sockets(probe_timeout: Duration) -> Vec<DiscoveredSocket> {
 }
 
 /// Ensures an [`ActResult`] fits within the `nsh-agent/0.3` default [`MAX_LINE_BYTES`] (1 MiB)
-/// frame limit (leaving headroom for the [`IpcResponse`] envelope) in linear O(N) time by
-/// keeping the longest prefix of `changes` that fits, setting `changes_truncated = Some(true)`
-/// when trimmed, and stripping bulky per-step `state` snapshots if `results` alone would still
-/// exceed the limit (preserving compatibility with existing 1 MiB `IpcClient` / MCP bridges).
+/// frame limit (leaving headroom for the [`IpcResponse`] envelope) in linear O(N) time by:
+/// 1. Keeping the longest prefix of `changes` that fits (setting `changes_truncated = Some(true)`).
+/// 2. Stripping bulky per-step `state` snapshots if `results` alone exceed the cap.
+/// 3. Stripping per-step `detail` text and trimming `appeared` if still oversized.
+/// 4. Keeping the longest prefix of `results` that fits so the response line NEVER exceeds 1 MiB.
 pub fn fit_act_result_to_ipc_frame(mut act_result: ActResult) -> ActResult {
     const MAX_ACT_PAYLOAD_BYTES: usize = MAX_LINE_BYTES - 1024;
     if serde_json::to_vec(&act_result)
@@ -907,6 +908,40 @@ pub fn fit_act_result_to_ipc_frame(mut act_result: ActResult) -> ActResult {
         base_len = serde_json::to_vec(&act_result)
             .map(|b| b.len())
             .unwrap_or(MAX_ACT_PAYLOAD_BYTES);
+    }
+    // If STILL oversized (e.g. massive `continueOnError` batch with many approval prompts),
+    // strip verbose `detail` strings and `appeared` refs while preserving step outcomes.
+    if base_len > MAX_ACT_PAYLOAD_BYTES {
+        for step in &mut act_result.results {
+            step.detail = None;
+        }
+        act_result.appeared.clear();
+        base_len = serde_json::to_vec(&act_result)
+            .map(|b| b.len())
+            .unwrap_or(MAX_ACT_PAYLOAD_BYTES);
+    }
+    // Final guarantee: if `results` alone STILL exceeds the 1 MiB cap, retain the longest
+    // prefix of `results` that fits inside `MAX_ACT_PAYLOAD_BYTES` so 1 MiB clients can
+    // always parse the response instead of rejecting/replaying the batch.
+    if base_len > MAX_ACT_PAYLOAD_BYTES {
+        let all_results = std::mem::take(&mut act_result.results);
+        let empty_len = serde_json::to_vec(&act_result)
+            .map(|b| b.len())
+            .unwrap_or(MAX_ACT_PAYLOAD_BYTES);
+        let mut res_budget = MAX_ACT_PAYLOAD_BYTES.saturating_sub(empty_len.saturating_add(16));
+        let mut kept_results = Vec::new();
+        for step in all_results {
+            let item_len = serde_json::to_vec(&step)
+                .map(|b| b.len() + 1)
+                .unwrap_or(usize::MAX);
+            if item_len > res_budget {
+                break;
+            }
+            res_budget -= item_len;
+            kept_results.push(step);
+        }
+        act_result.results = kept_results;
+        return act_result;
     }
     if all_changes.is_empty() || base_len >= MAX_ACT_PAYLOAD_BYTES {
         return act_result;

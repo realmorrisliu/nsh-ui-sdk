@@ -822,7 +822,9 @@ export function captureScopeFor(
 let nextWriteToken = 1;
 let activeInvokeWriteToken: number | undefined;
 let activeBatchCollector: ObservedChange[] | undefined;
-const deferredObserverStack: ObservedChange[][] = [];
+const deferredObserverQueue: ObservedChange[] = [];
+let deferredObserverDepth = 0;
+const deferredObserverPreSecrets = new Set<string>();
 let deliveringToObservers = 0;
 const activeSettleCollectors: Array<{
   collector: ObservedChange[];
@@ -984,26 +986,22 @@ function dispatchObservedChange(change: ObservedChange) {
       entry.lastWriteToken = ++nextWriteToken;
     }
   }
-  // Capture an independent snapshot into any active batch collector / deferred observer
-  // queue BEFORE invoking public observers so in-place mutations or observer writes
-  // cannot alter either `actBatch().changes` or deferred subscriber payloads.
+  // Capture an independent snapshot into any active batch collector / shared FIFO
+  // deferred observer queue BEFORE invoking public observers so in-place mutations or
+  // observer writes cannot alter `actBatch().changes` or deferred subscriber payloads.
   const targetCollector =
     deliveringToObservers === 0
       ? (activeBatchCollector ?? settleTarget?.collector)
       : undefined;
-  const activeDeferred =
-    deliveringToObservers === 0 && deferredObserverStack.length > 0
-      ? deferredObserverStack[deferredObserverStack.length - 1]
-      : undefined;
+  const deferToQueue = deliveringToObservers === 0 && deferredObserverDepth > 0;
   if (targetCollector) {
     targetCollector.push(cloneObservedChange(change));
   }
-  // Defer observer delivery while an `actBatch` invocation is capturing/reconciling so
-  // even silent subscriber writes (mutating backing state without calling `emitExternalChange`)
-  // never leak into post-invoke or post-settle snapshot diffs, keeping an independent clone
-  // separate from `targetCollector`.
-  if (activeDeferred) {
-    activeDeferred.push(cloneObservedChange(change));
+  // Defer observer delivery while any `actBatch` execution turn is active so even silent
+  // subscriber writes never leak into post-invoke or post-settle snapshot diffs, and
+  // nested turns preserve exact global chronological delivery order.
+  if (deferToQueue) {
+    deferredObserverQueue.push(cloneObservedChange(change));
     return;
   }
   deliverObservedChangeToSubscribers(change, false);
@@ -2046,7 +2044,7 @@ function finalizeTsxInvokeChanges(
           continue;
         }
         entryMutated = true;
-        batchChanges.push({
+        const synthesized: ObservedChange = {
           ref,
           component: after.comp.component,
           id: after.entry.id,
@@ -2061,14 +2059,18 @@ function finalizeTsxInvokeChanges(
               : cloneStateValue(lastReported.value),
           reason: "agent-action",
           source: "agent",
-        });
+        };
+        batchChanges.push(synthesized);
+        if (deferredObserverDepth > 0) {
+          deferredObserverQueue.push(cloneObservedChange(synthesized));
+        }
       } else {
         const rawChangedForSecret =
           secretEvent && !deepSameValue(rawPrev ?? null, rawNext ?? null);
         if (deepSameValue(serPrev, serNext) && !rawChangedForSecret) continue;
         entryMutated = true;
         const prevVal = secretEvent ? REDACTED : serPrev;
-        batchChanges.push({
+        const synthesized: ObservedChange = {
           ref,
           component: after.comp.component,
           id: after.entry.id,
@@ -2079,7 +2081,11 @@ function finalizeTsxInvokeChanges(
           previous: prevVal,
           reason: "agent-action",
           source: "agent",
-        });
+        };
+        batchChanges.push(synthesized);
+        if (deferredObserverDepth > 0) {
+          deferredObserverQueue.push(cloneObservedChange(synthesized));
+        }
       }
     }
     if (entryMutated && (after.entry.lastWriteToken ?? 0) < writeToken) {
@@ -2178,7 +2184,7 @@ function reconcileSettledEntryChanges(
         if (deepSameValue(lastReported.value, nextVal)) {
           continue;
         }
-        batchChanges.push({
+        const reconciled: ObservedChange = {
           ref: entry.ref,
           component: afterComp.component,
           id: entry.id,
@@ -2193,7 +2199,11 @@ function reconcileSettledEntryChanges(
               : cloneStateValue(lastReported.value),
           reason: "agent-action",
           source: "agent",
-        });
+        };
+        batchChanges.push(reconciled);
+        if (deferredObserverDepth > 0) {
+          deferredObserverQueue.push(cloneObservedChange(reconciled));
+        }
       } else {
         const rawChangedForSecret =
           secretEvent && !deepSameValue(rawPrev ?? null, rawNext ?? null);
@@ -2201,7 +2211,7 @@ function reconcileSettledEntryChanges(
           continue;
         }
         const prevVal = secretEvent ? REDACTED : cloneStateValue(serPrev);
-        batchChanges.push({
+        const reconciled: ObservedChange = {
           ref: entry.ref,
           component: afterComp.component,
           id: entry.id,
@@ -2212,7 +2222,11 @@ function reconcileSettledEntryChanges(
           previous: prevVal,
           reason: "agent-action",
           source: "agent",
-        });
+        };
+        batchChanges.push(reconciled);
+        if (deferredObserverDepth > 0) {
+          deferredObserverQueue.push(cloneObservedChange(reconciled));
+        }
       }
     }
   } catch {
@@ -2463,10 +2477,14 @@ async function expandRevealChain(
               ? snapshotVisibleRedactedStates()
               : undefined;
             const revealChangeStart = batchChanges ? batchChanges.length : 0;
-            const deferredQueue = batchChanges
-              ? ([] as ObservedChange[])
-              : undefined;
-            if (deferredQueue) deferredObserverStack.push(deferredQueue);
+            if (batchChanges) {
+              deferredObserverDepth++;
+              if (revealBefore) {
+                for (const [ref, snap] of revealBefore) {
+                  if (snap.secret) deferredObserverPreSecrets.add(ref);
+                }
+              }
+            }
             try {
               const prevCollector = activeBatchCollector;
               activeBatchCollector = batchChanges;
@@ -2561,17 +2579,12 @@ async function expandRevealChain(
               }
               return { kind: "done", ok: true };
             } finally {
-              if (deferredQueue) {
-                const idx = deferredObserverStack.lastIndexOf(deferredQueue);
-                if (idx >= 0) deferredObserverStack.splice(idx, 1);
-                if (deferredQueue.length > 0) {
-                  const revealSecrets = new Set<string>();
-                  if (revealBefore) {
-                    for (const [ref, snap] of revealBefore) {
-                      if (snap.secret) revealSecrets.add(ref);
-                    }
-                  }
-                  flushDeferredTsxObservers(deferredQueue, revealSecrets);
+              if (batchChanges) {
+                deferredObserverDepth = Math.max(0, deferredObserverDepth - 1);
+                if (deferredObserverDepth === 0) {
+                  const preSecrets = new Set(deferredObserverPreSecrets);
+                  deferredObserverPreSecrets.clear();
+                  flushDeferredTsxObservers(deferredObserverQueue, preSecrets);
                 }
               }
             }
@@ -3674,10 +3687,14 @@ export function createAgentRegistryApi(): Agent {
 
           let ok = true;
           let error: string | undefined;
-          const deferredQueue = batchChanges
-            ? ([] as ObservedChange[])
-            : undefined;
-          if (deferredQueue) deferredObserverStack.push(deferredQueue);
+          if (batchChanges) {
+            deferredObserverDepth++;
+            if (beforeVisibleStates) {
+              for (const [ref, snap] of beforeVisibleStates) {
+                if (snap.secret) deferredObserverPreSecrets.add(ref);
+              }
+            }
+          }
 
           try {
             // Capture strictly during the synchronous `withSource("agent", ...)` invocation window
@@ -3854,17 +3871,12 @@ export function createAgentRegistryApi(): Agent {
               }
             }
           } finally {
-            if (deferredQueue) {
-              const idx = deferredObserverStack.lastIndexOf(deferredQueue);
-              if (idx >= 0) deferredObserverStack.splice(idx, 1);
-              if (deferredQueue.length > 0) {
-                const preSecrets = new Set<string>();
-                if (beforeVisibleStates) {
-                  for (const [ref, snap] of beforeVisibleStates) {
-                    if (snap.secret) preSecrets.add(ref);
-                  }
-                }
-                flushDeferredTsxObservers(deferredQueue, preSecrets);
+            if (batchChanges) {
+              deferredObserverDepth = Math.max(0, deferredObserverDepth - 1);
+              if (deferredObserverDepth === 0) {
+                const preSecrets = new Set(deferredObserverPreSecrets);
+                deferredObserverPreSecrets.clear();
+                flushDeferredTsxObservers(deferredObserverQueue, preSecrets);
               }
             }
           }
