@@ -1479,7 +1479,12 @@ function cloneStateValue(
   const out: Record<string, unknown> = {};
   seen.set(value, out);
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    out[k] = cloneStateValue(v, seen);
+    Object.defineProperty(out, k, {
+      value: cloneStateValue(v, seen),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return out;
 }

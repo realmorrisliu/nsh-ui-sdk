@@ -2278,10 +2278,19 @@ impl AgentRegistry {
             }
             fn finish(mut self) -> (Vec<ObservedChange>, HashMap<(String, String), Value>) {
                 self.finished = true;
-                let prev = self.prev.take();
+                let mut prev = self.prev.take();
                 let taken = ACTIVE_BATCH_CHANGES.with(|slot| {
                     let mut guard = slot.borrow_mut();
-                    std::mem::replace(&mut *guard, prev)
+                    let cur = guard.take();
+                    if let (Some(outer), Some(inner)) = (prev.as_mut(), cur.as_ref())
+                        && outer.registry_id == inner.registry_id
+                    {
+                        outer
+                            .unmounted_secret_refs
+                            .extend(inner.unmounted_secret_refs.iter().cloned());
+                    }
+                    *guard = prev;
+                    cur
                 });
                 taken
                     .map(|col| (col.changes, col.sync_touched))
@@ -2293,9 +2302,17 @@ impl AgentRegistry {
                 if self.finished {
                     return;
                 }
-                let prev = self.prev.take();
+                let mut prev = self.prev.take();
                 ACTIVE_BATCH_CHANGES.with(|slot| {
-                    *slot.borrow_mut() = prev;
+                    let mut guard = slot.borrow_mut();
+                    if let (Some(outer), Some(inner)) = (prev.as_mut(), guard.as_ref())
+                        && outer.registry_id == inner.registry_id
+                    {
+                        outer
+                            .unmounted_secret_refs
+                            .extend(inner.unmounted_secret_refs.iter().cloned());
+                    }
+                    *guard = prev;
                 });
             }
         }

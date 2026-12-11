@@ -781,29 +781,55 @@ impl AgentHistory {
                     retry_cascades.insert(k_pair.clone());
                 }
                 for k_pair in &retry_cascades {
-                    if let Some(comp_before) = pre_retry_by_ref.get(k_pair.0.as_str())
-                        && let Some(slot) = protected_conflicts
-                            .iter_mut()
-                            .find(|(r, k, _, _)| r == &k_pair.0 && k == &k_pair.1)
-                    {
+                    if let Some(comp_before) = pre_retry_by_ref.get(k_pair.0.as_str()) {
                         let live_before = comp_before
                             .state
                             .get(&k_pair.1)
                             .cloned()
                             .unwrap_or(Value::Null);
-                        let changed_externally = match touched_by_undo_steps.get(k_pair) {
-                            None => live_before != slot.2,
-                            Some(last_undo_val) => live_before != *last_undo_val,
-                        };
-                        if changed_externally {
-                            slot.2 = live_before.clone();
-                            slot.3 = resolve_inverse_step(
-                                &self.registry,
-                                &k_pair.0,
-                                &k_pair.1,
-                                live_before,
-                                comp_before,
-                            );
+                        if let Some(slot) = protected_conflicts
+                            .iter_mut()
+                            .find(|(r, k, _, _)| r == &k_pair.0 && k == &k_pair.1)
+                        {
+                            let changed_externally = match touched_by_undo_steps.get(k_pair) {
+                                None => live_before != slot.2,
+                                Some(last_undo_val) => live_before != *last_undo_val,
+                            };
+                            if changed_externally {
+                                slot.2 = live_before.clone();
+                                slot.3 = resolve_inverse_step(
+                                    &self.registry,
+                                    &k_pair.0,
+                                    &k_pair.1,
+                                    live_before,
+                                    comp_before,
+                                );
+                            }
+                        } else if k_pair != &(ref_id.clone(), key.clone())
+                            && let Some((other_idx, _)) = planned
+                                .iter()
+                                .enumerate()
+                                .filter(|(other_idx, _)| *other_idx != idx)
+                                .find(|(_, (r, k, _, _))| r == &k_pair.0 && k == &k_pair.1)
+                        {
+                            let expected_before =
+                                expected_live.get(k_pair).cloned().unwrap_or(Value::Null);
+                            if live_before != expected_before {
+                                skipped_due_to_conflict.insert(other_idx);
+                                let restore_step = resolve_inverse_step(
+                                    &self.registry,
+                                    &k_pair.0,
+                                    &k_pair.1,
+                                    live_before.clone(),
+                                    comp_before,
+                                );
+                                protected_conflicts.push((
+                                    k_pair.0.clone(),
+                                    k_pair.1.clone(),
+                                    live_before,
+                                    restore_step,
+                                ));
+                            }
                         }
                     }
                 }
@@ -886,29 +912,54 @@ impl AgentHistory {
                         repair_cascades.insert(k_pair.clone());
                     }
                     for k_pair in &repair_cascades {
-                        if let Some(comp_before) = pre_repair_by_ref.get(k_pair.0.as_str())
-                            && let Some(slot) = protected_conflicts
-                                .iter_mut()
-                                .find(|(r, k, _, _)| r == &k_pair.0 && k == &k_pair.1)
-                        {
+                        if let Some(comp_before) = pre_repair_by_ref.get(k_pair.0.as_str()) {
                             let live_before = comp_before
                                 .state
                                 .get(&k_pair.1)
                                 .cloned()
                                 .unwrap_or(Value::Null);
-                            let changed_externally = match touched_by_undo_steps.get(k_pair) {
-                                None => live_before != slot.2,
-                                Some(last_undo_val) => live_before != *last_undo_val,
-                            };
-                            if changed_externally {
-                                slot.2 = live_before.clone();
-                                slot.3 = resolve_inverse_step(
-                                    &self.registry,
-                                    &k_pair.0,
-                                    &k_pair.1,
-                                    live_before,
-                                    comp_before,
-                                );
+                            if let Some(slot) = protected_conflicts
+                                .iter_mut()
+                                .find(|(r, k, _, _)| r == &k_pair.0 && k == &k_pair.1)
+                            {
+                                let changed_externally = match touched_by_undo_steps.get(k_pair) {
+                                    None => live_before != slot.2,
+                                    Some(last_undo_val) => live_before != *last_undo_val,
+                                };
+                                if changed_externally {
+                                    slot.2 = live_before.clone();
+                                    slot.3 = resolve_inverse_step(
+                                        &self.registry,
+                                        &k_pair.0,
+                                        &k_pair.1,
+                                        live_before,
+                                        comp_before,
+                                    );
+                                }
+                            } else if k_pair != &(ref_id.clone(), key.clone())
+                                && let Some((planned_idx, _)) = planned
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, (r, k, _, _))| r == &k_pair.0 && k == &k_pair.1)
+                            {
+                                let expected_before =
+                                    expected_live.get(k_pair).cloned().unwrap_or(Value::Null);
+                                if live_before != expected_before {
+                                    skipped_due_to_conflict.insert(planned_idx);
+                                    let restore_step = resolve_inverse_step(
+                                        &self.registry,
+                                        &k_pair.0,
+                                        &k_pair.1,
+                                        live_before.clone(),
+                                        comp_before,
+                                    );
+                                    protected_conflicts.push((
+                                        k_pair.0.clone(),
+                                        k_pair.1.clone(),
+                                        live_before,
+                                        restore_step,
+                                    ));
+                                }
                             }
                         }
                     }

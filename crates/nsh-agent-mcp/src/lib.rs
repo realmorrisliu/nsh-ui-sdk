@@ -1263,10 +1263,11 @@ impl McpBridge {
                             "changes": changes
                         }));
                     }
-                    Ok(Some((false, Some(canon)))) if !target_is_literal_ref => {
-                        resolved_runtime_ref = Some(canon);
+                    Ok(Some((false, canon))) => {
+                        if !target_is_literal_ref {
+                            resolved_runtime_ref = canon;
+                        }
                     }
-                    Ok(Some((false, _))) => {}
                     Err(e) => {
                         let unsub_id = next_req_id();
                         unobserve_within_budget(&mut wait_client, unsub_id, deadline);
@@ -1299,8 +1300,8 @@ impl McpBridge {
                         }));
                     }
                     Ok(Some((false, canon))) => {
-                        if !target_is_literal_ref && let Some(c) = canon {
-                            resolved_runtime_ref = Some(c);
+                        if !target_is_literal_ref {
+                            resolved_runtime_ref = canon;
                         }
                         let Some(tail_rem) = remaining_budget(deadline) else {
                             return Ok(json!({
@@ -1316,10 +1317,11 @@ impl McpBridge {
                                     resolved_runtime_ref.as_deref(),
                                     target_ref.as_deref(),
                                 ) {
-                                    (Some(canon), _) => ev.data.r#ref == canon,
+                                    (Some(canon_ref), _) => ev.data.r#ref == canon_ref,
                                     (None, None) => true,
                                     (None, Some(raw_target)) => {
-                                        matches_change_target(&ev.data, raw_target)
+                                        !target_is_literal_ref
+                                            && matches_change_target(&ev.data, raw_target)
                                     }
                                 };
                                 if matches_tail {
