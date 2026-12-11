@@ -2377,19 +2377,6 @@ export function createAgentRegistryApi(): Agent {
     }
 
     if (ok) {
-      // Flush reactive microtasks BEFORE detaching/finalizing batch changes so controlled
-      // TSX setters that update signals via microtasks are captured in `actBatch.changes`
-      // without widening the capture window across macrotask `setTimeout(0)` pointer timers.
-      await Promise.resolve();
-      await Promise.resolve();
-      if (batchChanges && beforeVisibleStates) {
-        finalizeTsxInvokeChanges(
-          beforeVisibleStates,
-          invokeChangeStart,
-          batchChanges
-        );
-      }
-
       await settleTick();
 
       // Post-action settle & key-specific verification (with bounded async patience).
@@ -2438,6 +2425,88 @@ export function createAgentRegistryApi(): Agent {
         if (!took) {
           ok = false;
           error = "did-not-take";
+        }
+      }
+
+      // Reconcile ONLY the target control's settled state (for controlled setters that
+      // apply updates in microtasks or `setTimeout(0)`), never sweeping unrelated controls.
+      if (ok && batchChanges && beforeVisibleStates && entriesById.get(entry.id) === entry) {
+        const beforeTarget = beforeVisibleStates.get(entry.ref);
+        if (beforeTarget && !isHidden(entry)) {
+          const singleBefore = new Map<string, VisibleInvokeSnapshot>([
+            [entry.ref, beforeTarget],
+          ]);
+          const afterRaw = readRawState(entry);
+          const afterSecret = isSecret(entry);
+          const afterComp = serializeEntry(entry);
+          const afterState = extractRedactedState(afterComp) ?? {};
+          const secretEvent = beforeTarget.secret || afterSecret;
+          if (secretEvent) {
+            for (let i = invokeChangeStart; i < batchChanges.length; i++) {
+              if (batchChanges[i].ref === entry.ref) {
+                batchChanges[i] = {
+                  ...batchChanges[i],
+                  value: REDACTED,
+                  previous: REDACTED,
+                };
+              }
+            }
+          }
+          const keys = new Set([
+            ...Object.keys(beforeTarget.raw),
+            ...Object.keys(afterRaw),
+            ...Object.keys(beforeTarget.state),
+            ...Object.keys(afterState),
+          ]);
+          for (const key of keys) {
+            if (RESERVED_COMPONENT_FIELDS.has(key)) continue;
+            const rawPrev =
+              key in beforeTarget.raw
+                ? beforeTarget.raw[key]
+                : key in beforeTarget.state
+                  ? beforeTarget.state[key]
+                  : null;
+            const rawNext =
+              key in afterRaw
+                ? afterRaw[key]
+                : key in afterState
+                  ? afterState[key]
+                  : null;
+            if (sameValue(rawPrev, rawNext)) continue;
+            const prevVal = secretEvent
+              ? REDACTED
+              : key in beforeTarget.state
+                ? beforeTarget.state[key]
+                : rawPrev;
+            const nextVal = secretEvent
+              ? REDACTED
+              : key in afterState
+                ? afterState[key]
+                : rawNext;
+            const alreadyCaptured = batchChanges
+              .slice(invokeChangeStart)
+              .some(
+                (c) =>
+                  c.ref === entry.ref &&
+                  c.key === key &&
+                  sameValue(c.value, nextVal)
+              );
+            if (!alreadyCaptured) {
+              batchChanges.push({
+                ref: entry.ref,
+                component: afterComp.component,
+                id: entry.id,
+                ...(afterComp.label ? { label: afterComp.label } : {}),
+                ...(afterComp.section ? { section: afterComp.section } : {}),
+                key,
+                value: nextVal,
+                previous: prevVal,
+                reason: "agent-action",
+                source: "agent",
+              });
+            }
+          }
+          void singleBefore;
         }
       }
     }

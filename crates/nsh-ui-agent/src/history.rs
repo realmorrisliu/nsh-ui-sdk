@@ -240,7 +240,7 @@ impl AgentHistory {
                 .map(|c| (c.r#ref.as_str(), c))
                 .collect();
 
-        let mut steps = Vec::new();
+        let mut planned: Vec<(String, String, Value, AgentStep)> = Vec::new();
         let mut skipped = 0usize;
         let mut conflicts = 0usize;
         for (ref_id, key, prev, expected_current, broken_chain) in earliest_prev {
@@ -257,14 +257,15 @@ impl AgentHistory {
                 conflicts += 1;
                 continue;
             }
-            let Some(step) = resolve_inverse_step(&ref_id, &key, prev, &comp.actions) else {
+            let Some(step) = resolve_inverse_step(&ref_id, &key, prev.clone(), &comp.actions)
+            else {
                 skipped += 1;
                 continue;
             };
-            steps.push(step);
+            planned.push((ref_id, key, prev, step));
         }
 
-        if steps.is_empty() {
+        if planned.is_empty() {
             return Some(UndoBatchResult {
                 ok: true,
                 applied: 0,
@@ -273,6 +274,8 @@ impl AgentHistory {
                 results: Vec::new(),
             });
         }
+
+        let steps: Vec<AgentStep> = planned.iter().map(|(_, _, _, s)| s.clone()).collect();
 
         struct UndoReset<'a> {
             threads: &'a Mutex<HashSet<ThreadId>>,
@@ -297,20 +300,72 @@ impl AgentHistory {
         };
 
         let allow_all = |_: &crate::guard::AgentActionRequest| true;
-        let act_res = with_source(ChangeSource::Programmatic, || {
-            self.registry.act_batch(
-                &steps,
-                ActOptions {
-                    allow: Some(&allow_all),
-                    continue_on_error: true,
-                    source: Some(ChangeSource::Programmatic),
-                    ..Default::default()
-                },
-            )
-        });
-        let applied = act_res.results.iter().filter(|r| r.ok).count();
+        let run_undo_steps = |batch_steps: &[AgentStep]| {
+            with_source(ChangeSource::Programmatic, || {
+                self.registry.act_batch(
+                    batch_steps,
+                    ActOptions {
+                        allow: Some(&allow_all),
+                        continue_on_error: true,
+                        source: Some(ChangeSource::Programmatic),
+                        ..Default::default()
+                    },
+                )
+            })
+        };
+
+        let mut act_res = run_undo_steps(&steps);
+
+        // If an inverse setter (e.g. switching workspace back) clobbered an earlier
+        // restored key (e.g. a search filter), run one bounded follow-up pass for
+        // clobbered keys, then verify final live state against pre-batch expectations.
+        let find_unrestored = || -> Vec<usize> {
+            let after_snap = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
+                include_off_page: Some(true),
+                limit: Some(0),
+                ..Default::default()
+            });
+            let after_by_ref: HashMap<&str, &crate::types::AgentComponent> =
+                after_snap.iter().map(|c| (c.r#ref.as_str(), c)).collect();
+            planned
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, (ref_id, key, expected_prev, _))| {
+                    let current = after_by_ref
+                        .get(ref_id.as_str())
+                        .and_then(|c| c.state.get(key))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    if &current != expected_prev {
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
+        let clobbered = find_unrestored();
+        if !clobbered.is_empty() && clobbered.len() < planned.len() {
+            let retry_steps: Vec<AgentStep> = clobbered
+                .iter()
+                .map(|&idx| planned[idx].3.clone())
+                .collect();
+            let retry_res = run_undo_steps(&retry_steps);
+            for (pos, &orig_idx) in clobbered.iter().enumerate() {
+                if let Some(r) = retry_res.results.get(pos)
+                    && orig_idx < act_res.results.len()
+                {
+                    act_res.results[orig_idx] = r.clone();
+                }
+            }
+        }
+
+        let still_unrestored = find_unrestored();
+        let applied = planned.len().saturating_sub(still_unrestored.len());
+        let ok = act_res.results.iter().all(|r| r.ok) && still_unrestored.is_empty();
         Some(UndoBatchResult {
-            ok: act_res.ok,
+            ok,
             applied,
             skipped,
             conflicts,

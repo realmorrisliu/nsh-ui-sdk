@@ -85,9 +85,10 @@ pub fn resolve_socket_path_in(
             [] => {
                 // Generic convention fallback for existing desktop app installations that bind
                 // `<app_data_dir>/<app>/control.sock` outside `default_socket_dir()`.
+                // For the legacy `m3` preset, allow lazy startup even before the app binds.
                 if discovery_dir == default_socket_dir()
                     && let Some(legacy_path) = conventional_app_control_socket(trimmed)
-                    && legacy_path.exists()
+                    && (legacy_path.exists() || trimmed.eq_ignore_ascii_case("m3"))
                 {
                     return Ok(legacy_path);
                 }

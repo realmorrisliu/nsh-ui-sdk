@@ -2724,14 +2724,18 @@ impl AgentRegistry {
         let outcome = {
             let _cap = CaptureScopeGuard::enter(self.instance_id());
             let out = with_source(exec_source, || handler.invoke(&ctx, &final_args));
-            // Always scrub pre/post secret events (even when handler returns Canceled/Error),
-            // and synthesize state diffs for Ok | Pending outcomes before `run_settle`.
+            // Always scrub pre/post secret events (even when handler returns Canceled/Error).
+            // Synthesize sibling diffs immediately (and primary target diff for Pending);
+            // for Ok, Stage 8 emits the primary target's final post-settle state so settle
+            // normalizers publish the settled value rather than a stale intermediate value.
             let emit_diffs = matches!(out, ActionOutcome::Ok | ActionOutcome::Pending);
+            let skip_primary = matches!(out, ActionOutcome::Ok);
             self.finalize_invoke_changes(
                 invoke_visible_before,
                 invoke_change_start,
                 exec_source,
                 emit_diffs,
+                if skip_primary { Some(&entry.id) } else { None },
             );
             out
         };
@@ -2943,6 +2947,7 @@ impl AgentRegistry {
                         reveal_change_start,
                         exec_source,
                         emit_diffs,
+                        Some(&revealer.id),
                     );
                     out
                 };
@@ -2999,6 +3004,7 @@ impl AgentRegistry {
         change_start: usize,
         exec_source: ChangeSource,
         emit_diffs: bool,
+        defer_primary_id: Option<&str>,
     ) {
         for snap in visible_before {
             let VisibleInvokeSnapshot {
@@ -3036,7 +3042,8 @@ impl AgentRegistry {
             let after_raw = read_raw_state(&entry);
             let now_secret = is_secret(&entry, &after_raw);
             let secret_event = was_secret || now_secret;
-            if emit_diffs && entry.auto_observe {
+            let is_deferred_primary = defer_primary_id == Some(entry.id.as_str());
+            if emit_diffs && !is_deferred_primary && entry.auto_observe {
                 self.emit_auto_observe_diff(
                     &entry,
                     &before_raw,
@@ -3063,7 +3070,7 @@ impl AgentRegistry {
                 });
             }
 
-            if emit_diffs {
+            if emit_diffs && !is_deferred_primary {
                 self.append_diff_into_batch(
                     &entry,
                     &before_raw,
