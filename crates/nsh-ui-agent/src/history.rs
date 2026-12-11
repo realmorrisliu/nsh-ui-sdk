@@ -444,10 +444,10 @@ impl AgentHistory {
         // Tracks already-restored planned indices that were subsequently mutated by a LATER
         // inverse step's invocation (excluding independent settle edits).
         let mut clobbered_after_restore: HashSet<usize> = HashSet::new();
-        // Only keys actually touched by one of our inverse steps can be considered clobbered
-        // by undo (preventing independent programmatic updates to untouched siblings from
-        // being reverted).
-        let mut touched_by_undo_steps: HashSet<(String, String)> = HashSet::new();
+        // Tracks keys actually written by one of our inverse steps along with the value
+        // written by that inverse step (so silent cascades are caught while independent
+        // settle edits arriving afterward are preserved rather than overwritten).
+        let mut touched_by_undo_steps: HashMap<(String, String), Value> = HashMap::new();
         for (idx, (ref_id, key, expected_prev, _)) in planned.iter().enumerate() {
             let pair = (ref_id.clone(), key.clone());
             let ext_touched = external_edited_during_undo
@@ -485,15 +485,16 @@ impl AgentHistory {
             }
             let mut step_touched: HashSet<(String, String)> = HashSet::new();
             step_touched.insert(pair.clone());
-            touched_by_undo_steps.insert(pair.clone());
             // Advance `expected_live` ONLY for keys attributable to this inverse step
             // (its own target + any sibling changes emitted or mutated synchronously inside
             // this step's handler invocation, never attributing independent settle updates).
             let after_step = snapshot_all_live_values();
             if let Some(v) = after_step.get(&pair) {
                 expected_live.insert(pair.clone(), v.clone());
+                touched_by_undo_steps.insert(pair.clone(), v.clone());
             } else {
                 expected_live.remove(&pair);
+                touched_by_undo_steps.insert(pair.clone(), Value::Null);
             }
             let ext_keys: HashSet<(String, String)> = external_edited_during_undo
                 .lock()
@@ -504,7 +505,7 @@ impl AgentHistory {
             for ev in step_changes {
                 let ev_pair = (ev.r#ref, ev.key);
                 step_touched.insert(ev_pair.clone());
-                touched_by_undo_steps.insert(ev_pair.clone());
+                touched_by_undo_steps.insert(ev_pair.clone(), ev.value.clone());
                 if ext_keys.contains(&ev_pair) {
                     continue;
                 }
@@ -517,7 +518,7 @@ impl AgentHistory {
             for (k_pair, sync_val) in sync_touched {
                 if !ext_keys.contains(&k_pair) {
                     step_touched.insert(k_pair.clone());
-                    touched_by_undo_steps.insert(k_pair.clone());
+                    touched_by_undo_steps.insert(k_pair.clone(), sync_val.clone());
                     // Advance baseline using the value captured right after the inverse
                     // setter returned (before settle), so silent cascades onto queued undo
                     // targets aren't misclassified as external conflicts.
@@ -616,7 +617,7 @@ impl AgentHistory {
 
         let find_clobbered_conflicts =
             |protected: &[(String, String, Value, Option<AgentStep>)],
-             touched: &HashSet<(String, String)>|
+             touched: &HashMap<(String, String), Value>|
              -> Vec<usize> {
                 let after_snap = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
                     include_off_page: Some(true),
@@ -629,9 +630,10 @@ impl AgentHistory {
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, (ref_id, key, preserved_val, _))| {
-                        // Only restore a protected key if an inverse step actually wrote to
-                        // it; independent programmatic updates to untouched controls are preserved.
-                        if !touched.contains(&(ref_id.clone(), key.clone())) {
+                        // Only treat a protected key as clobbered if an inverse step actually
+                        // wrote to it; independent programmatic updates to untouched controls
+                        // are preserved.
+                        if !touched.contains_key(&(ref_id.clone(), key.clone())) {
                             return None;
                         }
                         // A control legitimately unmounted by undo (e.g. closing a dialog
@@ -695,9 +697,16 @@ impl AgentHistory {
                     continue;
                 };
                 let (retry_res, sync_touched) = run_single_undo_step(&step);
-                touched_by_undo_steps.insert((ref_id.clone(), key.clone()));
+                let after_retry = snapshot_all_live_values();
+                touched_by_undo_steps.insert(
+                    (ref_id.clone(), key.clone()),
+                    after_retry
+                        .get(&(ref_id.clone(), key.clone()))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
                 for ev in retry_res.changes {
-                    touched_by_undo_steps.insert((ev.r#ref, ev.key));
+                    touched_by_undo_steps.insert((ev.r#ref, ev.key), ev.value);
                 }
                 let ext_keys: HashSet<(String, String)> = external_edited_during_undo
                     .lock()
@@ -705,9 +714,9 @@ impl AgentHistory {
                     .keys()
                     .cloned()
                     .collect();
-                for (k_pair, _) in sync_touched {
+                for (k_pair, sync_val) in sync_touched {
                     if !ext_keys.contains(&k_pair) {
-                        touched_by_undo_steps.insert(k_pair);
+                        touched_by_undo_steps.insert(k_pair, sync_val);
                     }
                 }
                 if let Some(r) = retry_res.results.into_iter().next() {
@@ -740,14 +749,27 @@ impl AgentHistory {
             if current_val == preserved_val {
                 continue;
             }
+            // If a settle callback silently updated this sibling AFTER the clobbering inverse
+            // setter returned, `current_val` no longer matches what undo wrote — preserve the
+            // newer value instead of overwriting it with `preserved_val`.
+            if touched_by_undo_steps.get(&(ref_id.clone(), key.clone())) != Some(&current_val) {
+                continue;
+            }
             let restore_step =
                 resolve_inverse_step(&self.registry, &ref_id, &key, preserved_val, comp_now)
                     .or(restore_opt);
             if let Some(step) = restore_step {
                 let (restore_res, sync_touched) = run_single_undo_step(&step);
-                touched_by_undo_steps.insert((ref_id, key));
+                let after_restore = snapshot_all_live_values();
+                touched_by_undo_steps.insert(
+                    (ref_id.clone(), key.clone()),
+                    after_restore
+                        .get(&(ref_id, key))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
                 for ev in restore_res.changes {
-                    touched_by_undo_steps.insert((ev.r#ref, ev.key));
+                    touched_by_undo_steps.insert((ev.r#ref, ev.key), ev.value);
                 }
                 let ext_keys: HashSet<(String, String)> = external_edited_during_undo
                     .lock()
@@ -755,9 +777,9 @@ impl AgentHistory {
                     .keys()
                     .cloned()
                     .collect();
-                for (k_pair, _) in sync_touched {
+                for (k_pair, sync_val) in sync_touched {
                     if !ext_keys.contains(&k_pair) {
-                        touched_by_undo_steps.insert(k_pair);
+                        touched_by_undo_steps.insert(k_pair, sync_val);
                     }
                 }
             }

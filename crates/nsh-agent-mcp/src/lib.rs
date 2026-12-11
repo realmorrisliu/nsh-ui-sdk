@@ -402,7 +402,7 @@ where
                 let selector = bound.map(|a| (a, discovery_dir.clone()));
                 (only.path.clone(), selector, None)
             }
-            [] => (default_socket_path(), None, None),
+            [] => (default_socket_path(), None, Some(discovery_dir)),
             many => {
                 let labels: Vec<String> = many
                     .iter()
@@ -618,14 +618,81 @@ impl McpBridge {
                     return Ok(client);
                 }
             }
-            // Cached path failed before first successful ping: only rediscover if we can
-            // establish a stable app identity from the original `<app>-<pid>.sock` filename.
+            // Cached path failed before any session was bound: if the original socket path
+            // had a non-generic `<app>-<pid>.sock` stem, bind strictly to that app; otherwise
+            // (e.g. bridge started before the app launched in `--socket-dir`), discover a lone
+            // live socket once and then bind/pin so later reconnects never switch apps silently.
             if let Some(app) = infer_app_from_socket_filename(&self.config.socket_path) {
                 self.config.app_selector = Some((app, dir));
                 self.config.discovery_dir = None;
                 return self.connect_client(deadline);
             }
-            return connect_once(&self.config.socket_path, self.config.timeout, deadline);
+            if let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "IPC socket discovery exceeded deadline",
+                ));
+            }
+            let discovery_deadline = deadline.map(|dl| {
+                let rem = dl.saturating_duration_since(Instant::now());
+                let connect_reserve = (rem / 4).min(Duration::from_millis(250));
+                Instant::now() + rem.saturating_sub(connect_reserve)
+            });
+            let discovered = match discovery_deadline {
+                Some(dl) => discover_sockets_in_until(&dir, dl),
+                None => list_live_sockets_in(&dir),
+            };
+            match discovered.as_slice() {
+                [only] => {
+                    self.config.socket_path = only.path.clone();
+                    let bound = if only.app_advertised {
+                        only.app.clone()
+                    } else {
+                        infer_app_from_socket_filename(&only.path)
+                    };
+                    if let Some(app) = bound {
+                        self.config.app_selector = Some((app, dir));
+                    }
+                    self.config.discovery_dir = None;
+                    return connect_once(&self.config.socket_path, self.config.timeout, deadline);
+                }
+                [] => {
+                    if deadline.is_some_and(|dl| Instant::now() >= dl)
+                        || discovery_deadline.is_some_and(|dl| Instant::now() >= dl)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "IPC socket discovery exceeded deadline",
+                        ));
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("no live nsh-agent socket found in `{}`", dir.display()),
+                    ));
+                }
+                many => {
+                    let labels: Vec<String> = many
+                        .iter()
+                        .map(|s| {
+                            format!(
+                                "{} ({})",
+                                s.app.as_deref().unwrap_or("unknown"),
+                                s.path.display()
+                            )
+                        })
+                        .collect();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "multiple live nsh-agent sockets found in `{}`: {}; pass `--app <name>` or `--socket <path>`",
+                            dir.display(),
+                            labels.join(", ")
+                        ),
+                    ));
+                }
+            }
         }
 
         connect_once(&self.config.socket_path, self.config.timeout, deadline)
@@ -1403,38 +1470,8 @@ impl McpBridge {
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
-                    // On idle read slice, re-evaluate `expect` predicates so async status
-                    // closures (`pending_fn` / `error_fn`) that update without emitting an
-                    // explicit observe event still wake `nsh_wait` promptly.
-                    if let (Some(r), Some(exp)) = (expect_selector.as_deref(), expected.as_ref()) {
-                        let id = next_req_id();
-                        match check_expect(&mut wait_client, id, r, exp, deadline) {
-                            Ok(Some((true, _))) => {
-                                let unsub_id = next_req_id();
-                                unobserve_within_budget(&mut wait_client, unsub_id, deadline);
-                                return Ok(json!({
-                                    "matched": true,
-                                    "changes": changes
-                                }));
-                            }
-                            Ok(None) => {
-                                return Ok(json!({
-                                    "matched": false,
-                                    "timedOut": true,
-                                    "changes": changes
-                                }));
-                            }
-                            Ok(Some((false, Some(canon)))) if !target_is_literal_ref => {
-                                resolved_runtime_ref = Some(canon);
-                            }
-                            Ok(Some((false, _))) => {}
-                            Err(e) => {
-                                let unsub_id = next_req_id();
-                                unobserve_within_budget(&mut wait_client, unsub_id, deadline);
-                                return Err(e);
-                            }
-                        }
-                    }
+                    // Idle read slice ended; top of loop handles the scheduled predicate poll
+                    // and tail window without double-polling.
                     continue;
                 }
                 Err(err) => {
