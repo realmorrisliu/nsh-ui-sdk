@@ -473,6 +473,15 @@ impl AgentHistory {
                 skipped += 1;
                 continue;
             };
+            let before_step_values: HashMap<(String, String), Value> = snap_now
+                .iter()
+                .flat_map(|c| {
+                    let r = c.r#ref.clone();
+                    c.state
+                        .iter()
+                        .map(move |(k, v)| ((r.clone(), k.clone()), v.clone()))
+                })
+                .collect();
             let step_res = run_single_undo_step(&step);
             let step_ok = step_res.ok;
             let step_changes = step_res.changes;
@@ -506,6 +515,17 @@ impl AgentHistory {
                     expected_live.insert(ev_pair, v.clone());
                 } else {
                     expected_live.remove(&ev_pair);
+                }
+            }
+            // Also detect silent synchronous cascades (inverse setters that mutated a
+            // sibling's backing state without calling `emit_change`), excluding any key
+            // that had an independent external/programmatic event observed during settle.
+            for (k_pair, after_v) in &after_step {
+                if ext_keys.contains(k_pair) {
+                    continue;
+                }
+                if before_step_values.get(k_pair) != Some(after_v) {
+                    touched_by_undo_steps.insert(k_pair.clone());
                 }
             }
             if step_ok && after_step.get(&pair).unwrap_or(&Value::Null) == expected_prev {
@@ -655,10 +675,23 @@ impl AgentHistory {
                 else {
                     continue;
                 };
+                let before_retry = snapshot_all_live_values();
                 let retry_res = run_single_undo_step(&step);
                 touched_by_undo_steps.insert((ref_id.clone(), key.clone()));
                 for ev in retry_res.changes {
                     touched_by_undo_steps.insert((ev.r#ref, ev.key));
+                }
+                let after_retry = snapshot_all_live_values();
+                let ext_keys: HashSet<(String, String)> = external_edited_during_undo
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keys()
+                    .cloned()
+                    .collect();
+                for (k_pair, after_v) in &after_retry {
+                    if !ext_keys.contains(k_pair) && before_retry.get(k_pair) != Some(after_v) {
+                        touched_by_undo_steps.insert(k_pair.clone());
+                    }
                 }
                 if let Some(r) = retry_res.results.into_iter().next() {
                     if let Some(&res_idx) = result_idx_by_planned.get(&idx) {
@@ -694,10 +727,31 @@ impl AgentHistory {
                 resolve_inverse_step(&self.registry, &ref_id, &key, preserved_val, comp_now)
                     .or(restore_opt);
             if let Some(step) = restore_step {
+                let before_restore: HashMap<(String, String), Value> = live_snap
+                    .iter()
+                    .flat_map(|c| {
+                        let r = c.r#ref.clone();
+                        c.state
+                            .iter()
+                            .map(move |(k, v)| ((r.clone(), k.clone()), v.clone()))
+                    })
+                    .collect();
                 let restore_res = run_single_undo_step(&step);
                 touched_by_undo_steps.insert((ref_id, key));
                 for ev in restore_res.changes {
                     touched_by_undo_steps.insert((ev.r#ref, ev.key));
+                }
+                let after_restore = snapshot_all_live_values();
+                let ext_keys: HashSet<(String, String)> = external_edited_during_undo
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keys()
+                    .cloned()
+                    .collect();
+                for (k_pair, after_v) in &after_restore {
+                    if !ext_keys.contains(k_pair) && before_restore.get(k_pair) != Some(after_v) {
+                        touched_by_undo_steps.insert(k_pair.clone());
+                    }
                 }
             }
         }

@@ -26,7 +26,7 @@ pub use crate::wire::{
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// Upper bound for server-to-client IPC responses (`snapshot` / `query` / large `act` results),
 /// keeping responses bounded against OOM while supporting full-list `query` and large trees.
-const MAX_RESPONSE_LINE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_RESPONSE_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum queued outbound `observe` events per IPC session before dropping a stalled subscriber.
 pub const OBSERVE_CHANNEL_CAPACITY: usize = 64;
@@ -600,11 +600,11 @@ pub fn discover_sockets(probe_timeout: Duration) -> Vec<DiscoveredSocket> {
     discover_sockets_in(&default_socket_dir(), probe_timeout)
 }
 
-/// Ensures an [`ActResult`] fits within [`MAX_LINE_BYTES`] (leaving headroom for the
+/// Ensures an [`ActResult`] fits within [`MAX_RESPONSE_LINE_BYTES`] (leaving headroom for the
 /// [`IpcResponse`] envelope) in linear O(N) time by keeping the longest prefix of `changes`
 /// that fits and setting `changes_truncated = Some(true)` when trimmed.
 pub fn fit_act_result_to_ipc_frame(mut act_result: ActResult) -> ActResult {
-    const MAX_ACT_PAYLOAD_BYTES: usize = MAX_LINE_BYTES - 1024;
+    const MAX_ACT_PAYLOAD_BYTES: usize = MAX_RESPONSE_LINE_BYTES - 1024;
     if act_result.changes.is_empty() {
         return act_result;
     }

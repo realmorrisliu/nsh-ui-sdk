@@ -2287,9 +2287,9 @@ impl AgentRegistry {
             }
         }
 
-        // Defense-in-depth: re-scrub any captured batch event whose control is secret at batch end.
-        let end_secrets = self.snapshot_secret_refs();
-        self.scrub_captured_secret_events(&end_secrets, 0);
+        // Defense-in-depth: re-scrub any captured batch event whose control is secret at batch end
+        // (early-exits with zero registry scans when no changes were captured, e.g. `expect` batches).
+        self.scrub_captured_secret_events(&HashSet::new(), 0);
         let changes = collector.finish();
 
         let appeared: Vec<String> = {
@@ -2985,7 +2985,6 @@ impl AgentRegistry {
             }
 
             if ok
-                && !is_pending
                 && still_mounted
                 && !is_hidden(&entry)
                 && cur_invoke_gen == my_invoke_gen
@@ -3193,6 +3192,14 @@ impl AgentRegistry {
         secret_refs_before: &HashSet<String>,
         change_start: usize,
     ) {
+        let has_captured = ACTIVE_BATCH_CHANGES.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|col| col.changes.len() > change_start)
+        });
+        if !has_captured {
+            return;
+        }
         let live_entries = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.snapshot_live_entries()
