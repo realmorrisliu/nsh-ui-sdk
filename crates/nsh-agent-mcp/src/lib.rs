@@ -1637,30 +1637,69 @@ impl McpBridge {
                         let poll_slice = tail_rem.min(Duration::from_millis(5));
                         match wait_client.read_event_until(Instant::now() + poll_slice) {
                             Ok(ev) if ev.subscription_id == sub_id => {
-                                let matches_tail = match (
-                                    target_is_literal_ref,
+                                let matches_exact_canon = match (
                                     resolved_runtime_ref.as_deref(),
                                     target_ref.as_deref(),
                                 ) {
-                                    (true, Some(canon_ref), _) => ev.data.r#ref == canon_ref,
-                                    (false, Some(canon_ref), Some(raw_target)) => {
-                                        ev.data.r#ref == canon_ref
-                                            || matches_change_target(&ev.data, raw_target)
-                                    }
-                                    (_, Some(canon_ref), None) => ev.data.r#ref == canon_ref,
-                                    (_, None, None) => true,
-                                    (_, None, Some(raw_target)) => {
+                                    (Some(canon_ref), _) => ev.data.r#ref == canon_ref,
+                                    (None, None) => true,
+                                    (None, Some(raw_target)) => {
                                         !target_is_literal_ref
                                             && matches_change_target(&ev.data, raw_target)
                                     }
                                 };
-                                if matches_tail {
+                                if matches_exact_canon {
                                     push_wait_change(
                                         &mut changes,
                                         &mut changes_bytes,
                                         &mut changes_truncated,
                                         ev.data,
                                     );
+                                } else if !target_is_literal_ref
+                                    && let Some(raw_target) = target_ref.as_deref()
+                                    && matches_change_target(&ev.data, raw_target)
+                                {
+                                    // A different ref matched by metadata (e.g. control remounted
+                                    // OR an ID-matched control emitted while a label-matched
+                                    // control holds canonical resolution): re-resolve canonically
+                                    // before retaining so the wrong control never enters `changes`.
+                                    let recheck_id = next_req_id();
+                                    if let Ok(Some((is_ok, new_canon))) =
+                                        check_expect(&mut wait_client, recheck_id, r, exp, deadline)
+                                    {
+                                        resolved_runtime_ref = new_canon.clone();
+                                        let is_canon_event = new_canon
+                                            .as_deref()
+                                            .is_some_and(|c| c == ev.data.r#ref);
+                                        if is_canon_event {
+                                            push_wait_change(
+                                                &mut changes,
+                                                &mut changes_bytes,
+                                                &mut changes_truncated,
+                                                ev.data.clone(),
+                                            );
+                                        }
+                                        if is_ok {
+                                            let unsub_id = next_req_id();
+                                            unobserve_within_budget(
+                                                &mut wait_client,
+                                                unsub_id,
+                                                deadline,
+                                            );
+                                            return build_wait_payload(
+                                                &mut wait_client,
+                                                true,
+                                                false,
+                                                is_canon_event.then_some(ev.data),
+                                                new_canon
+                                                    .as_deref()
+                                                    .or(resolved_runtime_ref.as_deref()),
+                                                &mut changes,
+                                                &mut changes_bytes,
+                                                &mut changes_truncated,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             Ok(_) => {}

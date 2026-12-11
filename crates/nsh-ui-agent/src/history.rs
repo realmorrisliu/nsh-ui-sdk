@@ -345,6 +345,9 @@ impl AgentHistory {
         let reg_for_ext = self.registry.clone();
         let _ext_guard = self.registry.observe(
             move |change| {
+                if !is_reversible_key(&change.key) {
+                    return;
+                }
                 let is_undo_invocation = change.source == ChangeSource::Programmatic
                     && reg_for_ext.is_capturing_invoke_on_current_thread();
                 if !is_undo_invocation {

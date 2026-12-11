@@ -4838,8 +4838,12 @@ fn serialize_entry(entry: &LiveEntry) -> AgentComponent {
         state_out.insert(k, val);
     }
 
-    if disabled && !state_out.contains_key("disabled") {
+    // Always project the effective disabled predicate (`disabled_fn` overrides raw state)
+    // so snapshots, `expect`, and incremental `changes` agree with action gating.
+    if disabled {
         state_out.insert("disabled".to_string(), Value::Bool(true));
+    } else if entry.disabled.is_some() {
+        state_out.remove("disabled");
     }
 
     let raw_text = entry
