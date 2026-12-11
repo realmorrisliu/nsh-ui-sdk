@@ -47,6 +47,10 @@ struct ActiveBatchCollector {
     unmounted_secret_refs: HashSet<String>,
     track_sync_cascades: bool,
     sync_touched: HashMap<(String, String), Value>,
+    /// Deferred observer notifications held across `run_settle` so pre-settle auto-observe
+    /// transitions respect settle-time redaction AND remain strictly ordered before any
+    /// explicit settle events (`(entry, change, from_invoke)`).
+    pending_observer_deliveries: Vec<(Arc<LiveEntry>, ObservedChange, bool)>,
 }
 
 thread_local! {
@@ -1696,6 +1700,26 @@ impl AgentRegistry {
             inner.last_external_change_by_id.insert(id.to_string(), seq);
         }
 
+        let queued_behind_deferred = ACTIVE_BATCH_CHANGES.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if let Some(col) = guard.as_mut()
+                && col.registry_id == registry_id
+                && !col.pending_observer_deliveries.is_empty()
+            {
+                let from_invoke = col.capture_mode == CaptureMode::Invoke;
+                col.pending_observer_deliveries.push((
+                    Arc::clone(&entry),
+                    change.clone(),
+                    from_invoke,
+                ));
+                return true;
+            }
+            false
+        });
+        if queued_behind_deferred {
+            return;
+        }
+
         for sub in subs {
             if matches_observe_options(&change, &sub.options) {
                 (sub.listener)(&change);
@@ -2295,6 +2319,7 @@ impl AgentRegistry {
                         unmounted_secret_refs: HashSet::new(),
                         track_sync_cascades,
                         sync_touched: HashMap::new(),
+                        pending_observer_deliveries: Vec::new(),
                     })
                 });
                 Self {
@@ -3132,6 +3157,14 @@ impl AgentRegistry {
 
         // Stage 8: Settle, verify & auto-observe.
         if ok {
+            if !deferred_obs.is_empty() {
+                self.queue_deferred_observer_deliveries(
+                    &entry,
+                    deferred_obs,
+                    "agent-action",
+                    exec_source,
+                );
+            }
             // Preserve the causal source of settle callbacks (do not override `ACTIVE_SOURCE`
             // with `exec_source`, so independent settle updates emitted via `emit_change_auto`
             // keep their own source and are never misrecorded by `AgentHistory` as agent edits).
@@ -3144,6 +3177,9 @@ impl AgentRegistry {
             // Re-scrub captured batch events after settle in case a settle callback
             // marked a control secret/masked after a synchronous event was emitted.
             self.scrub_captured_secret_events(&secret_refs_before, invoke_change_start);
+            // Flush deferred pre-settle notifications + any settle events queued behind them
+            // in exact chronological order, scrubbed against settled visibility & secrecy.
+            self.flush_pending_observer_deliveries(&secret_refs_before);
 
             let (still_mounted, after_commit, after_change, after_ext_change, cur_invoke_gen) = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -3188,45 +3224,31 @@ impl AgentRegistry {
                 }
             }
 
-            if still_mounted && !is_hidden(&entry) {
+            if still_mounted
+                && !is_hidden(&entry)
+                && cur_invoke_gen == my_invoke_gen
+                && after_ext_change == before_ext_change
+            {
                 let was_secret = is_secret(&entry, &before_state);
                 let after_raw = read_raw_state(&entry);
                 let secret_event = was_secret || is_secret(&entry, &after_raw);
-                // Publish deferred pre-settle auto-observe notifications ONLY after settle
-                // confirms visibility & final secrecy (avoiding duplicate pushes to `changes`).
-                if !deferred_obs.is_empty() {
-                    let _cap = CaptureScopeGuard::enter(self.instance_id());
-                    for (key, next_val, prev_val) in deferred_obs {
-                        self.notify_observers_only(
-                            &entry,
-                            key,
-                            next_val,
-                            prev_val,
-                            "agent-action",
-                            exec_source,
-                            secret_event,
-                        );
-                    }
-                }
-                if cur_invoke_gen == my_invoke_gen && after_ext_change == before_ext_change {
-                    let _cap = CaptureScopeGuard::enter(self.instance_id());
-                    // Capture settled target updates into `ActResult.changes` (and publish
-                    // auto-observe transitions via `append_diff_into_batch` without duplicating
-                    // already-captured keys or faking domain `last_change_by_id` bumps).
-                    let after_comp = serialize_entry(&entry);
-                    let _ = self.append_diff_into_batch(
-                        &entry,
-                        &before_state,
-                        &before_comp,
-                        &after_raw,
-                        &after_comp,
-                        secret_event,
-                        invoke_change_start,
-                        exec_source,
-                        true,
-                        true,
-                    );
-                }
+                let _cap = CaptureScopeGuard::enter(self.instance_id());
+                // Capture settled target updates into `ActResult.changes` (and publish
+                // auto-observe transitions via `append_diff_into_batch` without duplicating
+                // already-captured keys or faking domain `last_change_by_id` bumps).
+                let after_comp = serialize_entry(&entry);
+                let _ = self.append_diff_into_batch(
+                    &entry,
+                    &before_state,
+                    &before_comp,
+                    &after_raw,
+                    &after_comp,
+                    secret_event,
+                    invoke_change_start,
+                    exec_source,
+                    true,
+                    true,
+                );
             }
         }
 
@@ -3504,6 +3526,14 @@ impl AgentRegistry {
                 if !matches!(outcome, ActionOutcome::Ok) {
                     return false;
                 }
+                if !rev_deferred_obs.is_empty() {
+                    self.queue_deferred_observer_deliveries(
+                        &revealer,
+                        rev_deferred_obs,
+                        "agent-action",
+                        exec_source,
+                    );
+                }
                 if exec_source == ChangeSource::Agent {
                     let _settle_cap =
                         CaptureScopeGuard::enter_settle(self.instance_id(), exec_source);
@@ -3513,6 +3543,7 @@ impl AgentRegistry {
                 }
                 // Re-scrub reveal-phase captured events after settle in case settle masked a control.
                 self.scrub_captured_secret_events(&rev_secret_refs_before, reveal_change_start);
+                self.flush_pending_observer_deliveries(&rev_secret_refs_before);
                 let (revealer_still_mounted, after_ext_change, cur_invoke_gen) = {
                     let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     let mounted = inner
@@ -3531,40 +3562,28 @@ impl AgentRegistry {
                         .unwrap_or(0);
                     (mounted, ext, inv_gen)
                 };
-                if revealer_still_mounted && !is_hidden(&revealer) {
+                if revealer_still_mounted
+                    && !is_hidden(&revealer)
+                    && cur_invoke_gen == my_invoke_gen
+                    && after_ext_change == before_ext_change
+                {
                     let rev_was_secret = is_secret(&revealer, &rev_before_state);
                     let rev_after_raw = read_raw_state(&revealer);
                     let rev_secret = rev_was_secret || is_secret(&revealer, &rev_after_raw);
-                    if !rev_deferred_obs.is_empty() {
-                        let _cap = CaptureScopeGuard::enter(self.instance_id());
-                        for (key, next_val, prev_val) in rev_deferred_obs {
-                            self.notify_observers_only(
-                                &revealer,
-                                key,
-                                next_val,
-                                prev_val,
-                                "agent-action",
-                                exec_source,
-                                rev_secret,
-                            );
-                        }
-                    }
-                    if cur_invoke_gen == my_invoke_gen && after_ext_change == before_ext_change {
-                        let _cap = CaptureScopeGuard::enter(self.instance_id());
-                        let rev_after_comp = serialize_entry(&revealer);
-                        let _ = self.append_diff_into_batch(
-                            &revealer,
-                            &rev_before_state,
-                            &rev_before_comp,
-                            &rev_after_raw,
-                            &rev_after_comp,
-                            rev_secret,
-                            reveal_change_start,
-                            exec_source,
-                            true,
-                            true,
-                        );
-                    }
+                    let _cap = CaptureScopeGuard::enter(self.instance_id());
+                    let rev_after_comp = serialize_entry(&revealer);
+                    let _ = self.append_diff_into_batch(
+                        &revealer,
+                        &rev_before_state,
+                        &rev_before_comp,
+                        &rev_after_raw,
+                        &rev_after_comp,
+                        rev_secret,
+                        reveal_change_start,
+                        exec_source,
+                        true,
+                        true,
+                    );
                 }
             }
         }
@@ -3652,45 +3671,109 @@ impl AgentRegistry {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn notify_observers_only(
+    fn queue_deferred_observer_deliveries(
         &self,
-        entry: &LiveEntry,
-        key: String,
-        value: Value,
-        previous: Value,
+        entry: &Arc<LiveEntry>,
+        items: Vec<(String, Value, Value)>,
         reason: &str,
         source: ChangeSource,
-        force_secret: bool,
     ) {
-        let (still_same_reg, subs) = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let same = inner
-                .entries_by_id
-                .get(&entry.id)
-                .is_some_and(|e| e.token == entry.token);
-            (same, inner.subscriptions.clone())
-        };
-        if !still_same_reg || is_hidden(entry) {
+        let registry_id = self.instance_id();
+        let label = read_label(entry);
+        let section = non_empty_opt(entry.scope.section.as_deref());
+        ACTIVE_BATCH_CHANGES.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if let Some(col) = guard.as_mut()
+                && col.registry_id == registry_id
+            {
+                for (key, value, previous) in items {
+                    let change = ObservedChange {
+                        r#ref: entry.r#ref.clone(),
+                        component: entry.component.clone(),
+                        id: entry.id.clone(),
+                        label: label.clone(),
+                        section: section.clone(),
+                        key,
+                        value,
+                        previous,
+                        reason: reason.to_string(),
+                        source,
+                    };
+                    col.pending_observer_deliveries
+                        .push((Arc::clone(entry), change, true));
+                }
+            }
+        });
+    }
+
+    fn flush_pending_observer_deliveries(&self, secret_refs_before: &HashSet<String>) {
+        let registry_id = self.instance_id();
+        let pending = ACTIVE_BATCH_CHANGES.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if let Some(col) = guard.as_mut()
+                && col.registry_id == registry_id
+            {
+                std::mem::take(&mut col.pending_observer_deliveries)
+            } else {
+                Vec::new()
+            }
+        });
+        if pending.is_empty() {
             return;
         }
-        let raw_state = read_raw_state(entry);
-        let secret = force_secret || is_secret(entry, &raw_state);
-        let change = ObservedChange {
-            r#ref: entry.r#ref.clone(),
-            component: entry.component.clone(),
-            id: entry.id.clone(),
-            label: read_label(entry),
-            section: non_empty_opt(entry.scope.section.as_deref()),
-            key,
-            value: redact_value(value, secret),
-            previous: redact_value(previous, secret),
-            reason: reason.to_string(),
-            source,
+        let (live_entries, registry_unmounted_secrets, subs) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                inner.snapshot_live_entries(),
+                inner.active_batch_unmounted_secret_refs.clone(),
+                inner.subscriptions.clone(),
+            )
         };
-        for sub in subs {
-            if matches_observe_options(&change, &sub.options) {
-                (sub.listener)(&change);
+        let mut secret_refs = secret_refs_before.clone();
+        secret_refs.extend(registry_unmounted_secrets);
+        ACTIVE_BATCH_CHANGES.with(|slot| {
+            if let Some(col) = slot.borrow().as_ref()
+                && col.registry_id == registry_id
+            {
+                for r in &col.unmounted_secret_refs {
+                    secret_refs.insert(r.clone());
+                }
+            }
+        });
+        for e in &live_entries {
+            let raw = read_raw_state(e);
+            if is_secret(e, &raw) {
+                secret_refs.insert(e.r#ref.clone());
+            }
+        }
+        for (entry, mut change, from_invoke) in pending {
+            let still_same_reg = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner
+                    .entries_by_id
+                    .get(&entry.id)
+                    .is_some_and(|e| e.token == entry.token)
+            };
+            if from_invoke && (!still_same_reg || is_hidden(&entry)) {
+                continue;
+            }
+            if secret_refs.contains(&change.r#ref) {
+                change.value = Value::String(REDACTED.to_string());
+                change.previous = Value::String(REDACTED.to_string());
+            }
+            if from_invoke {
+                let _cap = CaptureScopeGuard::enter(registry_id);
+                for sub in &subs {
+                    if matches_observe_options(&change, &sub.options) {
+                        (sub.listener)(&change);
+                    }
+                }
+            } else {
+                for sub in &subs {
+                    if matches_observe_options(&change, &sub.options) {
+                        (sub.listener)(&change);
+                    }
+                }
             }
         }
     }

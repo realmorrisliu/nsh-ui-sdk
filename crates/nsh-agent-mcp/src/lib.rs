@@ -239,6 +239,23 @@ fn resolve_socket_path_bounded(
     if discovered.len() == 1 {
         return Ok(discovered[0].path.clone());
     }
+    if discovered.len() > 1 {
+        let labels: Vec<String> = discovered
+            .iter()
+            .map(|s| {
+                format!(
+                    "{} ({})",
+                    s.app.as_deref().unwrap_or("unknown"),
+                    s.path.display()
+                )
+            })
+            .collect();
+        return Err(format!(
+            "multiple live nsh-agent sockets found in `{}`: {}; pass `--app <name>` or `--socket <path>` (or run `--list`)",
+            discovery_dir.display(),
+            labels.join(", ")
+        ));
+    }
     Ok(default_socket_path())
 }
 
