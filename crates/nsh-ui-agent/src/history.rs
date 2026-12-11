@@ -370,7 +370,7 @@ impl AgentHistory {
         // If an inverse setter (e.g. switching workspace back) clobbered an earlier
         // restored key (e.g. a search filter), run one bounded follow-up pass for
         // clobbered keys, then verify final live state against pre-batch expectations.
-        let find_unrestored = || -> Vec<usize> {
+        let find_unrestored = || -> (Vec<usize>, usize) {
             let after_snap = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
                 include_off_page: Some(true),
                 limit: Some(0),
@@ -378,22 +378,27 @@ impl AgentHistory {
             });
             let after_by_ref: HashMap<&str, &crate::types::AgentComponent> =
                 after_snap.iter().map(|c| (c.r#ref.as_str(), c)).collect();
-            planned
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, (ref_id, key, expected_prev, _))| {
-                    let current = after_by_ref
-                        .get(ref_id.as_str())
-                        .and_then(|c| c.state.get(key))
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    if &current != expected_prev {
-                        Some(idx)
-                    } else {
-                        None
-                    }
-                })
-                .collect()
+            let external_edits = external_edited_during_undo
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut unrestored = Vec::new();
+            let mut settle_conflicts = 0usize;
+            for (idx, (ref_id, key, expected_prev, _)) in planned.iter().enumerate() {
+                if external_edits.contains(&(ref_id.clone(), key.clone())) {
+                    // User edited this planned key while undo settled: preserve it and report conflict.
+                    settle_conflicts += 1;
+                    continue;
+                }
+                let current = after_by_ref
+                    .get(ref_id.as_str())
+                    .and_then(|c| c.state.get(key))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                if &current != expected_prev {
+                    unrestored.push(idx);
+                }
+            }
+            (unrestored, settle_conflicts)
         };
 
         let find_clobbered_conflicts = || -> Vec<usize> {
@@ -429,7 +434,7 @@ impl AgentHistory {
                 .collect()
         };
 
-        let clobbered = find_unrestored();
+        let (clobbered, _) = find_unrestored();
         let clobbered_conflicts = find_clobbered_conflicts();
         if (!clobbered.is_empty() && clobbered.len() < planned.len())
             || !clobbered_conflicts.is_empty()
@@ -455,11 +460,15 @@ impl AgentHistory {
             }
         }
 
-        let still_unrestored = find_unrestored();
+        let (still_unrestored, settle_conflicts) = find_unrestored();
         let still_clobbered_conflicts = find_clobbered_conflicts();
-        let applied = planned.len().saturating_sub(still_unrestored.len());
+        conflicts += settle_conflicts;
+        let applied = planned
+            .len()
+            .saturating_sub(still_unrestored.len() + settle_conflicts);
         let ok = act_res.results.iter().all(|r| r.ok)
             && still_unrestored.is_empty()
+            && settle_conflicts == 0
             && still_clobbered_conflicts.is_empty();
         Some(UndoBatchResult {
             ok,

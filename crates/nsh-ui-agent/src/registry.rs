@@ -2152,6 +2152,9 @@ impl AgentRegistry {
             }
         }
 
+        // Defense-in-depth: re-scrub any captured batch event whose control is secret at batch end.
+        let end_secrets = self.snapshot_secret_refs();
+        self.scrub_captured_secret_events(&end_secrets, 0);
         let changes = collector.finish();
 
         let appeared: Vec<String> = {
@@ -2992,6 +2995,8 @@ impl AgentRegistry {
                     return false;
                 }
                 self.run_settle(options);
+                // Re-scrub reveal-phase captured events after settle in case settle masked a control.
+                self.scrub_captured_secret_events(&rev_secret_refs_before, reveal_change_start);
                 if !is_hidden(&revealer) {
                     let rev_was_secret = is_secret(&revealer, &current_state);
                     let _cap = CaptureScopeGuard::enter(self.instance_id());
@@ -3108,24 +3113,50 @@ impl AgentRegistry {
                 let raw_next = after_raw.get(key).cloned().unwrap_or(Value::Null);
                 let ser_prev = before_comp.state.get(key).cloned().unwrap_or(Value::Null);
                 let ser_next = after_comp.state.get(key).cloned().unwrap_or(Value::Null);
-                // Detect changes in EITHER raw state OR predicate-derived serialized fields (e.g. `disabled`).
-                if raw_prev == raw_next && ser_prev == ser_next {
-                    continue;
-                }
-                let prev_val = if secret_event {
-                    Value::String(REDACTED.to_string())
-                } else {
-                    before_comp.state.get(key).cloned().unwrap_or(raw_prev)
-                };
                 let next_val = if secret_event {
                     Value::String(REDACTED.to_string())
                 } else {
-                    after_comp.state.get(key).cloned().unwrap_or(raw_next)
+                    after_comp
+                        .state
+                        .get(key)
+                        .cloned()
+                        .unwrap_or(raw_next.clone())
                 };
-                let already_captured = captured[change_start..]
+                let last_reported = captured[change_start..]
                     .iter()
-                    .any(|c| c.r#ref == after_comp.r#ref && c.key == *key && c.value == next_val);
-                if !already_captured {
+                    .rev()
+                    .find(|c| c.r#ref == after_comp.r#ref && c.key == *key)
+                    .cloned();
+                if let Some(prev_ev) = last_reported {
+                    if prev_ev.value == next_val {
+                        continue;
+                    }
+                    captured.push(ObservedChange {
+                        r#ref: after_comp.r#ref.clone(),
+                        component: after_comp.component.clone(),
+                        id: entry.id.clone(),
+                        label: after_comp.label.clone(),
+                        section: after_comp.section.clone(),
+                        key: key.clone(),
+                        value: next_val,
+                        previous: if secret_event {
+                            Value::String(REDACTED.to_string())
+                        } else {
+                            prev_ev.value
+                        },
+                        reason: "agent-action".to_string(),
+                        source: exec_source,
+                    });
+                } else {
+                    // Detect changes in EITHER raw state OR predicate-derived serialized fields (e.g. `disabled`).
+                    if raw_prev == raw_next && ser_prev == ser_next {
+                        continue;
+                    }
+                    let prev_val = if secret_event {
+                        Value::String(REDACTED.to_string())
+                    } else {
+                        before_comp.state.get(key).cloned().unwrap_or(raw_prev)
+                    };
                     captured.push(ObservedChange {
                         r#ref: after_comp.r#ref.clone(),
                         component: after_comp.component.clone(),

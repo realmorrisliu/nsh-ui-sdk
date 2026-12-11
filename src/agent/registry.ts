@@ -1436,6 +1436,29 @@ function snapshotVisibleRedactedStates(): Map<string, VisibleInvokeSnapshot> {
   return out;
 }
 
+function scrubTsxBatchSecrets(
+  batchChanges: ObservedChange[],
+  startIdx: number,
+  preSecretRefs?: ReadonlySet<string>
+): void {
+  const secretRefs = new Set<string>(preSecretRefs ?? []);
+  for (const entry of entriesByRef.values()) {
+    if (!isHidden(entry) && isSecret(entry)) {
+      secretRefs.add(entry.ref);
+    }
+  }
+  if (secretRefs.size === 0) return;
+  for (let i = startIdx; i < batchChanges.length; i++) {
+    if (secretRefs.has(batchChanges[i].ref)) {
+      batchChanges[i] = {
+        ...batchChanges[i],
+        value: REDACTED,
+        previous: REDACTED,
+      };
+    }
+  }
+}
+
 function finalizeTsxInvokeChanges(
   beforeVisibleStates: Map<string, VisibleInvokeSnapshot>,
   invokeChangeStart: number,
@@ -1443,40 +1466,19 @@ function finalizeTsxInvokeChanges(
   writeToken: number
 ): void {
   const afterVisibleStates = snapshotVisibleRedactedStates();
-  // First scrub captured events for any ref that was secret BEFORE invocation,
-  // even if the control unmounted or became hidden before returning.
+  const preSecretRefs = new Set<string>();
   for (const [ref, before] of beforeVisibleStates) {
-    if (before.secret) {
-      for (let i = invokeChangeStart; i < batchChanges.length; i++) {
-        if (batchChanges[i].ref === ref) {
-          batchChanges[i] = {
-            ...batchChanges[i],
-            value: REDACTED,
-            previous: REDACTED,
-          };
-        }
-      }
-    }
+    if (before.secret) preSecretRefs.add(ref);
   }
+  scrubTsxBatchSecrets(batchChanges, invokeChangeStart, preSecretRefs);
+
   for (const [ref, after] of afterVisibleStates) {
     const before = beforeVisibleStates.get(ref);
     if (!before) continue;
     const secretEvent = before.secret || after.secret;
-    // Scrub both endpoints of any already-captured event if the control was secret before or after.
-    if (secretEvent) {
-      for (let i = invokeChangeStart; i < batchChanges.length; i++) {
-        if (batchChanges[i].ref === ref) {
-          batchChanges[i] = {
-            ...batchChanges[i],
-            value: REDACTED,
-            previous: REDACTED,
-          };
-        }
-      }
-    }
+    // Synthesize changes ONLY for keys present in the public serialized projection
+    // (`before.state` / `after.state`), keeping private primitive store fields private.
     const keys = new Set([
-      ...Object.keys(before.raw),
-      ...Object.keys(after.raw),
       ...Object.keys(before.state),
       ...Object.keys(after.state),
     ]);
@@ -1638,6 +1640,13 @@ async function expandRevealChain(
       }
       if (!ok) return false;
       await settleTick();
+      if (batchChanges && revealBefore) {
+        const revealSecrets = new Set<string>();
+        for (const [ref, snap] of revealBefore) {
+          if (snap.secret) revealSecrets.add(ref);
+        }
+        scrubTsxBatchSecrets(batchChanges, revealChangeStart, revealSecrets);
+      }
     }
   }
   return true;
@@ -2495,6 +2504,15 @@ export function createAgentRegistryApi(): Agent {
     if (ok) {
       await settleTick();
 
+      // Re-scrub ALL captured refs after settle (e.g. if settle masked a sibling).
+      if (batchChanges && beforeVisibleStates) {
+        const preSecrets = new Set<string>();
+        for (const [ref, snap] of beforeVisibleStates) {
+          if (snap.secret) preSecrets.add(ref);
+        }
+        scrubTsxBatchSecrets(batchChanges, invokeChangeStart, preSecrets);
+      }
+
       // Post-action settle & key-specific verification (with bounded async patience).
       if (mutation.verifiable && !mutation.isIdempotent) {
         const checkTook = (): boolean => {
@@ -2572,8 +2590,6 @@ export function createAgentRegistryApi(): Agent {
             }
           }
           const keys = new Set([
-            ...Object.keys(beforeTarget.raw),
-            ...Object.keys(afterRaw),
             ...Object.keys(beforeTarget.state),
             ...Object.keys(afterState),
           ]);
@@ -2790,6 +2806,7 @@ export function createAgentRegistryApi(): Agent {
           break;
         }
       }
+      scrubTsxBatchSecrets(changes, 0);
 
       const appeared: string[] = [];
       for (const ref of entriesByRef.keys()) {

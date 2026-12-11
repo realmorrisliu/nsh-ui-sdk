@@ -614,10 +614,13 @@ impl McpBridge {
         let expected = arguments.get("expect").cloned().filter(|v| !v.is_null());
 
         if let Some(ref exp) = expected {
-            if !exp.is_object() {
+            let Some(obj) = exp.as_object() else {
                 return Err(
                     "`expect` must be a JSON object of expected state key/value pairs".to_string(),
                 );
+            };
+            if obj.is_empty() {
+                return Err("`expect` object cannot be empty".to_string());
             }
             if target_ref.is_none() {
                 return Err("`ref` is required when `expect` is provided to `nsh_wait`".to_string());
@@ -804,13 +807,31 @@ impl McpBridge {
             if Instant::now() > deadline {
                 return Ok(None);
             }
-            let matched = resp.ok
-                && resp
+            if !resp.ok {
+                return Err(format!("IPC `act` expect check rejected: {:?}", resp.error));
+            }
+            let matched = resp
+                .result
+                .as_ref()
+                .and_then(|v| v.get("ok"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !matched
+                && let Some(step_res) = resp
                     .result
                     .as_ref()
-                    .and_then(|v| v.get("ok"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                    .and_then(|v| v.get("results"))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                && let Some(err_code) = step_res.get("error").and_then(Value::as_str)
+                && !matches!(err_code, "not-found" | "expectation-failed")
+            {
+                let detail = step_res
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .unwrap_or(err_code);
+                return Err(format!("`nsh_wait` predicate error ({err_code}): {detail}"));
+            }
             Ok(Some(matched))
         };
 

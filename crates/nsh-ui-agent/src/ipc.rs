@@ -417,7 +417,8 @@ fn verify_same_uid(stream: &UnixStream) -> bool {
     )))]
     {
         let _ = (stream, expected);
-        true
+        // Fail closed on Unix targets without an implemented peer-UID credential check.
+        false
     }
 }
 
