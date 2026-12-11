@@ -1457,6 +1457,22 @@ function cloneStateValue(
   if (seen.has(value)) {
     return seen.get(value);
   }
+  if (value instanceof Map) {
+    const out = new Map<unknown, unknown>();
+    seen.set(value, out);
+    for (const [k, v] of value.entries()) {
+      out.set(cloneStateValue(k, seen), cloneStateValue(v, seen));
+    }
+    return out;
+  }
+  if (value instanceof Set) {
+    const out = new Set<unknown>();
+    seen.set(value, out);
+    for (const v of value.values()) {
+      out.add(cloneStateValue(v, seen));
+    }
+    return out;
+  }
   if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
     try {
       const jsonVal = (value as { toJSON: () => unknown }).toJSON();
@@ -1576,6 +1592,48 @@ function deepSameValue(
     seen.set(a, paired);
   }
   paired.add(b);
+  if (a instanceof Map || b instanceof Map) {
+    if (!(a instanceof Map) || !(b instanceof Map) || a.size !== b.size) {
+      return false;
+    }
+    const bEntries = [...b.entries()];
+    const matched = new Array<boolean>(bEntries.length).fill(false);
+    for (const [ak, av] of a.entries()) {
+      let found = false;
+      for (let i = 0; i < bEntries.length; i++) {
+        if (
+          !matched[i] &&
+          deepSameValue(ak, bEntries[i][0], seen) &&
+          deepSameValue(av, bEntries[i][1], seen)
+        ) {
+          matched[i] = true;
+          found = true;
+          break;
+        }
+      }
+      if (!found) return false;
+    }
+    return true;
+  }
+  if (a instanceof Set || b instanceof Set) {
+    if (!(a instanceof Set) || !(b instanceof Set) || a.size !== b.size) {
+      return false;
+    }
+    const bVals = [...b.values()];
+    const matched = new Array<boolean>(bVals.length).fill(false);
+    for (const av of a.values()) {
+      let found = false;
+      for (let i = 0; i < bVals.length; i++) {
+        if (!matched[i] && deepSameValue(av, bVals[i], seen)) {
+          matched[i] = true;
+          found = true;
+          break;
+        }
+      }
+      if (!found) return false;
+    }
+    return true;
+  }
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
       return false;
@@ -2381,6 +2439,7 @@ export function createAgentRegistryApi(): Agent {
     const effectiveHostHook = options.onHostApprovalRequest ?? hostApprovalHook;
 
     let approvalBound = false;
+    let approvedValidatedArgs: unknown[] | undefined;
     if (options.allow) {
       const decision = await authorizeActionDecision(authReq, options.allow);
       if (decision === "deny") {
@@ -2393,6 +2452,15 @@ export function createAgentRegistryApi(): Agent {
         };
       }
       if (decision === "require-host-approval") {
+        if (approvedArgsJson === undefined) {
+          return {
+            ok: false,
+            ref: targetRef,
+            action: step.action,
+            error: "confirmation-denied",
+            detail: "Host approval requires JSON-serializable arguments",
+          };
+        }
         const nowSecs = Math.floor(Date.now() / 1000);
         pruneSharedExpiredApprovals(nowSecs);
         const prompt = authReq.confirm ?? "Host approval required";
@@ -2407,11 +2475,10 @@ export function createAgentRegistryApi(): Agent {
               detail: "Approval request not found, expired, or already used",
             };
           }
-          const incomingArgsJson = JSON.stringify(authReq.args ?? []);
           if (
             rec.info.request.ref !== authReq.ref ||
             rec.info.request.action !== authReq.action ||
-            rec.argsJson !== incomingArgsJson ||
+            rec.argsJson !== approvedArgsJson ||
             rec.info.request.confirm !== authReq.confirm
           ) {
             return {
@@ -2445,6 +2512,7 @@ export function createAgentRegistryApi(): Agent {
           }
           sharedHostApprovals.delete(step.approvalId);
           approvalBound = true;
+          approvedValidatedArgs = JSON.parse(rec.argsJson) as unknown[];
         } else {
           let approvalId: string;
           try {
@@ -2481,6 +2549,15 @@ export function createAgentRegistryApi(): Agent {
         }
       }
       if (decision === "require-confirmation") {
+        if (approvedArgsJson === undefined) {
+          return {
+            ok: false,
+            ref: targetRef,
+            action: step.action,
+            error: "confirmation-denied",
+            detail: "Confirmation requires JSON-serializable arguments",
+          };
+        }
         if (step.confirmToken !== undefined) {
           let v: { ok: true } | { ok: false; reason: ConfirmTokenError };
           try {
@@ -2504,6 +2581,7 @@ export function createAgentRegistryApi(): Agent {
             };
           }
           approvalBound = true;
+          approvedValidatedArgs = JSON.parse(approvedArgsJson) as unknown[];
         } else {
           let token: string;
           try {
@@ -2530,6 +2608,15 @@ export function createAgentRegistryApi(): Agent {
       }
     } else if (authReq.confirm !== undefined) {
       if (step.confirmToken !== undefined) {
+        if (approvedArgsJson === undefined) {
+          return {
+            ok: false,
+            ref: targetRef,
+            action: step.action,
+            error: "confirmation-denied",
+            detail: "Confirmation requires JSON-serializable arguments",
+          };
+        }
         let v: { ok: true } | { ok: false; reason: ConfirmTokenError };
         try {
           v = verifyAndConsumeConfirmToken(step.confirmToken, authReq);
@@ -2552,7 +2639,17 @@ export function createAgentRegistryApi(): Agent {
           };
         }
         approvalBound = true;
+        approvedValidatedArgs = JSON.parse(approvedArgsJson) as unknown[];
       } else if (effectiveTwoPhase) {
+        if (approvedArgsJson === undefined) {
+          return {
+            ok: false,
+            ref: targetRef,
+            action: step.action,
+            error: "confirmation-denied",
+            detail: "Confirmation requires JSON-serializable arguments",
+          };
+        }
         let token: string;
         try {
           token = mintConfirmToken(authReq, effectiveTtl);
@@ -2751,6 +2848,11 @@ export function createAgentRegistryApi(): Agent {
           detail:
             "Live control state changed after approval; fresh confirmation required",
         };
+      }
+      // Execute with the exact JSON-validated arguments that the host approved so
+      // non-JSON properties or live mutations can never diverge from the approved request.
+      if (approvedValidatedArgs !== undefined) {
+        finalArgs.splice(0, finalArgs.length, ...approvedValidatedArgs);
       }
     }
 

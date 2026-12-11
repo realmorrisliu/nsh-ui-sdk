@@ -1227,17 +1227,53 @@ impl McpBridge {
         }
 
         let mut changes = Vec::new();
+        let mut changes_bytes: usize = 0;
+        let mut changes_truncated = false;
+        const MAX_WAIT_CHANGES_BYTES: usize = 256 * 1024;
+        let push_wait_change = |list: &mut Vec<nsh_ui_agent::ObservedChange>,
+                                bytes: &mut usize,
+                                truncated: &mut bool,
+                                ev: nsh_ui_agent::ObservedChange| {
+            let ev_len = serde_json::to_vec(&ev).map(|v| v.len() + 1).unwrap_or(0);
+            if *bytes + ev_len <= MAX_WAIT_CHANGES_BYTES {
+                *bytes += ev_len;
+                list.push(ev);
+            } else {
+                *truncated = true;
+            }
+        };
+        let build_wait_payload = |matched: bool,
+                                  timed_out: bool,
+                                  change: Option<nsh_ui_agent::ObservedChange>,
+                                  list: &[nsh_ui_agent::ObservedChange],
+                                  truncated: bool| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("matched".to_string(), json!(matched));
+            if timed_out {
+                obj.insert("timedOut".to_string(), json!(true));
+            }
+            if let Some(ch) = change {
+                obj.insert("change".to_string(), json!(ch));
+            }
+            obj.insert("changes".to_string(), json!(list));
+            if truncated {
+                obj.insert("changesTruncated".to_string(), json!(true));
+            }
+            Value::Object(obj)
+        };
         const PREDICATE_RESERVE: Duration = Duration::from_millis(25);
         const PREDICATE_POLL_INTERVAL: Duration = Duration::from_millis(50);
         let mut next_predicate_poll = Instant::now() + PREDICATE_POLL_INTERVAL;
         loop {
             let Some(rem) = remaining_budget(deadline) else {
                 // Deadline expired: drop connection immediately (server prunes subscription).
-                return Ok(json!({
-                    "matched": false,
-                    "timedOut": true,
-                    "changes": changes
-                }));
+                return Ok(build_wait_payload(
+                    false,
+                    true,
+                    None,
+                    &changes,
+                    changes_truncated,
+                ));
             };
             // Re-evaluate `expect` predicates on a fixed cadence independently of unrelated
             // event traffic so busy streams cannot starve non-emitting status checks.
@@ -1251,17 +1287,22 @@ impl McpBridge {
                     Ok(Some((true, _))) => {
                         let unsub_id = next_req_id();
                         unobserve_within_budget(&mut wait_client, unsub_id, deadline);
-                        return Ok(json!({
-                            "matched": true,
-                            "changes": changes
-                        }));
+                        return Ok(build_wait_payload(
+                            true,
+                            false,
+                            None,
+                            &changes,
+                            changes_truncated,
+                        ));
                     }
                     Ok(None) => {
-                        return Ok(json!({
-                            "matched": false,
-                            "timedOut": true,
-                            "changes": changes
-                        }));
+                        return Ok(build_wait_payload(
+                            false,
+                            true,
+                            None,
+                            &changes,
+                            changes_truncated,
+                        ));
                     }
                     Ok(Some((false, canon))) => {
                         if !target_is_literal_ref {
@@ -1287,28 +1328,35 @@ impl McpBridge {
                     Ok(Some((true, _))) => {
                         let unsub_id = next_req_id();
                         unobserve_within_budget(&mut wait_client, unsub_id, deadline);
-                        return Ok(json!({
-                            "matched": true,
-                            "changes": changes
-                        }));
+                        return Ok(build_wait_payload(
+                            true,
+                            false,
+                            None,
+                            &changes,
+                            changes_truncated,
+                        ));
                     }
                     Ok(None) => {
-                        return Ok(json!({
-                            "matched": false,
-                            "timedOut": true,
-                            "changes": changes
-                        }));
+                        return Ok(build_wait_payload(
+                            false,
+                            true,
+                            None,
+                            &changes,
+                            changes_truncated,
+                        ));
                     }
                     Ok(Some((false, canon))) => {
                         if !target_is_literal_ref {
                             resolved_runtime_ref = canon;
                         }
                         let Some(tail_rem) = remaining_budget(deadline) else {
-                            return Ok(json!({
-                                "matched": false,
-                                "timedOut": true,
-                                "changes": changes
-                            }));
+                            return Ok(build_wait_payload(
+                                false,
+                                true,
+                                None,
+                                &changes,
+                                changes_truncated,
+                            ));
                         };
                         let poll_slice = tail_rem.min(Duration::from_millis(5));
                         match wait_client.read_event_until(Instant::now() + poll_slice) {
@@ -1325,7 +1373,12 @@ impl McpBridge {
                                     }
                                 };
                                 if matches_tail {
-                                    changes.push(ev.data);
+                                    push_wait_change(
+                                        &mut changes,
+                                        &mut changes_bytes,
+                                        &mut changes_truncated,
+                                        ev.data,
+                                    );
                                 }
                             }
                             Ok(_) => {}
@@ -1367,11 +1420,13 @@ impl McpBridge {
                         continue;
                     }
                     if Instant::now() > deadline {
-                        return Ok(json!({
-                            "matched": false,
-                            "timedOut": true,
-                            "changes": changes
-                        }));
+                        return Ok(build_wait_payload(
+                            false,
+                            true,
+                            None,
+                            &changes,
+                            changes_truncated,
+                        ));
                     }
                     let change_data = ev.data;
                     let matches_target = match (
@@ -1403,35 +1458,51 @@ impl McpBridge {
                                 let unsub_id = next_req_id();
                                 unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                                 if event_matches_canon {
-                                    changes.push(change_data.clone());
-                                    return Ok(json!({
-                                        "matched": true,
-                                        "change": change_data,
-                                        "changes": changes
-                                    }));
+                                    push_wait_change(
+                                        &mut changes,
+                                        &mut changes_bytes,
+                                        &mut changes_truncated,
+                                        change_data.clone(),
+                                    );
+                                    return Ok(build_wait_payload(
+                                        true,
+                                        false,
+                                        Some(change_data),
+                                        &changes,
+                                        changes_truncated,
+                                    ));
                                 }
-                                return Ok(json!({
-                                    "matched": true,
-                                    "changes": changes
-                                }));
+                                return Ok(build_wait_payload(
+                                    true,
+                                    false,
+                                    None,
+                                    &changes,
+                                    changes_truncated,
+                                ));
                             }
                             Ok(None) => {
-                                return Ok(json!({
-                                    "matched": false,
-                                    "timedOut": true,
-                                    "changes": changes
-                                }));
+                                return Ok(build_wait_payload(
+                                    false,
+                                    true,
+                                    None,
+                                    &changes,
+                                    changes_truncated,
+                                ));
                             }
                             Ok(Some((false, canon_ref))) => {
-                                if !target_is_literal_ref && let Some(canon) = canon_ref.as_deref()
-                                {
-                                    resolved_runtime_ref = Some(canon.to_string());
+                                if !target_is_literal_ref {
+                                    resolved_runtime_ref = canon_ref.clone();
                                 }
                                 if canon_ref
                                     .as_deref()
                                     .is_some_and(|canon| change_data.r#ref == canon)
                                 {
-                                    changes.push(change_data.clone());
+                                    push_wait_change(
+                                        &mut changes,
+                                        &mut changes_bytes,
+                                        &mut changes_truncated,
+                                        change_data.clone(),
+                                    );
                                 }
                             }
                             Err(err) => {
@@ -1515,11 +1586,13 @@ impl McpBridge {
                                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                                     ) =>
                                 {
-                                    return Ok(json!({
-                                        "matched": false,
-                                        "timedOut": true,
-                                        "changes": changes
-                                    }));
+                                    return Ok(build_wait_payload(
+                                        false,
+                                        true,
+                                        None,
+                                        &changes,
+                                        changes_truncated,
+                                    ));
                                 }
                                 Err(err) => {
                                     let unsub_id = next_req_id();
@@ -1528,14 +1601,21 @@ impl McpBridge {
                                 }
                             }
                         }
-                        changes.push(change_data.clone());
+                        push_wait_change(
+                            &mut changes,
+                            &mut changes_bytes,
+                            &mut changes_truncated,
+                            change_data.clone(),
+                        );
                         let unsub_id = next_req_id();
                         unobserve_within_budget(&mut wait_client, unsub_id, deadline);
-                        return Ok(json!({
-                            "matched": true,
-                            "change": change_data,
-                            "changes": changes
-                        }));
+                        return Ok(build_wait_payload(
+                            true,
+                            false,
+                            Some(change_data),
+                            &changes,
+                            changes_truncated,
+                        ));
                     }
                 }
                 Err(err)
