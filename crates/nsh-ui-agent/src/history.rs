@@ -5,8 +5,11 @@
 //! `[redacted]` secrets), and replays inverse setter actions in reverse order on demand.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
+
+static NEXT_HISTORY_GROUP_ID: AtomicU64 = AtomicU64::new(1);
 
 use serde_json::Value;
 
@@ -39,9 +42,11 @@ pub struct UndoBatchResult {
 struct HistoryState {
     max_batches: usize,
     batches: VecDeque<AgentHistoryBatch>,
-    /// Per-thread active `record_batch` buffers (`depth`, `changes`) so concurrent
-    /// threads never coalesce unrelated operations into one undo batch.
-    active_batches: HashMap<ThreadId, (usize, Vec<ObservedChange>)>,
+    /// Per-thread active `record_batch` buffers (`depth`, `group_id`, `changes`) so
+    /// concurrent threads never coalesce unrelated operations into one undo batch.
+    active_batches: HashMap<ThreadId, (usize, u64, Vec<ObservedChange>)>,
+    /// Closed `record_batch` groups awaiting deferred observer drain from a nested batch.
+    deferred_groups: HashMap<u64, Vec<ObservedChange>>,
 }
 
 impl HistoryState {
@@ -80,6 +85,7 @@ impl AgentHistory {
             max_batches,
             batches: VecDeque::new(),
             active_batches: HashMap::new(),
+            deferred_groups: HashMap::new(),
         }));
         let undoing_threads = Arc::new(Mutex::new(HashSet::<ThreadId>::new()));
 
@@ -105,7 +111,11 @@ impl AgentHistory {
                     return;
                 }
                 let mut st = state_cb.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((_, active)) = st.active_batches.get_mut(&tid) {
+                if let Some(gid) = crate::registry::current_history_group()
+                    && let Some(deferred) = st.deferred_groups.get_mut(&gid)
+                {
+                    deferred.push(change.clone());
+                } else if let Some((_, _, active)) = st.active_batches.get_mut(&tid) {
                     active.push(change.clone());
                 } else {
                     st.push_batch(vec![change.clone()]);
@@ -121,8 +131,11 @@ impl AgentHistory {
                 batch.changes.retain(|ch| ch.r#ref != unmounted_ref);
                 !batch.changes.is_empty()
             });
-            for (_, active) in st.active_batches.values_mut() {
+            for (_, _, active) in st.active_batches.values_mut() {
                 active.retain(|ch| ch.r#ref != unmounted_ref);
+            }
+            for deferred in st.deferred_groups.values_mut() {
+                deferred.retain(|ch| ch.r#ref != unmounted_ref);
             }
         });
 
@@ -142,35 +155,72 @@ impl AgentHistory {
     /// threads keep independent batches.
     pub fn record_batch<R>(&self, f: impl FnOnce() -> R) -> R {
         let tid = std::thread::current().id();
-        {
+        let (group_id, prev_group) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = st
-                .active_batches
-                .entry(tid)
-                .or_insert_with(|| (0, Vec::new()));
+            let entry = st.active_batches.entry(tid).or_insert_with(|| {
+                let gid = crate::registry::current_history_group()
+                    .unwrap_or_else(|| NEXT_HISTORY_GROUP_ID.fetch_add(1, Ordering::Relaxed));
+                (0, gid, Vec::new())
+            });
             entry.0 += 1;
-        }
+            let gid = entry.1;
+            let prev = crate::registry::set_history_group(Some(gid));
+            (gid, prev)
+        };
         struct BatchFlush<'a> {
-            state: &'a Mutex<HistoryState>,
+            state: &'a Arc<Mutex<HistoryState>>,
+            registry_id: u64,
             tid: ThreadId,
+            group_id: u64,
+            prev_group: Option<u64>,
         }
         impl Drop for BatchFlush<'_> {
             fn drop(&mut self) {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let should_remove = if let Some((depth, _)) = st.active_batches.get_mut(&self.tid) {
-                    *depth = depth.saturating_sub(1);
-                    *depth == 0
-                } else {
-                    false
+                crate::registry::set_history_group(self.prev_group);
+                let finished_changes = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let should_remove =
+                        if let Some((depth, _, _)) = st.active_batches.get_mut(&self.tid) {
+                            *depth = depth.saturating_sub(1);
+                            *depth == 0
+                        } else {
+                            false
+                        };
+                    if should_remove {
+                        st.active_batches.remove(&self.tid).map(|(_, _, ch)| ch)
+                    } else {
+                        None
+                    }
                 };
-                if should_remove && let Some((_, changes)) = st.active_batches.remove(&self.tid) {
-                    st.push_batch(changes);
+                if let Some(changes) = finished_changes {
+                    {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.deferred_groups.insert(self.group_id, changes);
+                    }
+                    let state_for_close = Arc::clone(self.state);
+                    let gid = self.group_id;
+                    let close_fn: Box<dyn FnOnce()> = Box::new(move || {
+                        let mut st = state_for_close.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(buffered) = st.deferred_groups.remove(&gid) {
+                            st.push_batch(buffered);
+                        }
+                    });
+                    if let Err(immediate_close) = crate::registry::defer_history_group_close(
+                        self.registry_id,
+                        self.group_id,
+                        close_fn,
+                    ) {
+                        immediate_close();
+                    }
                 }
             }
         }
         let _flush = BatchFlush {
             state: &self.state,
+            registry_id: self.registry.instance_id(),
             tid,
+            group_id,
+            prev_group,
         };
         f()
     }

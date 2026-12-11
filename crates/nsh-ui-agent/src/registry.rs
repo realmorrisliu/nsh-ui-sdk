@@ -57,8 +57,9 @@ struct ActiveBatchCollector {
 struct DeferredObserverState {
     nesting_depth: usize,
     draining: bool,
-    queue: std::collections::VecDeque<(Arc<LiveEntry>, ObservedChange, bool)>,
+    queue: std::collections::VecDeque<(Arc<LiveEntry>, ObservedChange, bool, Option<u64>)>,
     secret_refs_before: HashSet<String>,
+    deferred_group_closers: HashMap<u64, Vec<Box<dyn FnOnce()>>>,
 }
 
 thread_local! {
@@ -68,6 +69,9 @@ thread_local! {
     // `AgentHistory` recognizes our own undo writes without pulling observer-emitted writes
     // into `ActResult.changes` or undo attribution.
     static DELIVERING_OWN_INVOKE_EVENT: Cell<Option<u64>> = const { Cell::new(None) };
+    // Thread-local `AgentHistory::record_batch` group ID carried through deferred observer
+    // delivery so nested batches inside `record_batch()` stay grouped as one undo entry.
+    static CURRENT_HISTORY_GROUP: Cell<Option<u64>> = const { Cell::new(None) };
     // Thread-local nesting depth while delivering events to `observe()` subscribers
     // so synchronous writes triggered inside an observer callback are ALWAYS treated
     // as external writes (advancing `last_external_change_by_id` regardless of ambient
@@ -79,6 +83,38 @@ thread_local! {
     static ACTIVE_BATCH_CHANGES: RefCell<Option<ActiveBatchCollector>> = const { RefCell::new(None) };
     // Shared per-registry deferred observer delivery state on the current thread.
     static DEFERRED_OBSERVERS: RefCell<HashMap<u64, DeferredObserverState>> = RefCell::new(HashMap::new());
+}
+
+pub(crate) fn current_history_group() -> Option<u64> {
+    CURRENT_HISTORY_GROUP.with(Cell::get)
+}
+
+pub(crate) fn set_history_group(group: Option<u64>) -> Option<u64> {
+    CURRENT_HISTORY_GROUP.with(|c| c.replace(group))
+}
+
+/// Defers committing an `AgentHistory::record_batch` group when the current thread still
+/// has queued deferred observer events for that group (e.g. a nested `act_batch()` inside
+/// an outer action handler). Returns `Err(close_fn)` when no deferred events are pending
+/// so the caller can commit immediately.
+pub(crate) fn defer_history_group_close(
+    registry_id: u64,
+    group_id: u64,
+    close_fn: Box<dyn FnOnce()>,
+) -> Result<(), Box<dyn FnOnce()>> {
+    DEFERRED_OBSERVERS.with(|map| {
+        let mut guard = map.borrow_mut();
+        if let Some(st) = guard.get_mut(&registry_id)
+            && st.queue.iter().any(|(_, _, _, g)| *g == Some(group_id))
+        {
+            st.deferred_group_closers
+                .entry(group_id)
+                .or_default()
+                .push(close_fn);
+            return Ok(());
+        }
+        Err(close_fn)
+    })
 }
 
 struct OwnInvokeDeliveryGuard(Option<u64>);
@@ -1879,8 +1915,13 @@ impl AgentRegistry {
                         && (capture_mode_for_reg != CaptureMode::Off || !st.queue.is_empty())))
             {
                 let from_invoke = !from_observer && capture_mode_for_reg == CaptureMode::Invoke;
+                let hist_group = if from_observer {
+                    None
+                } else {
+                    current_history_group()
+                };
                 st.queue
-                    .push_back((Arc::clone(&entry), change.clone(), from_invoke));
+                    .push_back((Arc::clone(&entry), change.clone(), from_invoke, hist_group));
                 return true;
             }
             false
@@ -4030,6 +4071,7 @@ impl AgentRegistry {
         let registry_id = self.instance_id();
         let label = read_label(entry);
         let section = non_empty_opt(entry.scope.section.as_deref());
+        let hist_group = current_history_group();
         DEFERRED_OBSERVERS.with(|map| {
             let mut guard = map.borrow_mut();
             if let Some(st) = guard.get_mut(&registry_id) {
@@ -4046,7 +4088,8 @@ impl AgentRegistry {
                         reason: reason.to_string(),
                         source,
                     };
-                    st.queue.push_back((Arc::clone(entry), change, true));
+                    st.queue
+                        .push_back((Arc::clone(entry), change, true, hist_group));
                 }
             }
         });
@@ -4074,16 +4117,26 @@ impl AgentRegistry {
         struct DrainGuard(u64);
         impl Drop for DrainGuard {
             fn drop(&mut self) {
-                DEFERRED_OBSERVERS.with(|map| {
+                let leftover_closers: Vec<Box<dyn FnOnce()>> = DEFERRED_OBSERVERS.with(|map| {
                     let mut guard = map.borrow_mut();
+                    let mut closers = Vec::new();
                     if let Some(st) = guard.get_mut(&self.0) {
                         st.draining = false;
                         st.secret_refs_before.clear();
-                        if st.nesting_depth == 0 && st.queue.is_empty() {
-                            guard.remove(&self.0);
+                        if st.queue.is_empty() {
+                            for (_, list) in st.deferred_group_closers.drain() {
+                                closers.extend(list);
+                            }
+                            if st.nesting_depth == 0 {
+                                guard.remove(&self.0);
+                            }
                         }
                     }
+                    closers
                 });
+                for close_fn in leftover_closers {
+                    close_fn();
+                }
             }
         }
         let _drain_guard = DrainGuard(registry_id);
@@ -4123,12 +4176,14 @@ impl AgentRegistry {
         }
         // Drain strictly FIFO so nested batch events and subscriber-emitted changes
         // execute strictly in chronological order behind earlier pending events.
-        while let Some((entry, mut change, from_invoke)) = DEFERRED_OBSERVERS.with(|map| {
-            let mut guard = map.borrow_mut();
-            guard
-                .get_mut(&registry_id)
-                .and_then(|st| st.queue.pop_front())
-        }) {
+        while let Some((entry, mut change, from_invoke, hist_group)) =
+            DEFERRED_OBSERVERS.with(|map| {
+                let mut guard = map.borrow_mut();
+                guard
+                    .get_mut(&registry_id)
+                    .and_then(|st| st.queue.pop_front())
+            })
+        {
             let (still_same_reg, reg_unmounted_secret, reg_unmounted_hidden, subs) = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let same = inner
@@ -4148,51 +4203,69 @@ impl AgentRegistry {
                     inner.subscriptions.clone(),
                 )
             };
-            // Recheck visibility at delivery time for ALL queued events (both invoke and
-            // settle-queued) so hidden controls never leak to subscribers or IPC observers.
-            if hidden_refs.contains(&change.r#ref)
+            let hidden = hidden_refs.contains(&change.r#ref)
                 || reg_unmounted_hidden
-                || (still_same_reg && Self::is_hidden_fail_closed(&entry))
-            {
-                continue;
-            }
-            // Recheck secrecy right before delivering each event so an earlier synchronous
-            // observer that marks a control secret immediately redacts subsequent deliveries.
-            let now_secret = secret_refs.contains(&change.r#ref)
-                || reg_unmounted_secret
-                || (still_same_reg && Self::is_secret_fail_closed(&entry));
-            if now_secret {
-                secret_refs.insert(change.r#ref.clone());
-                change.value = Value::String(REDACTED.to_string());
-                change.previous = Value::String(REDACTED.to_string());
-            }
-            struct FlushObserverGuard;
-            impl Drop for FlushObserverGuard {
-                fn drop(&mut self) {
-                    DELIVERING_TO_OBSERVERS.with(|c| c.set(c.get().saturating_sub(1)));
+                || (still_same_reg && Self::is_hidden_fail_closed(&entry));
+            if !hidden {
+                // Recheck secrecy right before delivering each event so an earlier synchronous
+                // observer that marks a control secret immediately redacts subsequent deliveries.
+                let now_secret = secret_refs.contains(&change.r#ref)
+                    || reg_unmounted_secret
+                    || (still_same_reg && Self::is_secret_fail_closed(&entry));
+                if now_secret {
+                    secret_refs.insert(change.r#ref.clone());
+                    change.value = Value::String(REDACTED.to_string());
+                    change.previous = Value::String(REDACTED.to_string());
                 }
-            }
-            DELIVERING_TO_OBSERVERS.with(|c| c.set(c.get() + 1));
-            let _flush_obs_guard = FlushObserverGuard;
-            with_source(ChangeSource::Programmatic, || {
-                if from_invoke {
-                    // Deliver outside `CaptureScopeGuard` so observer-emitted writes are NEVER
-                    // captured into `ActResult.changes`, while marking this specific delivery
-                    // as our own invoke write for `AgentHistory`'s undo observer.
-                    let _own = OwnInvokeDeliveryGuard::set(Some(registry_id));
-                    for sub in &subs {
-                        if matches_observe_options(&change, &sub.options) {
-                            (sub.listener)(&change);
-                        }
-                    }
-                } else {
-                    for sub in &subs {
-                        if matches_observe_options(&change, &sub.options) {
-                            (sub.listener)(&change);
-                        }
+                struct FlushObserverGuard {
+                    prev_group: Option<u64>,
+                }
+                impl Drop for FlushObserverGuard {
+                    fn drop(&mut self) {
+                        set_history_group(self.prev_group);
+                        DELIVERING_TO_OBSERVERS.with(|c| c.set(c.get().saturating_sub(1)));
                     }
                 }
-            });
+                DELIVERING_TO_OBSERVERS.with(|c| c.set(c.get() + 1));
+                let prev_group = set_history_group(hist_group);
+                let _flush_obs_guard = FlushObserverGuard { prev_group };
+                with_source(ChangeSource::Programmatic, || {
+                    if from_invoke {
+                        // Deliver outside `CaptureScopeGuard` so observer-emitted writes are NEVER
+                        // captured into `ActResult.changes`, while marking this specific delivery
+                        // as our own invoke write for `AgentHistory`'s undo observer.
+                        let _own = OwnInvokeDeliveryGuard::set(Some(registry_id));
+                        for sub in &subs {
+                            if matches_observe_options(&change, &sub.options) {
+                                (sub.listener)(&change);
+                            }
+                        }
+                    } else {
+                        for sub in &subs {
+                            if matches_observe_options(&change, &sub.options) {
+                                (sub.listener)(&change);
+                            }
+                        }
+                    }
+                });
+            }
+            // If this was the last queued event for a closed `record_batch` group, commit
+            // that group immediately so its undo entry stays in exact chronological position.
+            if let Some(gid) = hist_group {
+                let ready_closers: Vec<Box<dyn FnOnce()>> = DEFERRED_OBSERVERS.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    if let Some(st) = guard.get_mut(&registry_id)
+                        && !st.queue.iter().any(|(_, _, _, g)| *g == Some(gid))
+                    {
+                        st.deferred_group_closers.remove(&gid).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
+                });
+                for close_fn in ready_closers {
+                    close_fn();
+                }
+            }
         }
     }
 

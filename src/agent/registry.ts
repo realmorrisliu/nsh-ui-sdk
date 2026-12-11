@@ -335,7 +335,10 @@ function isHidden(entry: RegistryEntry): boolean {
 
 function isDisabled(entry: RegistryEntry): boolean {
   if (entry.external) {
-    return Boolean(entry.external.disabled?.());
+    if (entry.external.disabled) {
+      return Boolean(entry.external.disabled());
+    }
+    return entry.external.state().disabled === true;
   }
   const inst = entry.instance;
   if (!inst) return false;
@@ -3061,7 +3064,11 @@ export function createAgentRegistryApi(): Agent {
     // Build ONE immutable JSON-native request snapshot LAZILY only on guarded
     // confirmation/approval flows so unguarded in-process actions keep non-JSON
     // arguments (and properties with throwing getters) completely opaque.
+    // `approvedArgsJson` uses canonical sorted-key JSON for credential signing & comparison,
+    // while `approvedOriginalArgsJson` preserves the caller's original property order for
+    // invoking the handler once approved.
     let approvedArgsJson: string | undefined;
+    let approvedOriginalArgsJson: string | undefined;
     let authSnapshotReq: AgentActionRequest | undefined;
     let snapshotEvaluated = false;
     const ensureGuardedSnapshot = (): boolean => {
@@ -3070,17 +3077,23 @@ export function createAgentRegistryApi(): Agent {
         try {
           if (isJsonNativeValue(authArgs)) {
             approvedArgsJson = canonicalJsonStringify(authArgs);
+            approvedOriginalArgsJson = JSON.stringify(authArgs);
             authSnapshotReq = {
               ...authReq,
-              args: JSON.parse(approvedArgsJson) as unknown[],
+              args: JSON.parse(approvedOriginalArgsJson) as unknown[],
             };
           }
         } catch {
           approvedArgsJson = undefined;
+          approvedOriginalArgsJson = undefined;
           authSnapshotReq = undefined;
         }
       }
-      return approvedArgsJson !== undefined && authSnapshotReq !== undefined;
+      return (
+        approvedArgsJson !== undefined &&
+        approvedOriginalArgsJson !== undefined &&
+        authSnapshotReq !== undefined
+      );
     };
 
     const effectiveTwoPhase = options.twoPhaseConfirm ?? twoPhaseConfirm;
@@ -3162,7 +3175,9 @@ export function createAgentRegistryApi(): Agent {
           }
           sharedHostApprovals.delete(step.approvalId);
           approvalBound = true;
-          approvedValidatedArgs = JSON.parse(rec.argsJson) as unknown[];
+          approvedValidatedArgs = JSON.parse(
+            approvedOriginalArgsJson!
+          ) as unknown[];
         } else {
           const MAX_PENDING_HOST_APPROVALS = 64;
           const MAX_APPROVAL_ARGS_BYTES = 64 * 1024;
@@ -3285,7 +3300,9 @@ export function createAgentRegistryApi(): Agent {
             };
           }
           approvalBound = true;
-          approvedValidatedArgs = JSON.parse(approvedArgsJson) as unknown[];
+          approvedValidatedArgs = JSON.parse(
+            approvedOriginalArgsJson!
+          ) as unknown[];
         } else {
           let token: string;
           try {
@@ -3346,7 +3363,9 @@ export function createAgentRegistryApi(): Agent {
           };
         }
         approvalBound = true;
-        approvedValidatedArgs = JSON.parse(approvedArgsJson) as unknown[];
+        approvedValidatedArgs = JSON.parse(
+          approvedOriginalArgsJson!
+        ) as unknown[];
       } else if (effectiveTwoPhase) {
         if (!ensureGuardedSnapshot() || !authSnapshotReq || approvedArgsJson === undefined) {
           return {
