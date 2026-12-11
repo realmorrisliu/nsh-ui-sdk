@@ -33,9 +33,16 @@ fn confirm_token_error_detail(err: ConfirmTokenError) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureMode {
+    Off,
+    Invoke,
+    Settle(ChangeSource),
+}
+
 struct ActiveBatchCollector {
     registry_id: u64,
-    capturing: bool,
+    capture_mode: CaptureMode,
     changes: Vec<ObservedChange>,
     unmounted_secret_refs: HashSet<String>,
 }
@@ -43,29 +50,37 @@ struct ActiveBatchCollector {
 thread_local! {
     static ACTIVE_SOURCE: Cell<Option<ChangeSource>> = const { Cell::new(None) };
     // Per-thread active batch change collector keyed by registry instance_id, with
-    // `capturing` toggled strictly around synchronous handler invocation + diffing so
-    // `on_settle` pointer updates never leak into `ActResult.changes`.
+    // `capture_mode` distinguishing synchronous handler invocation (`Invoke`) from
+    // source-filtered reactive settle flushes (`Settle(ChangeSource)`).
     static ACTIVE_BATCH_CHANGES: RefCell<Option<ActiveBatchCollector>> = const { RefCell::new(None) };
 }
 
 struct CaptureScopeGuard {
-    prev_capturing: bool,
+    prev_mode: CaptureMode,
 }
 
 impl CaptureScopeGuard {
-    fn enter(registry_id: u64) -> Self {
-        let prev_capturing = ACTIVE_BATCH_CHANGES.with(|slot| {
+    fn enter_mode(registry_id: u64, mode: CaptureMode) -> Self {
+        let prev_mode = ACTIVE_BATCH_CHANGES.with(|slot| {
             let mut guard = slot.borrow_mut();
             if let Some(col) = guard.as_mut()
                 && col.registry_id == registry_id
             {
-                let prev = col.capturing;
-                col.capturing = true;
+                let prev = col.capture_mode;
+                col.capture_mode = mode;
                 return prev;
             }
-            false
+            CaptureMode::Off
         });
-        Self { prev_capturing }
+        Self { prev_mode }
+    }
+
+    fn enter(registry_id: u64) -> Self {
+        Self::enter_mode(registry_id, CaptureMode::Invoke)
+    }
+
+    fn enter_settle(registry_id: u64, source: ChangeSource) -> Self {
+        Self::enter_mode(registry_id, CaptureMode::Settle(source))
     }
 }
 
@@ -73,7 +88,7 @@ impl Drop for CaptureScopeGuard {
     fn drop(&mut self) {
         ACTIVE_BATCH_CHANGES.with(|slot| {
             if let Some(col) = slot.borrow_mut().as_mut() {
-                col.capturing = self.prev_capturing;
+                col.capture_mode = self.prev_mode;
             }
         });
     }
@@ -1639,10 +1654,16 @@ impl AgentRegistry {
             let mut guard = slot.borrow_mut();
             if let Some(col) = guard.as_mut()
                 && col.registry_id == registry_id
-                && col.capturing
             {
-                col.changes.push(change.clone());
-                return true;
+                let should_capture = match col.capture_mode {
+                    CaptureMode::Off => false,
+                    CaptureMode::Invoke => true,
+                    CaptureMode::Settle(expected_src) => source == expected_src,
+                };
+                if should_capture {
+                    col.changes.push(change.clone());
+                    return true;
+                }
             }
             false
         });
@@ -1768,6 +1789,17 @@ impl AgentRegistry {
             registry: self.clone(),
             id,
         }
+    }
+
+    /// Returns `true` while an `act_batch` action invocation is actively capturing writes
+    /// for this registry on the current thread (excluding settle callbacks and other threads).
+    pub(crate) fn is_capturing_invoke_on_current_thread(&self) -> bool {
+        let registry_id = self.instance_id();
+        ACTIVE_BATCH_CHANGES.with(|slot| {
+            slot.borrow().as_ref().is_some_and(|col| {
+                col.registry_id == registry_id && col.capture_mode == CaptureMode::Invoke
+            })
+        })
     }
 
     /// Returns whether the live control identified by `ref_id` is currently secret/masked.
@@ -2209,7 +2241,7 @@ impl AgentRegistry {
                 let prev = ACTIVE_BATCH_CHANGES.with(|slot| {
                     slot.borrow_mut().replace(ActiveBatchCollector {
                         registry_id,
-                        capturing: false,
+                        capture_mode: CaptureMode::Off,
                         changes: Vec::new(),
                         unmounted_secret_refs: HashSet::new(),
                     })
@@ -2856,7 +2888,8 @@ impl AgentRegistry {
             // scraping unrelated siblings that could be mutated concurrently by other threads);
             // for Ok, Stage 8 captures the target's final settled state.
             self.scrub_captured_secret_events(&secret_refs_before, invoke_change_start);
-            if matches!(out, ActionOutcome::Pending) && !is_hidden(&entry) {
+            if matches!(out, ActionOutcome::Pending | ActionOutcome::Error(_)) && !is_hidden(&entry)
+            {
                 let was_secret = is_secret(&entry, &before_state);
                 let after_raw = read_raw_state(&entry);
                 let secret_event = was_secret || is_secret(&entry, &after_raw);
@@ -2895,7 +2928,12 @@ impl AgentRegistry {
 
         // Stage 8: Settle, verify & auto-observe.
         if ok {
-            self.run_settle(options);
+            if exec_source == ChangeSource::Agent {
+                let _settle_cap = CaptureScopeGuard::enter_settle(self.instance_id(), exec_source);
+                with_source(exec_source, || self.run_settle(options));
+            } else {
+                self.run_settle(options);
+            }
             // Re-scrub captured batch events after settle in case a settle callback
             // marked a control secret/masked after a synchronous event was emitted.
             self.scrub_captured_secret_events(&secret_refs_before, invoke_change_start);

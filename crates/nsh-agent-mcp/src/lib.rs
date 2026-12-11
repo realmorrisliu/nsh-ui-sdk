@@ -88,6 +88,16 @@ fn normalize_app_slug(app: &str) -> String {
         .collect()
 }
 
+fn infer_app_from_socket_filename(socket_path: &Path) -> Option<String> {
+    let stem = socket_path.file_stem().and_then(|s| s.to_str())?;
+    let (prefix, suffix) = stem.rsplit_once('-')?;
+    if !prefix.is_empty() && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+        Some(prefix.to_string())
+    } else {
+        None
+    }
+}
+
 fn app_identity_matches(
     advertised_app: Option<&str>,
     socket_path: &Path,
@@ -99,16 +109,8 @@ fn app_identity_matches(
     }
     // Filename-inferred identity (when `ping.app` is omitted) allows slug normalization.
     if let Some(stem) = socket_path.file_stem().and_then(|s| s.to_str()) {
-        let inferred = match stem.rsplit_once('-') {
-            Some((prefix, suffix))
-                if !prefix.is_empty()
-                    && !suffix.is_empty()
-                    && suffix.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                prefix
-            }
-            _ => stem,
-        };
+        let inferred =
+            infer_app_from_socket_filename(socket_path).unwrap_or_else(|| stem.to_string());
         if inferred.eq_ignore_ascii_case(expected_app)
             || inferred.eq_ignore_ascii_case(&normalize_app_slug(expected_app))
         {
@@ -356,7 +358,6 @@ where
         return Ok(CliAction::List { discovery_dir });
     }
 
-    let socket_path = resolve_socket_path_in(socket.as_deref(), app.as_deref(), &discovery_dir)?;
     let has_explicit_socket = socket
         .as_deref()
         .map(str::trim)
@@ -364,18 +365,57 @@ where
     let has_env_socket = std::env::var(ENV_SOCKET_PATH)
         .ok()
         .is_some_and(|s| !s.trim().is_empty());
-    let app_selector = if !has_explicit_socket {
-        app.as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|a| (a.to_string(), discovery_dir.clone()))
+    let explicit_app = app
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    // When neither `--socket`, `--app`, nor `NSH_AGENT_SOCKET` is given, inspect the
+    // discovered lone socket once so we retain its original app identity (binding reconnects
+    // strictly to that app instead of silently switching to an unrelated app on exit).
+    let (socket_path, app_selector, auto_discovery_dir) = if !has_explicit_socket
+        && explicit_app.is_none()
+        && !has_env_socket
+    {
+        let discovered = list_live_sockets_in(&discovery_dir);
+        match discovered.as_slice() {
+            [only] => {
+                let bound = only
+                    .app
+                    .clone()
+                    .or_else(|| infer_app_from_socket_filename(&only.path));
+                let selector = bound.map(|a| (a, discovery_dir.clone()));
+                (only.path.clone(), selector, None)
+            }
+            [] => (default_socket_path(), None, None),
+            many => {
+                let labels: Vec<String> = many
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "{} ({})",
+                            s.app.as_deref().unwrap_or("unknown"),
+                            s.path.display()
+                        )
+                    })
+                    .collect();
+                return Err(format!(
+                    "multiple live nsh-agent sockets found in `{}`: {}; pass `--app <name>` or `--socket <path>` (or run `--list`)",
+                    discovery_dir.display(),
+                    labels.join(", ")
+                ));
+            }
+        }
     } else {
-        None
-    };
-    let auto_discovery_dir = if !has_explicit_socket && app_selector.is_none() && !has_env_socket {
-        Some(discovery_dir)
-    } else {
-        None
+        let path =
+            resolve_socket_path_in(socket.as_deref(), explicit_app.as_deref(), &discovery_dir)?;
+        let selector = if !has_explicit_socket {
+            explicit_app.map(|a| (a, discovery_dir))
+        } else {
+            None
+        };
+        (path, selector, None)
     };
     Ok(CliAction::Run {
         socket_path,
@@ -509,9 +549,10 @@ impl McpBridge {
         }
 
         if let Some(dir) = self.config.discovery_dir.clone() {
-            // Auto-discovered bridge (no explicit `--socket` / `--app`): try cached path first,
-            // and if it disappeared (e.g. app restarted on a new PID path), rediscover a lone
-            // live socket in the same discovery directory.
+            // Auto-discovered bridge (constructed programmatically with `with_discovery_dir`):
+            // bind strictly to the original app identity (from `ping.app` or `<app>-<pid>.sock`
+            // stem) so a restart of the same app reconnects cleanly, while exit + launch of a
+            // DIFFERENT app never silently switches the session.
             let cached_deadline = deadline.map(|dl| {
                 let rem = dl.saturating_duration_since(Instant::now());
                 let probe_cap = (rem / 2)
@@ -519,63 +560,48 @@ impl McpBridge {
                     .max(Duration::from_millis(1));
                 Instant::now() + probe_cap
             });
-            if let Ok(client) = connect_once(
+            if let Ok(mut client) = connect_once(
                 &self.config.socket_path,
                 self.config.timeout,
                 cached_deadline,
             ) {
-                return Ok(client);
-            }
-            if let Some(dl) = deadline
-                && Instant::now() >= dl
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "IPC socket rediscovery exceeded deadline",
-                ));
-            }
-            let discovered = match deadline {
-                Some(dl) => discover_sockets_in_until(&dir, dl),
-                None => list_live_sockets_in(&dir),
-            };
-            match discovered.as_slice() {
-                [only] => {
-                    self.config.socket_path = only.path.clone();
-                    return connect_once(&self.config.socket_path, self.config.timeout, deadline);
-                }
-                [] => {
-                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "IPC socket rediscovery exceeded deadline",
-                        ));
+                let ping_req = IpcRequest::new(IpcId::Number(0), "ping", json!({}));
+                let ping_res = match cached_deadline {
+                    Some(dl) => client.send_until(&ping_req, dl),
+                    None => client.send(&ping_req),
+                };
+                if let Ok(resp) = ping_res
+                    && resp.ok
+                    && let Ok(ping) =
+                        serde_json::from_value::<PingResult>(resp.result.unwrap_or(Value::Null))
+                    && ping.protocol == PROTOCOL_VERSION
+                {
+                    let identity = ping
+                        .app
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| infer_app_from_socket_filename(&self.config.socket_path));
+                    if let Some(app) = identity {
+                        self.config.app_selector = Some((app, dir));
+                        self.config.discovery_dir = None;
+                    } else {
+                        // Cannot establish a stable app identity -> pin to this socket path
+                        // instead of risking silently switching to a different app on reconnect.
+                        self.config.discovery_dir = None;
                     }
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("no live nsh-agent socket found in `{}`", dir.display()),
-                    ));
-                }
-                many => {
-                    let labels: Vec<String> = many
-                        .iter()
-                        .map(|s| {
-                            format!(
-                                "{} ({})",
-                                s.app.as_deref().unwrap_or("unknown"),
-                                s.path.display()
-                            )
-                        })
-                        .collect();
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "multiple live nsh-agent sockets found in `{}`: {}; pass `--app <name>` or `--socket <path>`",
-                            dir.display(),
-                            labels.join(", ")
-                        ),
-                    ));
+                    return Ok(client);
                 }
             }
+            // Cached path failed before first successful ping: only rediscover if we can
+            // establish a stable app identity from the original `<app>-<pid>.sock` filename.
+            if let Some(app) = infer_app_from_socket_filename(&self.config.socket_path) {
+                self.config.app_selector = Some((app, dir));
+                self.config.discovery_dir = None;
+                return self.connect_client(deadline);
+            }
+            return connect_once(&self.config.socket_path, self.config.timeout, deadline);
         }
 
         connect_once(&self.config.socket_path, self.config.timeout, deadline)

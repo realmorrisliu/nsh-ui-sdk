@@ -270,13 +270,18 @@ impl AgentHistory {
         earliest_prev.reverse();
 
         // Install the external-edit observer BEFORE taking the initial planning snapshot so
-        // any user edit arriving during planning or step execution is guaranteed to be seen.
+        // any user or independent programmatic edit arriving during planning, settle, or step
+        // execution is guaranteed to be seen (distinguishing our own inverse-step invocations
+        // from independent `ChangeSource::Programmatic` writes).
         let external_edited_during_undo: Arc<Mutex<HashMap<(String, String), Value>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let ext_writer = Arc::clone(&external_edited_during_undo);
+        let reg_for_ext = self.registry.clone();
         let _ext_guard = self.registry.observe(
             move |change| {
-                if change.source != ChangeSource::Programmatic {
+                let is_undo_invocation = change.source == ChangeSource::Programmatic
+                    && reg_for_ext.is_capturing_invoke_on_current_thread();
+                if !is_undo_invocation {
                     ext_writer.lock().unwrap_or_else(|e| e.into_inner()).insert(
                         (change.r#ref.clone(), change.key.clone()),
                         change.value.clone(),

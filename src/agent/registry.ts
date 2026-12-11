@@ -1446,10 +1446,14 @@ function cloneStateValue(value: unknown, depth = 0): unknown {
     return new Date(value.getTime());
   }
   if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
-    return cloneStateValue(
-      (value as { toJSON: () => unknown }).toJSON(),
-      depth + 1
-    );
+    try {
+      return cloneStateValue(
+        (value as { toJSON: () => unknown }).toJSON(),
+        depth + 1
+      );
+    } catch {
+      return undefined;
+    }
   }
   if (Array.isArray(value)) {
     return value.map((item) => cloneStateValue(item, depth + 1));
@@ -1465,12 +1469,22 @@ function snapshotVisibleRedactedStates(): Map<string, VisibleInvokeSnapshot> {
   const out = new Map<string, VisibleInvokeSnapshot>();
   for (const entry of entriesByRef.values()) {
     if (isHidden(entry)) continue;
-    const raw = cloneStateValue(readRawState(entry)) as Record<string, unknown>;
     const secret = isSecret(entry);
     const comp = serializeEntry(entry);
     const state = cloneStateValue(
       extractRedactedState(comp) ?? {}
     ) as Record<string, unknown>;
+    // Only clone public serialized keys from raw state (never touching private store fields
+    // that aren't exposed in snapshots, and only needed when `secret` redacts `state`).
+    const raw: Record<string, unknown> = {};
+    if (secret) {
+      const liveRaw = readRawState(entry);
+      for (const key of Object.keys(state)) {
+        if (key in liveRaw) {
+          raw[key] = cloneStateValue(liveRaw[key]);
+        }
+      }
+    }
     out.set(entry.ref, { entry, comp, state, raw, secret });
   }
   return out;
@@ -1623,15 +1637,7 @@ function finalizeTsxInvokeChanges(
         });
       } else {
         const rawChangedForSecret =
-          secretEvent &&
-          !deepSameValue(
-            key in before.raw && before.raw[key] !== undefined
-              ? before.raw[key]
-              : null,
-            key in after.raw && after.raw[key] !== undefined
-              ? after.raw[key]
-              : null
-          );
+          secretEvent && !deepSameValue(rawPrev ?? null, rawNext ?? null);
         if (deepSameValue(serPrev, serNext) && !rawChangedForSecret) continue;
         entryMutated = true;
         const prevVal = secretEvent ? REDACTED : serPrev;
@@ -2746,15 +2752,7 @@ export function createAgentRegistryApi(): Agent {
               });
             } else {
               const rawChangedForSecret =
-                secretEvent &&
-                !deepSameValue(
-                  key in beforeTarget.raw && beforeTarget.raw[key] !== undefined
-                    ? beforeTarget.raw[key]
-                    : null,
-                  key in afterRaw && afterRaw[key] !== undefined
-                    ? afterRaw[key]
-                    : null
-                );
+                secretEvent && !deepSameValue(rawPrev ?? null, rawNext ?? null);
               if (deepSameValue(serPrev, serNext) && !rawChangedForSecret) {
                 continue;
               }

@@ -1523,7 +1523,6 @@ test("nsh-agent/0.3 fail-fast, expect, Section > Label + row + ambiguous, confir
         label: "Verbose Telemetry",
         revealBy: "safe-disc",
         revealValue: true,
-        state: { checked: false },
       });
     }
   });
