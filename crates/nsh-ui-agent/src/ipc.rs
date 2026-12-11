@@ -787,6 +787,16 @@ pub fn discover_sockets_in_until(dir: &Path, deadline: Instant) -> Vec<Discovere
 }
 
 /// Scans `dir` for live `nsh-agent/0.3` sockets within `deadline`, returning
+/// Scans `dir` for live `nsh-agent/0.3` sockets using `per_probe_timeout` per candidate
+/// and returns `(discovered, scan_complete)`. When `scan_complete` is `false`, at least
+/// one candidate socket timed out during probing so uniqueness cannot be assumed.
+pub fn discover_sockets_in_checked(
+    dir: &Path,
+    per_probe_timeout: Duration,
+) -> (Vec<DiscoveredSocket>, bool) {
+    discover_sockets_in_bounded(dir, per_probe_timeout, None)
+}
+
 /// `(discovered, scan_complete)`. When `scan_complete` is `false`, `deadline` expired
 /// before all candidate entries were probed so uniqueness cannot be assumed.
 pub fn discover_sockets_in_until_checked(

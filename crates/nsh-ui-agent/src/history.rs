@@ -1399,25 +1399,28 @@ fn resolve_inverse_step(
                 //   when the previous option value has been removed.
                 // - When `prev == ""` and no enabled `""` option exists (including when the
                 //   closed option list became empty), use `clearSelection` if available.
-                if let Some((true, Some(items))) = registry.closed_control_items(ref_id) {
-                    let prev_str = prev.as_str();
-                    let exact_enabled_exists = prev_str.is_some_and(|target| {
-                        items
+                let closed_items = registry.closed_control_items(ref_id);
+                let prev_str = prev.as_str();
+                if let Some((is_closed, items_opt)) = closed_items {
+                    let exact_enabled_exists = match (&items_opt, prev_str) {
+                        (Some(items), Some(target)) => items
                             .iter()
-                            .any(|item| !item.is_disabled() && item.value == target)
-                    });
-                    // Only fall back to `clearSelection` for `prev == ""` on controls that
-                    // explicitly represent no-selection as `""` (e.g. `combobox`); on `select`
-                    // controls where no-selection is `null`, a removed/disabled `""` option is
-                    // unavailable and must NOT falsely clear the selection to `null`.
-                    if prev_str == Some("") && !exact_enabled_exists && comp.component == "combobox"
+                            .any(|item| !item.is_disabled() && item.value == target),
+                        _ => false,
+                    };
+                    // On `combobox` controls (both open and closed), `""` represents no
+                    // selection: prefer `clearSelection` when available unless a real
+                    // enabled `""` option exists. On `select` controls where no-selection
+                    // is `null`, a removed/disabled `""` option is unavailable and must NOT
+                    // falsely clear the selection to `null`.
+                    if comp.component == "combobox"
+                        && prev_str == Some("")
+                        && !exact_enabled_exists
+                        && has("clearSelection")
                     {
-                        if has("clearSelection") {
-                            return Some(AgentStep::new(ref_id, "clearSelection"));
-                        }
-                        return None;
+                        return Some(AgentStep::new(ref_id, "clearSelection"));
                     }
-                    if !exact_enabled_exists {
+                    if is_closed && items_opt.is_some() && !exact_enabled_exists {
                         return None;
                     }
                 }

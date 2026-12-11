@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use nsh_ui_agent::ipc::{
     DiscoveredSocket, IpcClient, PingResult, app_socket_prefix_in, default_socket_dir,
-    default_socket_path, discover_sockets_in, discover_sockets_in_until_checked,
+    default_socket_path, discover_sockets_in, discover_sockets_in_checked,
+    discover_sockets_in_until_checked,
 };
 use nsh_ui_agent::{IpcId, IpcRequest, PROTOCOL_VERSION, mcp_tool_definitions};
 use serde_json::{Value, json};
@@ -156,7 +157,7 @@ fn resolve_socket_path_bounded(
     let discover = |dir: &Path| -> (Vec<DiscoveredSocket>, bool) {
         match overall_deadline {
             Some(dl) => discover_sockets_in_until_checked(dir, dl),
-            None => (list_live_sockets_in(dir), true),
+            None => discover_sockets_in_checked(dir, Duration::from_millis(300)),
         }
     };
     if let Some(app) = app_name {
@@ -1128,8 +1129,8 @@ impl McpBridge {
 
         // Use a dedicated IPC connection bounded strictly by the wait deadline
         // (including socket connect + app validation) so slow/saturated servers cannot exceed `timeoutMs`.
-        let mut wait_client = match self.connect_client(Some(deadline)) {
-            Ok((client, _)) => client,
+        let (mut wait_client, pre_probed) = match self.connect_client(Some(deadline)) {
+            Ok(pair) => pair,
             Err(err)
                 if matches!(
                     err.kind(),
@@ -1149,6 +1150,49 @@ impl McpBridge {
                 ));
             }
         };
+        // Verify that the wait connection targets the same live registry instance as any
+        // cached `self.client`. If the app rebound its socket to a new instance, drop the
+        // stale `self.client` immediately so a subsequent `nsh_act` using refs returned by
+        // `nsh_wait` never routes to the old registry instance.
+        let wait_instance = match pre_probed {
+            Some(inst) => inst,
+            None => match Self::probe_server_instance_optional(&mut wait_client, deadline) {
+                Ok(inst) => inst,
+                Err(_) => {
+                    drop(wait_client);
+                    match IpcClient::connect_until(&self.config.socket_path, deadline) {
+                        Ok(c) => {
+                            wait_client = c;
+                            None
+                        }
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            return Ok(json!({
+                                "matched": false,
+                                "timedOut": true,
+                                "changes": []
+                            }));
+                        }
+                        Err(err) => {
+                            return Err(format!(
+                                "Failed to reconnect to NSH agent socket `{}` after identity probe failure: {err}",
+                                self.config.socket_path.display()
+                            ));
+                        }
+                    }
+                }
+            },
+        };
+        if self.client.is_some()
+            && (wait_instance.is_none() || self.connected_instance != wait_instance)
+        {
+            self.client = None;
+            self.connected_instance = None;
+        }
 
         let mut next_id = 1i64;
         let mut next_req_id = || {
@@ -1396,8 +1440,15 @@ impl McpBridge {
                 *truncated = true;
             }
         };
+        // Track every runtime `ref` canonically verified for a named wait selector so
+        // buffered changes emitted before a remount are retained across the remount boundary.
+        let mut verified_named_refs = std::collections::HashSet::<String>::new();
+        if !target_is_literal_ref && let Some(ref initial_ref) = resolved_runtime_ref {
+            verified_named_refs.insert(initial_ref.clone());
+        }
         let drain_buffered_matching = |client: &mut IpcClient,
                                        canon_ref: Option<&str>,
+                                       verified_refs: &std::collections::HashSet<String>,
                                        list: &mut Vec<nsh_ui_agent::ObservedChange>,
                                        bytes: &mut usize,
                                        truncated: &mut bool| {
@@ -1406,7 +1457,13 @@ impl McpBridge {
                     continue;
                 }
                 let matches = match (canon_ref, target_ref.as_deref()) {
-                    (Some(c), _) => ev.data.r#ref == c,
+                    (Some(c), _) if ev.data.r#ref == c => true,
+                    (Some(_), Some(raw_target)) => {
+                        !target_is_literal_ref
+                            && verified_refs.contains(&ev.data.r#ref)
+                            && matches_change_target(&ev.data, raw_target)
+                    }
+                    (Some(_), None) => false,
                     (None, None) => true,
                     (None, Some(raw_target)) => {
                         !target_is_literal_ref && matches_change_target(&ev.data, raw_target)
@@ -1422,11 +1479,12 @@ impl McpBridge {
                                   timed_out: bool,
                                   mut change: Option<nsh_ui_agent::ObservedChange>,
                                   canon_ref: Option<&str>,
+                                  verified_refs: &std::collections::HashSet<String>,
                                   list: &mut Vec<nsh_ui_agent::ObservedChange>,
                                   bytes: &mut usize,
                                   truncated: &mut bool|
          -> Result<Value, String> {
-            drain_buffered_matching(client, canon_ref, list, bytes, truncated);
+            drain_buffered_matching(client, canon_ref, verified_refs, list, bytes, truncated);
             if client.is_subscription_dropped(&sub_id) {
                 return Err(format!(
                     "IPC observe subscription `{sub_id}` was dropped by server due to event overflow while waiting"
@@ -1468,6 +1526,9 @@ impl McpBridge {
             let id = next_req_id();
             match check_expect(&mut wait_client, id, r, exp, deadline) {
                 Ok(Some((true, canon))) => {
+                    if !target_is_literal_ref && let Some(ref c) = canon {
+                        verified_named_refs.insert(c.clone());
+                    }
                     let unsub_id = next_req_id();
                     unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                     // For named waits where the target is absent (`canon == None`, e.g.
@@ -1484,6 +1545,7 @@ impl McpBridge {
                         false,
                         None,
                         payload_canon,
+                        &verified_named_refs,
                         &mut changes,
                         &mut changes_bytes,
                         &mut changes_truncated,
@@ -1502,12 +1564,14 @@ impl McpBridge {
                         true,
                         None,
                         resolved_runtime_ref.as_deref(),
+                        &verified_named_refs,
                         &mut changes,
                         &mut changes_bytes,
                         &mut changes_truncated,
                     );
                 }
                 Ok(Some((false, Some(canon)))) if !target_is_literal_ref => {
+                    verified_named_refs.insert(canon.clone());
                     resolved_runtime_ref = Some(canon);
                 }
                 Ok(Some((false, _))) => {}
@@ -1539,6 +1603,7 @@ impl McpBridge {
                     true,
                     None,
                     resolved_runtime_ref.as_deref(),
+                    &verified_named_refs,
                     &mut changes,
                     &mut changes_bytes,
                     &mut changes_truncated,
@@ -1554,6 +1619,9 @@ impl McpBridge {
                 let id = next_req_id();
                 match check_expect(&mut wait_client, id, r, exp, deadline) {
                     Ok(Some((true, canon))) => {
+                        if !target_is_literal_ref && let Some(ref c) = canon {
+                            verified_named_refs.insert(c.clone());
+                        }
                         let unsub_id = next_req_id();
                         unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                         let payload_canon = if target_is_literal_ref {
@@ -1567,6 +1635,7 @@ impl McpBridge {
                             false,
                             None,
                             payload_canon,
+                            &verified_named_refs,
                             &mut changes,
                             &mut changes_bytes,
                             &mut changes_truncated,
@@ -1579,6 +1648,7 @@ impl McpBridge {
                             true,
                             None,
                             resolved_runtime_ref.as_deref(),
+                            &verified_named_refs,
                             &mut changes,
                             &mut changes_bytes,
                             &mut changes_truncated,
@@ -1586,6 +1656,9 @@ impl McpBridge {
                     }
                     Ok(Some((false, canon))) => {
                         if !target_is_literal_ref {
+                            if let Some(ref c) = canon {
+                                verified_named_refs.insert(c.clone());
+                            }
                             resolved_runtime_ref = canon;
                         }
                     }
@@ -1606,6 +1679,9 @@ impl McpBridge {
                 let id = next_req_id();
                 match check_expect(&mut wait_client, id, r, exp, deadline) {
                     Ok(Some((true, canon))) => {
+                        if !target_is_literal_ref && let Some(ref c) = canon {
+                            verified_named_refs.insert(c.clone());
+                        }
                         let unsub_id = next_req_id();
                         unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                         let payload_canon = if target_is_literal_ref {
@@ -1619,6 +1695,7 @@ impl McpBridge {
                             false,
                             None,
                             payload_canon,
+                            &verified_named_refs,
                             &mut changes,
                             &mut changes_bytes,
                             &mut changes_truncated,
@@ -1631,6 +1708,7 @@ impl McpBridge {
                             true,
                             None,
                             resolved_runtime_ref.as_deref(),
+                            &verified_named_refs,
                             &mut changes,
                             &mut changes_bytes,
                             &mut changes_truncated,
@@ -1638,6 +1716,9 @@ impl McpBridge {
                     }
                     Ok(Some((false, canon))) => {
                         if !target_is_literal_ref {
+                            if let Some(ref c) = canon {
+                                verified_named_refs.insert(c.clone());
+                            }
                             resolved_runtime_ref = canon;
                         }
                         let Some(tail_rem) = remaining_budget(deadline) else {
@@ -1647,6 +1728,7 @@ impl McpBridge {
                                 true,
                                 None,
                                 resolved_runtime_ref.as_deref(),
+                                &verified_named_refs,
                                 &mut changes,
                                 &mut changes_bytes,
                                 &mut changes_truncated,
@@ -1685,6 +1767,9 @@ impl McpBridge {
                                     if let Ok(Some((is_ok, new_canon))) =
                                         check_expect(&mut wait_client, recheck_id, r, exp, deadline)
                                     {
+                                        if let Some(ref c) = new_canon {
+                                            verified_named_refs.insert(c.clone());
+                                        }
                                         resolved_runtime_ref = new_canon.clone();
                                         let is_canon_event = match new_canon.as_deref() {
                                             Some(c) => c == ev.data.r#ref,
@@ -1721,6 +1806,7 @@ impl McpBridge {
                                                 false,
                                                 is_canon_event.then_some(ev.data),
                                                 payload_canon,
+                                                &verified_named_refs,
                                                 &mut changes,
                                                 &mut changes_bytes,
                                                 &mut changes_truncated,
@@ -1774,6 +1860,7 @@ impl McpBridge {
                             true,
                             None,
                             resolved_runtime_ref.as_deref(),
+                            &verified_named_refs,
                             &mut changes,
                             &mut changes_bytes,
                             &mut changes_truncated,
@@ -1803,6 +1890,9 @@ impl McpBridge {
                         let id = next_req_id();
                         match check_expect(&mut wait_client, id, r, exp, deadline) {
                             Ok(Some((true, canon_ref))) => {
+                                if !target_is_literal_ref && let Some(ref c) = canon_ref {
+                                    verified_named_refs.insert(c.clone());
+                                }
                                 let event_matches_canon = match canon_ref.as_deref() {
                                     Some(canon) => change_data.r#ref == canon,
                                     // For absence predicates (e.g. `expect: { "visible": false }`)
@@ -1837,6 +1927,7 @@ impl McpBridge {
                                         false,
                                         Some(change_data),
                                         payload_canon,
+                                        &verified_named_refs,
                                         &mut changes,
                                         &mut changes_bytes,
                                         &mut changes_truncated,
@@ -1848,6 +1939,7 @@ impl McpBridge {
                                     false,
                                     None,
                                     payload_canon,
+                                    &verified_named_refs,
                                     &mut changes,
                                     &mut changes_bytes,
                                     &mut changes_truncated,
@@ -1872,6 +1964,7 @@ impl McpBridge {
                                     true,
                                     None,
                                     resolved_runtime_ref.as_deref(),
+                                    &verified_named_refs,
                                     &mut changes,
                                     &mut changes_bytes,
                                     &mut changes_truncated,
@@ -1879,6 +1972,9 @@ impl McpBridge {
                             }
                             Ok(Some((false, canon_ref))) => {
                                 if !target_is_literal_ref {
+                                    if let Some(ref c) = canon_ref {
+                                        verified_named_refs.insert(c.clone());
+                                    }
                                     resolved_runtime_ref = canon_ref.clone();
                                 }
                                 let retain_event = match canon_ref.as_deref() {
@@ -1974,6 +2070,7 @@ impl McpBridge {
                                             .filter(|r| is_runtime_ref(r))
                                         {
                                             Some(canon_ref) => {
+                                                verified_named_refs.insert(canon_ref.to_string());
                                                 resolved_runtime_ref = Some(canon_ref.to_string());
                                                 if change_data.r#ref != canon_ref {
                                                     continue;
@@ -2001,6 +2098,7 @@ impl McpBridge {
                                         true,
                                         None,
                                         resolved_runtime_ref.as_deref(),
+                                        &verified_named_refs,
                                         &mut changes,
                                         &mut changes_bytes,
                                         &mut changes_truncated,
@@ -2027,6 +2125,7 @@ impl McpBridge {
                             false,
                             Some(change_data),
                             resolved_runtime_ref.as_deref(),
+                            &verified_named_refs,
                             &mut changes,
                             &mut changes_bytes,
                             &mut changes_truncated,
