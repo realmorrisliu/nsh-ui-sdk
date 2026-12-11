@@ -48,11 +48,17 @@ struct ActiveBatchCollector {
     unmounted_hidden_refs: HashSet<String>,
     track_sync_cascades: bool,
     sync_touched: HashMap<(String, String), Value>,
-    /// Deferred observer notifications held across `run_settle` so pre-settle auto-observe
-    /// transitions respect settle-time redaction AND remain strictly ordered before any
-    /// explicit settle or observer-triggered events (`(entry, change, from_invoke)`).
-    pending_observer_deliveries: std::collections::VecDeque<(Arc<LiveEntry>, ObservedChange, bool)>,
-    draining_observer_deliveries: bool,
+}
+
+/// Shared thread-local FIFO observer delivery queue per `registry_id` so nested
+/// `act_batch()` invocations preserve strict global chronological observer order
+/// while keeping each batch's `ActResult.changes` collector completely separate.
+#[derive(Default)]
+struct DeferredObserverState {
+    nesting_depth: usize,
+    draining: bool,
+    queue: std::collections::VecDeque<(Arc<LiveEntry>, ObservedChange, bool)>,
+    secret_refs_before: HashSet<String>,
 }
 
 thread_local! {
@@ -71,6 +77,8 @@ thread_local! {
     // `capture_mode` distinguishing synchronous handler invocation (`Invoke`) from
     // source-filtered reactive settle flushes (`Settle(ChangeSource)`).
     static ACTIVE_BATCH_CHANGES: RefCell<Option<ActiveBatchCollector>> = const { RefCell::new(None) };
+    // Shared per-registry deferred observer delivery state on the current thread.
+    static DEFERRED_OBSERVERS: RefCell<HashMap<u64, DeferredObserverState>> = RefCell::new(HashMap::new());
 }
 
 struct OwnInvokeDeliveryGuard(Option<u64>);
@@ -1852,24 +1860,27 @@ impl AgentRegistry {
         }
 
         // Defer observer delivery whenever an `act` invocation or `run_settle` capture
-        // window is active, when earlier deferred events are already queued, OR while the
-        // deferred queue is draining (so settle hooks run completely and visibility/secrecy
-        // checks apply uniformly before any subscriber sees an event).
-        let queued_behind_deferred = ACTIVE_BATCH_CHANGES.with(|slot| {
-            let mut guard = slot.borrow_mut();
-            if let Some(col) = guard.as_mut()
-                && col.registry_id == registry_id
-                && (col.draining_observer_deliveries
+        // window is active, when earlier deferred events are already queued for this
+        // registry, OR while the shared deferred queue is draining (so nested batches and
+        // observer-triggered changes preserve strict global FIFO chronological order
+        // without ever polluting another batch's `ActResult.changes`).
+        let capture_mode_for_reg = ACTIVE_BATCH_CHANGES.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .filter(|col| col.registry_id == registry_id)
+                .map(|col| col.capture_mode)
+                .unwrap_or(CaptureMode::Off)
+        });
+        let queued_behind_deferred = DEFERRED_OBSERVERS.with(|map| {
+            let mut guard = map.borrow_mut();
+            if let Some(st) = guard.get_mut(&registry_id)
+                && (st.draining
                     || (!from_observer
-                        && (col.capture_mode != CaptureMode::Off
-                            || !col.pending_observer_deliveries.is_empty())))
+                        && (capture_mode_for_reg != CaptureMode::Off || !st.queue.is_empty())))
             {
-                let from_invoke = !from_observer && col.capture_mode == CaptureMode::Invoke;
-                col.pending_observer_deliveries.push_back((
-                    Arc::clone(&entry),
-                    change.clone(),
-                    from_invoke,
-                ));
+                let from_invoke = !from_observer && capture_mode_for_reg == CaptureMode::Invoke;
+                st.queue
+                    .push_back((Arc::clone(&entry), change.clone(), from_invoke));
                 return true;
             }
             false
@@ -2210,6 +2221,20 @@ impl AgentRegistry {
         try_mint_confirm_token_with_key(auth_req, ttl, &key)
     }
 
+    /// Mints a short-lived single-use `ct2` HMAC-SHA256 confirmation token scoped to this
+    /// [`AgentRegistry`] instance (signed with this registry's per-instance CSPRNG key).
+    ///
+    /// Use this method when a host mints confirmation tokens for submission to this
+    /// registry's `act()` / `act_batch()`. Standalone [`crate::mint_confirm_token`] signs
+    /// with the process-wide key and is verified only by standalone [`crate::verify_confirm_token`].
+    pub fn mint_confirm_token(
+        &self,
+        request: &AgentActionRequest,
+        ttl: Duration,
+    ) -> Result<String, &'static str> {
+        self.mint_registry_confirm_token(request, ttl)
+    }
+
     /// Verifies a confirmation token issued by this registry (without consuming its nonce).
     ///
     /// Unlike the standalone [`crate::verify_confirm_token`] helper (which uses the process-wide
@@ -2538,6 +2563,14 @@ impl AgentRegistry {
                 // callback: a new `act_batch()` started inside an `observe()` subscriber
                 // gets a clean observer-delivery depth of 0 for its own collector.
                 let prev_delivering_to_observers = DELIVERING_TO_OBSERVERS.with(|c| c.replace(0));
+                // Track per-registry batch nesting depth in `DEFERRED_OBSERVERS` so nested
+                // `act_batch()` invocations keep observer deliveries in strict global FIFO
+                // chronological order and drain only when the outermost batch flushes.
+                DEFERRED_OBSERVERS.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    let st = guard.entry(registry_id).or_default();
+                    st.nesting_depth += 1;
+                });
                 let prev = ACTIVE_BATCH_CHANGES.with(|slot| {
                     slot.borrow_mut().replace(ActiveBatchCollector {
                         registry_id,
@@ -2547,8 +2580,6 @@ impl AgentRegistry {
                         unmounted_hidden_refs: HashSet::new(),
                         track_sync_cascades,
                         sync_touched: HashMap::new(),
-                        pending_observer_deliveries: std::collections::VecDeque::new(),
-                        draining_observer_deliveries: false,
                     })
                 });
                 Self {
@@ -2559,7 +2590,17 @@ impl AgentRegistry {
                 }
             }
             fn release_registry_batch(&self) {
+                let registry_id = self.registry.instance_id();
                 DELIVERING_TO_OBSERVERS.with(|c| c.set(self.prev_delivering_to_observers));
+                DEFERRED_OBSERVERS.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    if let Some(st) = guard.get_mut(&registry_id) {
+                        st.nesting_depth = st.nesting_depth.saturating_sub(1);
+                        if st.nesting_depth == 0 && !st.draining && st.queue.is_empty() {
+                            guard.remove(&registry_id);
+                        }
+                    }
+                });
                 let mut inner = self
                     .registry
                     .inner
@@ -3989,11 +4030,9 @@ impl AgentRegistry {
         let registry_id = self.instance_id();
         let label = read_label(entry);
         let section = non_empty_opt(entry.scope.section.as_deref());
-        ACTIVE_BATCH_CHANGES.with(|slot| {
-            let mut guard = slot.borrow_mut();
-            if let Some(col) = guard.as_mut()
-                && col.registry_id == registry_id
-            {
+        DEFERRED_OBSERVERS.with(|map| {
+            let mut guard = map.borrow_mut();
+            if let Some(st) = guard.get_mut(&registry_id) {
                 for (key, value, previous) in items {
                     let change = ObservedChange {
                         r#ref: entry.r#ref.clone(),
@@ -4007,8 +4046,7 @@ impl AgentRegistry {
                         reason: reason.to_string(),
                         source,
                     };
-                    col.pending_observer_deliveries
-                        .push_back((Arc::clone(entry), change, true));
+                    st.queue.push_back((Arc::clone(entry), change, true));
                 }
             }
         });
@@ -4016,18 +4054,19 @@ impl AgentRegistry {
 
     fn flush_pending_observer_deliveries(&self, secret_refs_before: &HashSet<String>) {
         let registry_id = self.instance_id();
-        let started_drain = ACTIVE_BATCH_CHANGES.with(|slot| {
-            let mut guard = slot.borrow_mut();
-            if let Some(col) = guard.as_mut()
-                && col.registry_id == registry_id
-                && !col.draining_observer_deliveries
-                && !col.pending_observer_deliveries.is_empty()
-            {
-                col.draining_observer_deliveries = true;
-                true
-            } else {
-                false
+        let started_drain = DEFERRED_OBSERVERS.with(|map| {
+            let mut guard = map.borrow_mut();
+            if let Some(st) = guard.get_mut(&registry_id) {
+                st.secret_refs_before
+                    .extend(secret_refs_before.iter().cloned());
+                // Only the outermost active batch drains the shared FIFO queue so a nested
+                // `act_batch()` never flushes its events ahead of earlier outer events.
+                if st.nesting_depth <= 1 && !st.draining && !st.queue.is_empty() {
+                    st.draining = true;
+                    return true;
+                }
             }
+            false
         });
         if !started_drain {
             return;
@@ -4035,11 +4074,14 @@ impl AgentRegistry {
         struct DrainGuard(u64);
         impl Drop for DrainGuard {
             fn drop(&mut self) {
-                ACTIVE_BATCH_CHANGES.with(|slot| {
-                    if let Some(col) = slot.borrow_mut().as_mut()
-                        && col.registry_id == self.0
-                    {
-                        col.draining_observer_deliveries = false;
+                DEFERRED_OBSERVERS.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    if let Some(st) = guard.get_mut(&self.0) {
+                        st.draining = false;
+                        st.secret_refs_before.clear();
+                        if st.nesting_depth == 0 && st.queue.is_empty() {
+                            guard.remove(&self.0);
+                        }
                     }
                 });
             }
@@ -4055,6 +4097,11 @@ impl AgentRegistry {
             )
         };
         let mut secret_refs = secret_refs_before.clone();
+        DEFERRED_OBSERVERS.with(|map| {
+            if let Some(st) = map.borrow().get(&registry_id) {
+                secret_refs.extend(st.secret_refs_before.iter().cloned());
+            }
+        });
         secret_refs.extend(registry_unmounted_secrets);
         let mut hidden_refs = registry_unmounted_hiddens;
         ACTIVE_BATCH_CHANGES.with(|slot| {
@@ -4074,17 +4121,13 @@ impl AgentRegistry {
                 secret_refs.insert(e.r#ref.clone());
             }
         }
-        // Drain strictly FIFO so subscriber-emitted changes enqueued during delivery
-        // execute strictly AFTER earlier pending events.
-        while let Some((entry, mut change, from_invoke)) = ACTIVE_BATCH_CHANGES.with(|slot| {
-            let mut guard = slot.borrow_mut();
-            if let Some(col) = guard.as_mut()
-                && col.registry_id == registry_id
-            {
-                col.pending_observer_deliveries.pop_front()
-            } else {
-                None
-            }
+        // Drain strictly FIFO so nested batch events and subscriber-emitted changes
+        // execute strictly in chronological order behind earlier pending events.
+        while let Some((entry, mut change, from_invoke)) = DEFERRED_OBSERVERS.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard
+                .get_mut(&registry_id)
+                .and_then(|st| st.queue.pop_front())
         }) {
             let (still_same_reg, reg_unmounted_secret, reg_unmounted_hidden, subs) = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());

@@ -400,7 +400,11 @@ fn try_process_confirm_key() -> Result<&'static [u8; 32], &'static str> {
     }
 }
 
-/// Fallibly mints a short-lived two-phase `ct2` HMAC-SHA256 confirmation token using OS CSPRNG.
+/// Fallibly mints a short-lived two-phase `ct2` HMAC-SHA256 confirmation token using the
+/// process-wide CSPRNG key (verified by the standalone [`verify_confirm_token`] helper).
+///
+/// For tokens submitted to a specific [`crate::AgentRegistry`] instance (which isolates
+/// tokens with a per-registry HMAC key), use [`crate::AgentRegistry::mint_confirm_token`].
 pub fn try_mint_confirm_token(
     request: &AgentActionRequest,
     ttl: Duration,
@@ -416,8 +420,11 @@ pub fn try_mint_confirm_token(
     ))
 }
 
-/// Mints a short-lived two-phase `ct2` HMAC-SHA256 confirmation token with a unique
-/// single-use nonce, bound to `request` and valid for `ttl`.
+/// Mints a short-lived two-phase `ct2` HMAC-SHA256 confirmation token signed with the
+/// process-wide key (for standalone verification with [`verify_confirm_token`]).
+///
+/// For tokens submitted to a specific [`crate::AgentRegistry`] instance, use
+/// [`crate::AgentRegistry::mint_confirm_token`].
 pub fn mint_confirm_token(request: &AgentActionRequest, ttl: Duration) -> String {
     try_mint_confirm_token(request, ttl).expect("OS CSPRNG unavailable")
 }

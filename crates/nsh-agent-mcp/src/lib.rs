@@ -1851,15 +1851,13 @@ impl McpBridge {
                                         ));
                                     }
                                     if err_code == Some("not-found") {
-                                        // Accept an event from the already-resolved ref ONLY if
-                                        // the event itself still matches the named selector (so
-                                        // a control that emitted a matching final change and then
-                                        // unmounted succeeds, while a renamed control whose label
-                                        // no longer matches `raw_target` is rejected).
-                                        if resolved_runtime_ref.as_deref()
-                                            != Some(change_data.r#ref.as_str())
-                                            || !matches_change_target(&change_data, raw_target)
-                                        {
+                                        // Accept an event after the control unmounted/closed ONLY
+                                        // when the event itself matched the named selector at
+                                        // emit time (so both already-resolved and late-mounted
+                                        // controls that emit and immediately unmount succeed,
+                                        // while renamed controls whose label no longer matches
+                                        // `raw_target` are rejected).
+                                        if !matches_change_target(&change_data, raw_target) {
                                             resolved_runtime_ref = None;
                                             continue;
                                         }

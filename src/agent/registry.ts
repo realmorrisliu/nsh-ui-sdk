@@ -510,6 +510,11 @@ function serializeEntry(
         delete out.error;
       }
     }
+    if (isDisabled(entry)) {
+      out.disabled = true;
+    } else {
+      delete out.disabled;
+    }
   } else if (entry.instance) {
     const inst = entry.instance;
     const state = inst.store.get() as Record<string, unknown>;
