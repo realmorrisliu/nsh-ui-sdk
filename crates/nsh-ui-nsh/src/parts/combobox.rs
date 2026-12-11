@@ -17,6 +17,7 @@ pub struct ComboboxPartsConfig {
     items: ItemsProvider,
     get: StringOptGetter,
     on_select: StringSetter,
+    on_clear_selection: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     open_fn: Option<BoolGetter>,
     on_open_change: Option<BoolSetter>,
     query_fn: Option<StringGetter>,
@@ -55,6 +56,7 @@ impl ComboboxPartsConfig {
             items: Arc::new(move || (*items).clone()),
             get: Arc::new(get),
             on_select: Arc::new(on_select),
+            on_clear_selection: None,
             open_fn: None,
             on_open_change: None,
             query_fn: None,
@@ -89,6 +91,17 @@ impl ComboboxPartsConfig {
 
     pub fn reveals(mut self, reveals: bool) -> Self {
         self.reveals = reveals;
+        self
+    }
+
+    /// Registers an optional selection-clearing callback (`"clearSelection"` agent action)
+    /// so closed combobox controls starting unselected (`None` / `""`) can be cleared and
+    /// undone cleanly by `AgentHistory` without requiring an empty-string option.
+    pub fn on_clear_selection<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.on_clear_selection = Some(Arc::new(f));
         self
     }
 
@@ -466,6 +479,12 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
                     outcome_from_result(q_cb(q))
                 })
                 .action("clear", move |_| outcome_from_result(q_clear("")));
+        }
+
+        if let Some(clear_sel_cb) = config.on_clear_selection {
+            desc = desc.action("clearSelection", move |_| {
+                outcome_from_result(clear_sel_cb())
+            });
         }
 
         if let Some(prompt) = config.confirm {

@@ -1668,9 +1668,13 @@ impl McpBridge {
                                         check_expect(&mut wait_client, recheck_id, r, exp, deadline)
                                     {
                                         resolved_runtime_ref = new_canon.clone();
-                                        let is_canon_event = new_canon
-                                            .as_deref()
-                                            .is_some_and(|c| c == ev.data.r#ref);
+                                        let is_canon_event = match new_canon.as_deref() {
+                                            Some(c) => c == ev.data.r#ref,
+                                            // Remounted control emitted a matching event and
+                                            // unmounted before canonical recheck: retain by
+                                            // emit-time metadata (already verified above).
+                                            None => true,
+                                        };
                                         if is_canon_event {
                                             push_wait_change(
                                                 &mut changes,

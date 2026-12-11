@@ -1,5 +1,6 @@
 import type { ViewRef } from "nsh";
 import { connectController } from "./controller";
+import { createChangeDetails } from "./details";
 import { createStore } from "./store";
 import type {
   AnySlot,
@@ -16,7 +17,7 @@ import type {
   SlotFactory,
   SlotProps,
 } from "./types";
-import { watchWhileKept } from "./watchers";
+import { watchers, watchWhileKept } from "./watchers";
 
 const DEFAULT_CONTROLLED = ["open", "value", "checked"];
 
@@ -393,10 +394,42 @@ export function definePrimitive<
         features: featureNames,
         options: () => options,
         syncOptions(next) {
+          const prev = options as Record<string, unknown>;
+          const curr = next as Record<string, unknown>;
           options = next;
           const synced = definition.sync?.(next);
           if (synced) {
             store.set(synced);
+          }
+          // Publish normalized reactive `pending` / `error` option transitions so
+          // `observe()` subscribers detect status updates without polling.
+          const prevPending = prev.pending === true;
+          const nextPending = curr.pending === true;
+          if (prevPending !== nextPending) {
+            watchers.change?.(
+              id,
+              "pending",
+              nextPending,
+              createChangeDetails("sync", "programmatic"),
+              prevPending
+            );
+          }
+          const prevError =
+            typeof prev.error === "string" && prev.error.length > 0
+              ? prev.error
+              : null;
+          const nextError =
+            typeof curr.error === "string" && curr.error.length > 0
+              ? curr.error
+              : null;
+          if (prevError !== nextError) {
+            watchers.change?.(
+              id,
+              "error",
+              nextError,
+              createChangeDetails("sync", "programmatic"),
+              prevError
+            );
           }
           for (const listener of [...optionsListeners]) {
             listener(next);
