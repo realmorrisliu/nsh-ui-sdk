@@ -2233,14 +2233,27 @@ impl IpcClient {
                 let val: Value = serde_json::from_str(&line)
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
                 if val.get("event").and_then(Value::as_str) == Some("observe-dropped") {
-                    if let Some(sub_id) = val.get("subscriptionId").and_then(Value::as_str) {
-                        self.dropped_subscriptions.insert(sub_id.to_string());
+                    let sub_id = val
+                        .get("subscriptionId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    if let Some(ref id) = sub_id {
+                        self.dropped_subscriptions.insert(id.clone());
                     }
                     self.buffered_events_dropped = true;
-                    return Err(io::Error::new(
-                        io::ErrorKind::ConnectionReset,
-                        "IPC observe subscription was dropped by server due to event overflow",
-                    ));
+                    // Surface as a subscription-level `ErrorKind::Other` (not `ConnectionReset`)
+                    // with the affected subscription ID so multiplexed clients know the transport
+                    // and other subscriptions on this socket remain healthy.
+                    let msg = match sub_id {
+                        Some(id) => format!(
+                            "IPC observe subscription `{id}` was dropped by server due to event overflow"
+                        ),
+                        None => {
+                            "IPC observe subscription was dropped by server due to event overflow"
+                                .to_string()
+                        }
+                    };
+                    return Err(io::Error::other(msg));
                 }
                 if val.get("event").is_none() {
                     return Err(io::Error::new(

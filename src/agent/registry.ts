@@ -819,7 +819,6 @@ function dispatchObservedChange(change: ObservedChange) {
     deliveringToObservers === 0 &&
     !activeBatchCollector &&
     activeSettleCollectors.length === 1 &&
-    activeTsxBatchCount === 1 &&
     change.source === "agent"
       ? activeSettleCollectors[0]
       : undefined;

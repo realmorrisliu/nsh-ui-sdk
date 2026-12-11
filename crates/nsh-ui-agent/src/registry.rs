@@ -1797,6 +1797,48 @@ impl AgentRegistry {
             return;
         }
 
+        // Suspend batch capture during immediate observer delivery so writes triggered
+        // synchronously by an `observe()` listener are NEVER captured into `ActResult.changes`,
+        // while preserving `OwnInvokeDeliveryGuard` when this event itself came from `Invoke`
+        // so `AgentHistory` still recognizes our own undo writes.
+        let prev_capture_mode = ACTIVE_BATCH_CHANGES.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if let Some(col) = guard.as_mut()
+                && col.registry_id == registry_id
+            {
+                let prev = col.capture_mode;
+                col.capture_mode = CaptureMode::Off;
+                Some(prev)
+            } else {
+                None
+            }
+        });
+        struct RestoreCaptureMode {
+            registry_id: u64,
+            prev: Option<CaptureMode>,
+        }
+        impl Drop for RestoreCaptureMode {
+            fn drop(&mut self) {
+                if let Some(prev) = self.prev {
+                    ACTIVE_BATCH_CHANGES.with(|slot| {
+                        if let Some(col) = slot.borrow_mut().as_mut()
+                            && col.registry_id == self.registry_id
+                        {
+                            col.capture_mode = prev;
+                        }
+                    });
+                }
+            }
+        }
+        let _restore_cap = RestoreCaptureMode {
+            registry_id,
+            prev: prev_capture_mode,
+        };
+        let _own_delivery = if prev_capture_mode == Some(CaptureMode::Invoke) {
+            Some(OwnInvokeDeliveryGuard::set(Some(registry_id)))
+        } else {
+            None
+        };
         for sub in subs {
             if matches_observe_options(&change, &sub.options) {
                 (sub.listener)(&change);
