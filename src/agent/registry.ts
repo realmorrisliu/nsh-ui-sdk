@@ -1161,6 +1161,24 @@ export function registerExternal(target: ExternalAgentTarget): () => void {
   if (explicitId) {
     const prev = entriesById.get(target.id);
     if (prev && entriesByRef.get(prev.ref) === prev) {
+      // Record outgoing entry's secret/hidden state before replacing it during an active
+      // batch so batch scrub and deferred observer delivery respect its visibility/secrecy.
+      if (activeTsxBatchCount > 0) {
+        try {
+          if (isSecret(prev)) {
+            activeBatchUnmountedSecretRefs.add(prev.ref);
+          }
+        } catch {
+          activeBatchUnmountedSecretRefs.add(prev.ref);
+        }
+        try {
+          if (isHidden(prev)) {
+            activeBatchUnmountedHiddenRefs.add(prev.ref);
+          }
+        } catch {
+          activeBatchUnmountedHiddenRefs.add(prev.ref);
+        }
+      }
       entriesByRef.delete(prev.ref);
     }
   }
