@@ -2710,16 +2710,10 @@ function inferStateMutation(
       Boolean(entry.instance?.controlledKeys.includes("value")))
   ) {
     const cur = beforeState.value;
-    const hasEmptyStringOption = Boolean(
-      readItems(entry)?.some((item) => item.value === "")
-    );
     return {
       verifiable: true,
       key: "value",
-      isIdempotent:
-        cur === null ||
-        cur === undefined ||
-        (cur === "" && !hasEmptyStringOption),
+      isIdempotent: cur === null || cur === undefined,
     };
   }
 

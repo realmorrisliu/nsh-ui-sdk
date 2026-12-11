@@ -1577,6 +1577,11 @@ struct SubscriptionEntry {
     alive: Arc<AtomicBool>,
 }
 
+enum EventWriterItem {
+    Event(Box<IpcEvent>),
+    Barrier(SyncSender<()>),
+}
+
 /// Reusable per-connection `nsh-agent/0.2` NDJSON session manager.
 ///
 /// Tracks streaming `observe`/`unobserve` subscriptions (automatically dropping all
@@ -1592,7 +1597,7 @@ pub struct IpcSession<W: Write + Send + 'static = UnixStream> {
     writer: Arc<Mutex<W>>,
     backend: Arc<ServerBackend>,
     subscriptions: HashMap<String, SubscriptionEntry>,
-    event_tx: Option<SyncSender<IpcEvent>>,
+    event_tx: Option<SyncSender<EventWriterItem>>,
     event_writer_thread: Option<JoinHandle<()>>,
     dead_subs: Arc<Mutex<Vec<String>>>,
     writer_broken: Arc<AtomicBool>,
@@ -1668,7 +1673,7 @@ impl<W: Write + Send + 'static> IpcSession<W> {
         }
     }
 
-    fn ensure_event_tx(&mut self) -> io::Result<SyncSender<IpcEvent>> {
+    fn ensure_event_tx(&mut self) -> io::Result<SyncSender<EventWriterItem>> {
         if self.writer_broken.load(Ordering::SeqCst) {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -1678,22 +1683,43 @@ impl<W: Write + Send + 'static> IpcSession<W> {
         if let Some(tx) = &self.event_tx {
             return Ok(tx.clone());
         }
-        let (tx, rx) = mpsc::sync_channel::<IpcEvent>(OBSERVE_CHANNEL_CAPACITY);
+        let (tx, rx) = mpsc::sync_channel::<EventWriterItem>(OBSERVE_CHANNEL_CAPACITY);
         let writer = Arc::clone(&self.writer);
         let broken = Arc::clone(&self.writer_broken);
         let handle = thread::Builder::new()
             .name("nsh-agent-ipc-writer".to_string())
             .spawn(move || {
-                for ev in rx {
-                    if write_json_line(&writer, &ev).is_err() {
-                        broken.store(true, Ordering::SeqCst);
-                        break;
+                for item in rx {
+                    match item {
+                        EventWriterItem::Event(ev) => {
+                            if write_json_line(&writer, &ev).is_err() {
+                                broken.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                        EventWriterItem::Barrier(ack) => {
+                            let _ = ack.send(());
+                        }
                     }
                 }
             })?;
         self.event_tx = Some(tx.clone());
         self.event_writer_thread = Some(handle);
         Ok(tx)
+    }
+
+    /// Flushes all previously queued observe frames through the event-writer thread before
+    /// returning so an `unobserve` acknowledgement acts as a FIFO drain barrier.
+    fn flush_event_writer_barrier(&self) {
+        if self.writer_broken.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(tx) = &self.event_tx {
+            let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+            if tx.try_send(EventWriterItem::Barrier(ack_tx)).is_ok() {
+                let _ = ack_rx.recv_timeout(Duration::from_millis(50));
+            }
+        }
     }
 
     /// Removes any `observe` subscriptions that overflowed the bounded event buffer
@@ -1810,7 +1836,7 @@ impl<W: Write + Send + 'static> IpcSession<W> {
                                     return;
                                 }
                                 let frame = IpcEvent::change(&event_sub_id, change.clone());
-                                match tx.try_send(frame) {
+                                match tx.try_send(EventWriterItem::Event(Box::new(frame))) {
                                     Ok(()) => {}
                                     Err(TrySendError::Full(_))
                                     | Err(TrySendError::Disconnected(_)) => {
@@ -1848,6 +1874,9 @@ impl<W: Write + Send + 'static> IpcSession<W> {
                 Ok(params) => {
                     if let Some(removed) = self.subscriptions.remove(&params.subscription_id) {
                         drop(removed.guard);
+                        // Drain queued event frames on the writer thread BEFORE writing the
+                        // `unobserve` reply so clients can rely on `unobserve` as a barrier.
+                        self.flush_event_writer_barrier();
                         IpcResponse::ok(req.id.clone(), json!({ "unsubscribed": true }))
                     } else {
                         IpcResponse::err(

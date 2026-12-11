@@ -5493,12 +5493,10 @@ fn infer_state_mutation(
         && (before_state.contains_key("value")
             || entry.controlled_keys.iter().any(|ck| ck == "value"))
     {
-        let has_empty_string_option = read_items(entry)
-            .as_ref()
-            .is_some_and(|items| items.iter().any(|item| item.value.is_empty()));
-        let already_empty = before_state
-            .get("value")
-            .is_none_or(|v| v.is_null() || (v == "" && !has_empty_string_option));
+        // `clearSelection` clears a selection to `null` (absent/null). Even an empty string
+        // `""` is a real string value (e.g. an empty-string option or open combobox value),
+        // so `clearSelection` is idempotent ONLY when `value` is already absent or `null`.
+        let already_empty = before_state.get("value").is_none_or(Value::is_null);
         return MutationCheck {
             verifiable: true,
             key: Some("value".to_string()),

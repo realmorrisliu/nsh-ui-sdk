@@ -1401,28 +1401,18 @@ fn resolve_inverse_step(
                 //   closed option list became empty), use `clearSelection` if available.
                 let closed_items = registry.closed_control_items(ref_id);
                 let prev_str = prev.as_str();
-                if let Some((is_closed, items_opt)) = closed_items {
-                    let exact_enabled_exists = match (&items_opt, prev_str) {
-                        (Some(items), Some(target)) => items
+                if let Some((true, Some(items))) = closed_items {
+                    let exact_enabled_exists = prev_str.is_some_and(|target| {
+                        items
                             .iter()
-                            .any(|item| !item.is_disabled() && item.value == target),
-                        _ => false,
-                    };
-                    // On `closed: true` combobox controls that serialize no-selection as `""`
-                    // (without an enabled `""` option), use `clearSelection` when available.
-                    // On open comboboxes (`is_closed == false`), `""` is a valid free-form
-                    // string value (while unselected `None` is serialized as `null` when
-                    // `on_clear_selection` is configured and handled by `prev.is_null()` above),
-                    // so `setValue("")` preserves `Some("")` instead of clearing to `None`.
-                    if is_closed
-                        && comp.component == "combobox"
-                        && prev_str == Some("")
-                        && !exact_enabled_exists
-                        && has("clearSelection")
-                    {
-                        return Some(AgentStep::new(ref_id, "clearSelection"));
-                    }
-                    if is_closed && items_opt.is_some() && !exact_enabled_exists {
+                            .any(|item| !item.is_disabled() && item.value == target)
+                    });
+                    // On `closed: true` controls with an item provider, require the exact
+                    // recorded option value to still exist and be enabled (never falling back
+                    // to `clearSelection` or label matching when a previous option — including
+                    // `""` — was removed or disabled). Unselected state is represented as `null`
+                    // and handled by the `prev.is_null()` branch above.
+                    if !exact_enabled_exists {
                         return None;
                     }
                 }
