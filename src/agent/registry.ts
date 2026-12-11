@@ -1784,6 +1784,8 @@ function reconcileSettledEntryChanges(
 
 async function expandRevealChain(
   chain: readonly ResolvedRevealLink[],
+  options: AgentActOptions,
+  targetExplicitlyApproved: boolean,
   batchChanges?: ObservedChange[]
 ): Promise<boolean> {
   for (const link of chain) {
@@ -1822,6 +1824,29 @@ async function expandRevealChain(
       sameValue(currentState[stateKey], resolved.args[0]);
 
     if (!alreadyRevealed) {
+      // Enforce confirm & host authorization policy on automatic reveal mutations:
+      // - Confirm-gated revealers NEVER auto-expand silently.
+      // - When the off-page target was allowed without explicit approval/confirmation,
+      //   refuse automatic expansion if policy denies or requires confirmation/host approval.
+      const revConfirm = revealer.scope.confirm;
+      if (revConfirm) {
+        return false;
+      }
+      if (!targetExplicitlyApproved && options.allow) {
+        const revReq: AgentActionRequest = {
+          ref: revealer.ref,
+          component: revealer.component,
+          label: readLabel(revealer),
+          section: revealer.scope.section,
+          action: resolved.action,
+          args: resolved.args,
+          confirm: revConfirm,
+        };
+        const decision = await options.allow(revReq);
+        if (decision !== true) {
+          return false;
+        }
+      }
       let ok = true;
       const revealWriteToken = ++nextWriteToken;
       const revealBefore = batchChanges
@@ -2555,9 +2580,14 @@ export function createAgentRegistryApi(): Agent {
     }
 
     // If target was offPage, expand its revealer chain outermost -> innermost.
+    const targetExplicitlyApproved = Boolean(
+      step.confirmToken || step.approvalId
+    );
     if (!liveEntry && offPageEntry) {
       const expanded = await expandRevealChain(
         offPageEntry.revealChain,
+        options,
+        targetExplicitlyApproved,
         batchChanges
       );
       if (!expanded) {

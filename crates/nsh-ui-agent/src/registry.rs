@@ -2752,10 +2752,11 @@ impl AgentRegistry {
         }
 
         // Stage 6: Auto-expand offPage revealer chain outermost -> innermost.
+        let target_explicitly_approved = step.confirm_token.is_some() || step.approval_id.is_some();
         if live_entry.is_none()
             && let Some(off) = &off_page_entry
         {
-            if !self.expand_reveal_chain(&off.reveal_chain, options) {
+            if !self.expand_reveal_chain(&off.reveal_chain, options, target_explicitly_approved) {
                 return AgentStepResult::failure(
                     &off.r#ref,
                     &step.action,
@@ -3126,7 +3127,12 @@ impl AgentRegistry {
         }
     }
 
-    fn expand_reveal_chain(&self, chain: &[ResolvedRevealLink], options: &ActOptions<'_>) -> bool {
+    fn expand_reveal_chain(
+        &self,
+        chain: &[ResolvedRevealLink],
+        options: &ActOptions<'_>,
+        target_explicitly_approved: bool,
+    ) -> bool {
         for link in chain {
             let live_entries = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -3176,6 +3182,34 @@ impl AgentRegistry {
             });
 
             if !already_revealed {
+                // Enforce confirm & host authorization policy on automatic reveal mutations:
+                // - Confirm-gated revealers NEVER auto-expand silently.
+                // - When the off-page target was allowed without explicit approval/confirmation,
+                //   refuse automatic expansion if policy denies or requires confirmation/host approval.
+                let rev_confirm = effective_confirm(&revealer);
+                if rev_confirm.is_some() {
+                    return false;
+                }
+                if !target_explicitly_approved {
+                    let rev_req = AgentActionRequest {
+                        r#ref: revealer.r#ref.clone(),
+                        component: revealer.component.clone(),
+                        label: read_label(&revealer),
+                        section: non_empty_opt(revealer.scope.section.as_deref()),
+                        action: resolved.action.clone(),
+                        args: resolved.args.clone(),
+                        confirm: rev_confirm,
+                    };
+                    if let Some(decider) = options.allow_decision {
+                        if decider(&rev_req) != AllowDecision::Allow {
+                            return false;
+                        }
+                    } else if let Some(allow_fn) = options.allow
+                        && !allow_fn(&rev_req)
+                    {
+                        return false;
+                    }
+                }
                 let Some(handler) = revealer
                     .actions
                     .iter()
@@ -3215,7 +3249,14 @@ impl AgentRegistry {
                 self.run_settle(options);
                 // Re-scrub reveal-phase captured events after settle in case settle masked a control.
                 self.scrub_captured_secret_events(&rev_secret_refs_before, reveal_change_start);
-                if !is_hidden(&revealer) {
+                let revealer_still_mounted = {
+                    let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner
+                        .entries_by_id
+                        .get(&revealer.id)
+                        .is_some_and(|e| e.token == revealer.token)
+                };
+                if revealer_still_mounted && !is_hidden(&revealer) {
                     let rev_was_secret = is_secret(&revealer, &current_state);
                     let _cap = CaptureScopeGuard::enter(self.instance_id());
                     self.emit_auto_observe_diff(

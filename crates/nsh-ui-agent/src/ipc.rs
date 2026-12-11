@@ -519,12 +519,22 @@ fn infer_app_from_filename(path: &Path) -> Option<String> {
 /// Scans `dir` for live `nsh-agent/0.3` `.sock` Unix domain sockets by sending a
 /// short-timeout `ping` probe to each candidate, skipping stale or unresponsive files.
 pub fn discover_sockets_in(dir: &Path, probe_timeout: Duration) -> Vec<DiscoveredSocket> {
-    discover_sockets_in_bounded(dir, probe_timeout, None)
+    discover_sockets_in_bounded(dir, probe_timeout, None).0
 }
 
 /// Scans `dir` for live `nsh-agent/0.3` sockets while enforcing a single overall `deadline`
 /// across all candidate probes (stopping immediately once `deadline` expires).
 pub fn discover_sockets_in_until(dir: &Path, deadline: Instant) -> Vec<DiscoveredSocket> {
+    discover_sockets_in_until_checked(dir, deadline).0
+}
+
+/// Scans `dir` for live `nsh-agent/0.3` sockets within `deadline`, returning
+/// `(discovered, scan_complete)`. When `scan_complete` is `false`, `deadline` expired
+/// before all candidate entries were probed so uniqueness cannot be assumed.
+pub fn discover_sockets_in_until_checked(
+    dir: &Path,
+    deadline: Instant,
+) -> (Vec<DiscoveredSocket>, bool) {
     discover_sockets_in_bounded(dir, Duration::from_millis(300), Some(deadline))
 }
 
@@ -532,16 +542,18 @@ fn discover_sockets_in_bounded(
     dir: &Path,
     per_probe_timeout: Duration,
     overall_deadline: Option<Instant>,
-) -> Vec<DiscoveredSocket> {
+) -> (Vec<DiscoveredSocket>, bool) {
     let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+        return (Vec::new(), true);
     };
     let mut found = Vec::new();
+    let mut complete = true;
     for entry in entries.flatten() {
         let now = Instant::now();
         let deadline = match overall_deadline {
             Some(dl) => {
                 if now >= dl {
+                    complete = false;
                     break;
                 }
                 (now + per_probe_timeout).min(dl)
@@ -560,9 +572,17 @@ fn discover_sockets_in_bounded(
         }
         let req = IpcRequest::new(IpcId::Number(1), "ping", json!({}));
         let Ok(mut client) = IpcClient::connect_until(&path, deadline) else {
+            if overall_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                complete = false;
+                break;
+            }
             continue;
         };
         let Ok(resp) = client.send_until(&req, deadline) else {
+            if overall_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                complete = false;
+                break;
+            }
             continue;
         };
         if !resp.ok {
@@ -592,7 +612,7 @@ fn discover_sockets_in_bounded(
             .then_with(|| a.pid.cmp(&b.pid))
             .then_with(|| a.path.cmp(&b.path))
     });
-    found
+    (found, complete)
 }
 
 /// Scans [`default_socket_dir()`] for live `nsh-agent/0.3` Unix domain sockets.

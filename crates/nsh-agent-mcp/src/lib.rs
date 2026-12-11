@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use nsh_ui_agent::ipc::{
     DiscoveredSocket, IpcClient, PingResult, default_socket_dir, default_socket_path,
-    discover_sockets_in, discover_sockets_in_until,
+    discover_sockets_in, discover_sockets_in_until_checked,
 };
 use nsh_ui_agent::{IpcId, IpcRequest, PROTOCOL_VERSION, mcp_tool_definitions};
 use serde_json::{Value, json};
@@ -148,16 +148,18 @@ fn resolve_socket_path_bounded(
     if let Some(sock) = explicit_socket.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(PathBuf::from(sock));
     }
-    let discover = |dir: &Path| match overall_deadline {
-        Some(dl) => discover_sockets_in_until(dir, dl),
-        None => list_live_sockets_in(dir),
+    let discover = |dir: &Path| -> (Vec<DiscoveredSocket>, bool) {
+        match overall_deadline {
+            Some(dl) => discover_sockets_in_until_checked(dir, dl),
+            None => (list_live_sockets_in(dir), true),
+        }
     };
     if let Some(app) = app_name {
         let trimmed = app.trim();
         if trimmed.is_empty() {
             return Err("application name for `--app` cannot be empty".to_string());
         }
-        let discovered = discover(discovery_dir);
+        let (discovered, complete) = discover(discovery_dir);
         let matches: Vec<&DiscoveredSocket> = discovered
             .iter()
             .filter(|s| {
@@ -169,6 +171,12 @@ fn resolve_socket_path_bounded(
                 app_identity_matches(advertised, &s.path, trimmed)
             })
             .collect();
+        if !complete && matches.len() <= 1 {
+            return Err(format!(
+                "timed out scanning `{}` for app `{trimmed}` before uniqueness could be verified",
+                discovery_dir.display()
+            ));
+        }
         return match matches.as_slice() {
             [only] => Ok(only.path.clone()),
             [] => {
@@ -221,7 +229,13 @@ fn resolve_socket_path_bounded(
             return Ok(PathBuf::from(trimmed));
         }
     }
-    let discovered = discover(discovery_dir);
+    let (discovered, complete) = discover(discovery_dir);
+    if !complete && discovered.len() <= 1 {
+        return Err(format!(
+            "timed out scanning `{}` before socket uniqueness could be verified",
+            discovery_dir.display()
+        ));
+    }
     if discovered.len() == 1 {
         return Ok(discovered[0].path.clone());
     }
@@ -640,23 +654,81 @@ impl McpBridge {
                 let connect_reserve = (rem / 4).min(Duration::from_millis(250));
                 Instant::now() + rem.saturating_sub(connect_reserve)
             });
-            let discovered = match discovery_deadline {
-                Some(dl) => discover_sockets_in_until(&dir, dl),
-                None => list_live_sockets_in(&dir),
+            let (discovered, complete) = match discovery_deadline {
+                Some(dl) => discover_sockets_in_until_checked(&dir, dl),
+                None => (list_live_sockets_in(&dir), true),
             };
+            if !complete && discovered.len() <= 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "IPC socket discovery exceeded deadline before scanning all sockets",
+                ));
+            }
             match discovered.as_slice() {
                 [only] => {
-                    self.config.socket_path = only.path.clone();
-                    let bound = if only.app_advertised {
+                    let mut fresh = connect_once(&only.path, self.config.timeout, deadline)?;
+                    let ping_req = IpcRequest::new(IpcId::Number(0), "ping", json!({}));
+                    let ping_resp = match deadline {
+                        Some(dl) => fresh.send_until(&ping_req, dl)?,
+                        None => fresh.send(&ping_req)?,
+                    };
+                    if !ping_resp.ok {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "Late-discovered socket `{}` rejected `ping`",
+                                only.path.display()
+                            ),
+                        ));
+                    }
+                    let ping: PingResult = serde_json::from_value(
+                        ping_resp.result.unwrap_or(Value::Null),
+                    )
+                    .map_err(|err| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("Invalid `ping` payload on late-discovered socket: {err}"),
+                        )
+                    })?;
+                    if ping.protocol != PROTOCOL_VERSION {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "Incompatible protocol `{}` on late-discovered socket `{}`",
+                                ping.protocol,
+                                only.path.display()
+                            ),
+                        ));
+                    }
+                    let probed_bound = if only.app_advertised {
                         only.app.clone()
                     } else {
                         infer_app_from_socket_filename(&only.path)
                     };
-                    if let Some(app) = bound {
+                    if let Some(ref expected_app) = probed_bound
+                        && !app_identity_matches(ping.app.as_deref(), &only.path, expected_app)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "Late-discovered socket `{}` changed identity before connect (expected `{expected_app}`)",
+                                only.path.display()
+                            ),
+                        ));
+                    }
+                    let verified_bound = ping
+                        .app
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or(probed_bound);
+                    self.config.socket_path = only.path.clone();
+                    if let Some(app) = verified_bound {
                         self.config.app_selector = Some((app, dir));
                     }
                     self.config.discovery_dir = None;
-                    return connect_once(&self.config.socket_path, self.config.timeout, deadline);
+                    return Ok(fresh);
                 }
                 [] => {
                     if deadline.is_some_and(|dl| Instant::now() >= dl)

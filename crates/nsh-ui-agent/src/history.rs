@@ -516,12 +516,13 @@ impl AgentHistory {
                 }
             }
             for (k_pair, sync_val) in sync_touched {
+                // Always record silent inverse writes in `touched_by_undo_steps` /
+                // `step_touched` (even when `k_pair` was previously edited mid-undo!) so
+                // the repair pass detects and repairs overwrites of mid-undo user edits;
+                // only advance `expected_live` when the key has not had an external edit.
+                step_touched.insert(k_pair.clone());
+                touched_by_undo_steps.insert(k_pair.clone(), sync_val.clone());
                 if !ext_keys.contains(&k_pair) {
-                    step_touched.insert(k_pair.clone());
-                    touched_by_undo_steps.insert(k_pair.clone(), sync_val.clone());
-                    // Advance baseline using the value captured right after the inverse
-                    // setter returned (before settle), so silent cascades onto queued undo
-                    // targets aren't misclassified as external conflicts.
                     expected_live.insert(k_pair, sync_val);
                 }
             }
@@ -708,16 +709,8 @@ impl AgentHistory {
                 for ev in retry_res.changes {
                     touched_by_undo_steps.insert((ev.r#ref, ev.key), ev.value);
                 }
-                let ext_keys: HashSet<(String, String)> = external_edited_during_undo
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .keys()
-                    .cloned()
-                    .collect();
                 for (k_pair, sync_val) in sync_touched {
-                    if !ext_keys.contains(&k_pair) {
-                        touched_by_undo_steps.insert(k_pair, sync_val);
-                    }
+                    touched_by_undo_steps.insert(k_pair, sync_val);
                 }
                 if let Some(r) = retry_res.results.into_iter().next() {
                     if let Some(&res_idx) = result_idx_by_planned.get(&idx) {
@@ -771,16 +764,8 @@ impl AgentHistory {
                 for ev in restore_res.changes {
                     touched_by_undo_steps.insert((ev.r#ref, ev.key), ev.value);
                 }
-                let ext_keys: HashSet<(String, String)> = external_edited_during_undo
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .keys()
-                    .cloned()
-                    .collect();
                 for (k_pair, sync_val) in sync_touched {
-                    if !ext_keys.contains(&k_pair) {
-                        touched_by_undo_steps.insert(k_pair, sync_val);
-                    }
+                    touched_by_undo_steps.insert(k_pair, sync_val);
                 }
             }
         }
