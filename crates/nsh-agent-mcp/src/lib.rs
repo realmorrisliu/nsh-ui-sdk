@@ -2130,10 +2130,44 @@ impl McpBridge {
                                                     );
                                                 verified_named_refs.insert(canon_ref.to_string());
                                                 resolved_runtime_ref = Some(canon_ref.to_string());
-                                                if change_data.r#ref != canon_ref
-                                                    && !prev_verified_match
-                                                {
-                                                    continue;
+                                                if change_data.r#ref != canon_ref {
+                                                    if !prev_verified_match {
+                                                        continue;
+                                                    }
+                                                    // Only accept a prior verified ref when it
+                                                    // genuinely unmounted/remounted (NOT while it
+                                                    // is still live and shadowed by a higher-precedence
+                                                    // canonical match like a newly mounted label).
+                                                    let live_id = next_req_id();
+                                                    let old_is_absent = wait_client
+                                                        .send_until(
+                                                            &IpcRequest::new(
+                                                                live_id,
+                                                                "act",
+                                                                json!({
+                                                                    "steps": [{
+                                                                        "ref": &change_data.r#ref,
+                                                                        "action": "expect",
+                                                                        "args": [{ "visible": false }]
+                                                                    }]
+                                                                }),
+                                                            ),
+                                                            deadline,
+                                                        )
+                                                        .ok()
+                                                        .is_some_and(|r| {
+                                                            r.ok && r
+                                                                .result
+                                                                .as_ref()
+                                                                .and_then(|v| v.get("ok"))
+                                                                .and_then(Value::as_bool)
+                                                                == Some(true)
+                                                        });
+                                                    if !old_is_absent {
+                                                        verified_named_refs
+                                                            .remove(&change_data.r#ref);
+                                                        continue;
+                                                    }
                                                 }
                                             }
                                             None => {

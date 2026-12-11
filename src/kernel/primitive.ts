@@ -1,7 +1,7 @@
 import type { ViewRef } from "nsh";
 import { connectController } from "./controller";
 import { createChangeDetails, resolveSource } from "./details";
-import { createStore } from "./store";
+import { createStore, sameValue } from "./store";
 import type {
   AnySlot,
   BaseSlotProps,
@@ -415,12 +415,18 @@ export function definePrimitive<
 
           options = next;
           const synced = definition.sync?.(next);
+          const storeWillCommit =
+            Boolean(synced) &&
+            Object.keys(synced as Record<string, unknown>).some(
+              (k) =>
+                !sameValue(prevStore[k], (synced as Record<string, unknown>)[k])
+            );
 
-          // Compute effective `pending` / `error` from the post-sync state and enqueue
-          // status + option notifications BEFORE calling `store.set(synced)` (while
-          // holding the drain guard) so reentrant `syncOptions()` calls triggered from
-          // `store.subscribe(...)` or status listeners always drain strictly FIFO.
-          const nextStore = synced
+          // Compute effective `pending` / `error` from the exact state `store.set()`
+          // will commit (respecting its `sameValue` no-op check) and enqueue status +
+          // option notifications BEFORE calling `store.set(synced)` while holding the
+          // drain guard so reentrant `syncOptions()` calls drain strictly FIFO.
+          const nextStore = storeWillCommit
             ? ({ ...prevStore, ...synced } as Record<string, unknown>)
             : prevStore;
           const syncSource = resolveSource("sync", "programmatic");
