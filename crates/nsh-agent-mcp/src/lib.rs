@@ -1568,6 +1568,18 @@ impl McpBridge {
                                 ));
                             }
                             Ok(None) => {
+                                if target_is_literal_ref
+                                    || target_ref.is_none()
+                                    || resolved_runtime_ref.as_deref()
+                                        == Some(change_data.r#ref.as_str())
+                                {
+                                    push_wait_change(
+                                        &mut changes,
+                                        &mut changes_bytes,
+                                        &mut changes_truncated,
+                                        change_data,
+                                    );
+                                }
                                 return Ok(build_wait_payload(
                                     &mut wait_client,
                                     false,

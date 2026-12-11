@@ -2780,7 +2780,13 @@ export function createAgentRegistryApi(): Agent {
               };
             }
           }
-          if (sharedHostApprovals.size >= MAX_PENDING_HOST_APPROVALS) {
+          // Only active (`pending` / `approved`) entries consume approval prompt capacity;
+          // prune denied records if total map size exceeds 2x the active cap.
+          let activeApprovalCount = 0;
+          for (const rec of sharedHostApprovals.values()) {
+            if (rec.info.status !== "denied") activeApprovalCount++;
+          }
+          if (activeApprovalCount >= MAX_PENDING_HOST_APPROVALS) {
             return {
               ok: false,
               ref: targetRef,
@@ -2788,6 +2794,13 @@ export function createAgentRegistryApi(): Agent {
               error: "confirmation-denied",
               detail: "Too many pending host approval requests",
             };
+          }
+          if (sharedHostApprovals.size >= MAX_PENDING_HOST_APPROVALS * 2) {
+            for (const [id, rec] of sharedHostApprovals.entries()) {
+              if (rec.info.status === "denied") {
+                sharedHostApprovals.delete(id);
+              }
+            }
           }
           let approvalId: string;
           try {

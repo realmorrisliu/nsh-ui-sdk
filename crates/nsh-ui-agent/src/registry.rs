@@ -2742,13 +2742,25 @@ impl AgentRegistry {
                             }) {
                                 (existing.id.clone(), true)
                             } else {
-                                if inner.host_approvals.len() >= MAX_PENDING_HOST_APPROVALS {
+                                // Only active (`Pending` / `Approved`) entries consume prompt capacity;
+                                // prune denied entries if total map size exceeds 2x the active cap.
+                                let active_count = inner
+                                    .host_approvals
+                                    .values()
+                                    .filter(|info| info.status != ApprovalStatus::Denied)
+                                    .count();
+                                if active_count >= MAX_PENDING_HOST_APPROVALS {
                                     return AgentStepResult::failure(
                                         &target_ref,
                                         &step.action,
                                         AgentErrorCode::ConfirmationDenied,
                                     )
                                     .with_detail("Too many pending host approval requests");
+                                }
+                                if inner.host_approvals.len() >= MAX_PENDING_HOST_APPROVALS * 2 {
+                                    inner
+                                        .host_approvals
+                                        .retain(|_, info| info.status != ApprovalStatus::Denied);
                                 }
                                 let approval_id = match try_generate_approval_id() {
                                     Ok(id) => id,
@@ -3019,6 +3031,7 @@ impl AgentRegistry {
         } else {
             None
         };
+        let mut deferred_obs: Vec<(String, Value, Value)> = Vec::new();
         let outcome = {
             let _cap = CaptureScopeGuard::enter(self.instance_id());
             let out = with_source(exec_source, || handler.invoke(&ctx, &final_args));
@@ -3049,9 +3062,6 @@ impl AgentRegistry {
                 }
             }
             // Always scrub pre/post secret events (even on Canceled/Error).
-            // For Pending, capture only the invoked target's synchronous updates (never
-            // scraping unrelated siblings that could be mutated concurrently by other threads);
-            // for Ok, Stage 8 captures the target's final settled state.
             self.scrub_captured_secret_events(&secret_refs_before, invoke_change_start);
             let (still_mounted_after_invoke, post_invoke_ext_change, post_invoke_gen) = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -3073,8 +3083,9 @@ impl AgentRegistry {
             };
             // Always capture synchronous target transitions BEFORE `run_settle` (including
             // `ActionOutcome::Ok`) ONLY if no concurrent invocation or external write
-            // superseded this step while the handler ran; Stage 8 reconciles any further
-            // settled normalizations without duplicating captured keys.
+            // superseded this step while the handler ran; defer publishing synthesized
+            // observer events on `Ok`/`Pending` until after `run_settle` so settle-time
+            // secrecy/visibility changes are applied before any subscriber sees them.
             if still_mounted_after_invoke
                 && !is_hidden(&entry)
                 && post_invoke_gen == my_invoke_gen
@@ -3084,9 +3095,8 @@ impl AgentRegistry {
                 let after_raw = read_raw_state(&entry);
                 let secret_event = was_secret || is_secret(&entry, &after_raw);
                 let after_comp = serialize_entry(&entry);
-                let reconcile_on_fail =
-                    matches!(out, ActionOutcome::Canceled | ActionOutcome::Error(_));
-                self.append_diff_into_batch(
+                let is_failed = matches!(out, ActionOutcome::Canceled | ActionOutcome::Error(_));
+                deferred_obs = self.append_diff_into_batch(
                     &entry,
                     &before_state,
                     &before_comp,
@@ -3095,7 +3105,8 @@ impl AgentRegistry {
                     secret_event,
                     invoke_change_start,
                     exec_source,
-                    reconcile_on_fail,
+                    is_failed,
+                    is_failed,
                 );
             }
             out
@@ -3177,30 +3188,45 @@ impl AgentRegistry {
                 }
             }
 
-            if still_mounted
-                && !is_hidden(&entry)
-                && cur_invoke_gen == my_invoke_gen
-                && after_ext_change == before_ext_change
-            {
+            if still_mounted && !is_hidden(&entry) {
                 let was_secret = is_secret(&entry, &before_state);
-                let _cap = CaptureScopeGuard::enter(self.instance_id());
-                // Capture settled target updates into `ActResult.changes` (and publish
-                // auto-observe transitions via `append_diff_into_batch` without duplicating
-                // already-captured keys or faking domain `last_change_by_id` bumps).
                 let after_raw = read_raw_state(&entry);
                 let secret_event = was_secret || is_secret(&entry, &after_raw);
-                let after_comp = serialize_entry(&entry);
-                self.append_diff_into_batch(
-                    &entry,
-                    &before_state,
-                    &before_comp,
-                    &after_raw,
-                    &after_comp,
-                    secret_event,
-                    invoke_change_start,
-                    exec_source,
-                    true,
-                );
+                // Publish deferred pre-settle auto-observe notifications ONLY after settle
+                // confirms visibility & final secrecy (avoiding duplicate pushes to `changes`).
+                if !deferred_obs.is_empty() {
+                    let _cap = CaptureScopeGuard::enter(self.instance_id());
+                    for (key, next_val, prev_val) in deferred_obs {
+                        self.notify_observers_only(
+                            &entry,
+                            key,
+                            next_val,
+                            prev_val,
+                            "agent-action",
+                            exec_source,
+                            secret_event,
+                        );
+                    }
+                }
+                if cur_invoke_gen == my_invoke_gen && after_ext_change == before_ext_change {
+                    let _cap = CaptureScopeGuard::enter(self.instance_id());
+                    // Capture settled target updates into `ActResult.changes` (and publish
+                    // auto-observe transitions via `append_diff_into_batch` without duplicating
+                    // already-captured keys or faking domain `last_change_by_id` bumps).
+                    let after_comp = serialize_entry(&entry);
+                    let _ = self.append_diff_into_batch(
+                        &entry,
+                        &before_state,
+                        &before_comp,
+                        &after_raw,
+                        &after_comp,
+                        secret_event,
+                        invoke_change_start,
+                        exec_source,
+                        true,
+                        true,
+                    );
+                }
             }
         }
 
@@ -3424,12 +3450,14 @@ impl AgentRegistry {
                 let rev_secret_refs_before = self.snapshot_secret_refs();
                 let reveal_change_start = ACTIVE_BATCH_CHANGES
                     .with(|slot| slot.borrow().as_ref().map(|c| c.changes.len()).unwrap_or(0));
+                let mut rev_deferred_obs: Vec<(String, Value, Value)> = Vec::new();
                 let outcome = {
                     let _cap = CaptureScopeGuard::enter(self.instance_id());
                     let out = with_source(exec_source, || handler.invoke(&ctx, &resolved.args));
                     self.scrub_captured_secret_events(&rev_secret_refs_before, reveal_change_start);
                     // Capture synchronous revealer transitions before `run_settle` (even on
-                    // `Ok`) only when no concurrent invocation or external write superseded us.
+                    // `Ok`) only when no concurrent invocation or external write superseded us,
+                    // deferring observer publishing on `Ok` until after settle secrecy checks.
                     let (rev_still_mounted, rev_post_ext, rev_post_gen) = {
                         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                         let mounted = inner
@@ -3457,8 +3485,8 @@ impl AgentRegistry {
                         let rev_after_raw = read_raw_state(&revealer);
                         let rev_secret = rev_was_secret || is_secret(&revealer, &rev_after_raw);
                         let rev_after_comp = serialize_entry(&revealer);
-                        let rev_reconcile_on_fail = !matches!(out, ActionOutcome::Ok);
-                        self.append_diff_into_batch(
+                        let rev_is_failed = !matches!(out, ActionOutcome::Ok);
+                        rev_deferred_obs = self.append_diff_into_batch(
                             &revealer,
                             &rev_before_state,
                             &rev_before_comp,
@@ -3467,7 +3495,8 @@ impl AgentRegistry {
                             rev_secret,
                             reveal_change_start,
                             exec_source,
-                            rev_reconcile_on_fail,
+                            rev_is_failed,
+                            rev_is_failed,
                         );
                     }
                     out
@@ -3502,27 +3531,40 @@ impl AgentRegistry {
                         .unwrap_or(0);
                     (mounted, ext, inv_gen)
                 };
-                if revealer_still_mounted
-                    && !is_hidden(&revealer)
-                    && cur_invoke_gen == my_invoke_gen
-                    && after_ext_change == before_ext_change
-                {
+                if revealer_still_mounted && !is_hidden(&revealer) {
                     let rev_was_secret = is_secret(&revealer, &rev_before_state);
-                    let _cap = CaptureScopeGuard::enter(self.instance_id());
                     let rev_after_raw = read_raw_state(&revealer);
                     let rev_secret = rev_was_secret || is_secret(&revealer, &rev_after_raw);
-                    let rev_after_comp = serialize_entry(&revealer);
-                    self.append_diff_into_batch(
-                        &revealer,
-                        &rev_before_state,
-                        &rev_before_comp,
-                        &rev_after_raw,
-                        &rev_after_comp,
-                        rev_secret,
-                        reveal_change_start,
-                        exec_source,
-                        true,
-                    );
+                    if !rev_deferred_obs.is_empty() {
+                        let _cap = CaptureScopeGuard::enter(self.instance_id());
+                        for (key, next_val, prev_val) in rev_deferred_obs {
+                            self.notify_observers_only(
+                                &revealer,
+                                key,
+                                next_val,
+                                prev_val,
+                                "agent-action",
+                                exec_source,
+                                rev_secret,
+                            );
+                        }
+                    }
+                    if cur_invoke_gen == my_invoke_gen && after_ext_change == before_ext_change {
+                        let _cap = CaptureScopeGuard::enter(self.instance_id());
+                        let rev_after_comp = serialize_entry(&revealer);
+                        let _ = self.append_diff_into_batch(
+                            &revealer,
+                            &rev_before_state,
+                            &rev_before_comp,
+                            &rev_after_raw,
+                            &rev_after_comp,
+                            rev_secret,
+                            reveal_change_start,
+                            exec_source,
+                            true,
+                            true,
+                        );
+                    }
                 }
             }
         }
@@ -3611,6 +3653,49 @@ impl AgentRegistry {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn notify_observers_only(
+        &self,
+        entry: &LiveEntry,
+        key: String,
+        value: Value,
+        previous: Value,
+        reason: &str,
+        source: ChangeSource,
+        force_secret: bool,
+    ) {
+        let (still_same_reg, subs) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let same = inner
+                .entries_by_id
+                .get(&entry.id)
+                .is_some_and(|e| e.token == entry.token);
+            (same, inner.subscriptions.clone())
+        };
+        if !still_same_reg || is_hidden(entry) {
+            return;
+        }
+        let raw_state = read_raw_state(entry);
+        let secret = force_secret || is_secret(entry, &raw_state);
+        let change = ObservedChange {
+            r#ref: entry.r#ref.clone(),
+            component: entry.component.clone(),
+            id: entry.id.clone(),
+            label: read_label(entry),
+            section: non_empty_opt(entry.scope.section.as_deref()),
+            key,
+            value: redact_value(value, secret),
+            previous: redact_value(previous, secret),
+            reason: reason.to_string(),
+            source,
+        };
+        for sub in subs {
+            if matches_observe_options(&change, &sub.options) {
+                (sub.listener)(&change);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn append_diff_into_batch(
         &self,
         entry: &LiveEntry,
@@ -3622,8 +3707,10 @@ impl AgentRegistry {
         change_start: usize,
         exec_source: ChangeSource,
         reconcile_reported: bool,
-    ) {
+        publish_to_observers: bool,
+    ) -> Vec<(String, Value, Value)> {
         let mut to_notify: Vec<(String, Value, Value)> = Vec::new();
+        let mut deferred_notify: Vec<(String, Value, Value)> = Vec::new();
         ACTIVE_BATCH_CHANGES.with(|slot| {
             let mut guard = slot.borrow_mut();
             let Some(col) = guard.as_mut() else {
@@ -3693,11 +3780,18 @@ impl AgentRegistry {
                     } else {
                         prev_ev.value
                     };
-                    if entry.auto_observe {
+                    if entry.auto_observe && publish_to_observers {
                         // Publish settled normalization to observers/AgentHistory ONLY when
-                        // `auto_observe` is enabled.
+                        // `auto_observe` is enabled and observer delivery is active.
                         to_notify.push((key.clone(), next_val, prev_for_ev));
                     } else {
+                        if entry.auto_observe {
+                            deferred_notify.push((
+                                key.clone(),
+                                next_val.clone(),
+                                prev_for_ev.clone(),
+                            ));
+                        }
                         captured.push(ObservedChange {
                             r#ref: after_comp.r#ref.clone(),
                             component: after_comp.component.clone(),
@@ -3723,12 +3817,15 @@ impl AgentRegistry {
                     } else {
                         before_comp.state.get(key).cloned().unwrap_or(raw_prev)
                     };
-                    if entry.auto_observe {
+                    if entry.auto_observe && publish_to_observers {
                         // Publish unreported keys on auto-observed controls to observers
                         // (including `AgentHistory`) and the active batch without duplicating
                         // keys that already emitted an explicit change event.
                         to_notify.push((key.clone(), next_val, prev_val));
                     } else {
+                        if entry.auto_observe {
+                            deferred_notify.push((key.clone(), next_val.clone(), prev_val.clone()));
+                        }
                         captured.push(ObservedChange {
                             r#ref: after_comp.r#ref.clone(),
                             component: after_comp.component.clone(),
@@ -3772,6 +3869,7 @@ impl AgentRegistry {
                 );
             }
         }
+        deferred_notify
     }
 }
 
