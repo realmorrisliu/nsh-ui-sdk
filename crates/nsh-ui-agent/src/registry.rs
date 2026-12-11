@@ -61,6 +61,11 @@ thread_local! {
     // `AgentHistory` recognizes our own undo writes without pulling observer-emitted writes
     // into `ActResult.changes` or undo attribution.
     static DELIVERING_OWN_INVOKE_EVENT: Cell<Option<u64>> = const { Cell::new(None) };
+    // Thread-local nesting depth while delivering events to `observe()` subscribers
+    // so synchronous writes triggered inside an observer callback are ALWAYS treated
+    // as external writes (advancing `last_external_change_by_id` regardless of ambient
+    // `ChangeSource`) and never re-attributed to the action via post-invoke diffing.
+    static DELIVERING_TO_OBSERVERS: Cell<usize> = const { Cell::new(0) };
     // Per-thread active batch change collector keyed by registry instance_id, with
     // `capture_mode` distinguishing synchronous handler invocation (`Invoke`) from
     // source-filtered reactive settle flushes (`Settle(ChangeSource)`).
@@ -1582,15 +1587,18 @@ impl AgentRegistry {
                 .is_some_and(|c| c.registry_id == registry_id)
         });
         let has_secret_listeners = !secret_unmount_listeners.is_empty();
+        // Fail closed when reading masking/hidden state during unmount: if a state or
+        // hidden provider panics (e.g. disposed signal during teardown), treat the
+        // control as secret/hidden rather than exposing potentially redacted values.
         let was_secret = entry.secret
             || entry.scope.secret.unwrap_or(false)
             || ((in_active_batch || any_active_batch || has_secret_listeners)
-                && !std::thread::panicking()
-                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let raw = read_raw_state(&entry);
-                    is_secret(&entry, &raw)
-                }))
-                .unwrap_or(false));
+                && (std::thread::panicking()
+                    || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let raw = read_raw_state(&entry);
+                        is_secret(&entry, &raw)
+                    }))
+                    .unwrap_or(true)));
         if was_secret {
             for cb in &secret_unmount_listeners {
                 cb(&entry.r#ref);
@@ -1613,7 +1621,11 @@ impl AgentRegistry {
                 });
             }
         }
-        let hidden = is_hidden(&entry);
+        let hidden = if std::thread::panicking() {
+            entry.scope.hidden.unwrap_or(false)
+        } else {
+            Self::is_hidden_fail_closed(&entry)
+        };
         if hidden {
             if any_active_batch {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1752,25 +1764,30 @@ impl AgentRegistry {
         // for the duration of this nested emission.
         let _clear_own_delivery = OwnInvokeDeliveryGuard::set(None);
 
+        let from_observer = DELIVERING_TO_OBSERVERS.with(|c| c.get() > 0);
         let registry_id = self.instance_id();
-        let captured_in_batch = ACTIVE_BATCH_CHANGES.with(|slot| {
-            let mut guard = slot.borrow_mut();
-            if let Some(col) = guard.as_mut()
-                && col.registry_id == registry_id
-            {
-                let should_capture = match col.capture_mode {
-                    CaptureMode::Off => false,
-                    CaptureMode::Invoke => true,
-                    CaptureMode::Settle(expected_src) => source == expected_src,
-                };
-                if should_capture {
-                    col.changes.push(change.clone());
-                    return true;
-                }
-            }
+        let captured_in_batch = if from_observer {
             false
-        });
-        if !captured_in_batch && source != ChangeSource::Agent {
+        } else {
+            ACTIVE_BATCH_CHANGES.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                if let Some(col) = guard.as_mut()
+                    && col.registry_id == registry_id
+                {
+                    let should_capture = match col.capture_mode {
+                        CaptureMode::Off => false,
+                        CaptureMode::Invoke => true,
+                        CaptureMode::Settle(expected_src) => source == expected_src,
+                    };
+                    if should_capture {
+                        col.changes.push(change.clone());
+                        return true;
+                    }
+                }
+                false
+            })
+        };
+        if from_observer || (!captured_in_batch && source != ChangeSource::Agent) {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.change_seq += 1;
             let seq = inner.change_seq;
@@ -1834,6 +1851,19 @@ impl AgentRegistry {
             registry_id,
             prev: prev_capture_mode,
         };
+        struct ObserverDeliveryGuard;
+        impl ObserverDeliveryGuard {
+            fn enter() -> Self {
+                DELIVERING_TO_OBSERVERS.with(|c| c.set(c.get() + 1));
+                Self
+            }
+        }
+        impl Drop for ObserverDeliveryGuard {
+            fn drop(&mut self) {
+                DELIVERING_TO_OBSERVERS.with(|c| c.set(c.get().saturating_sub(1)));
+            }
+        }
+        let _obs_guard = ObserverDeliveryGuard::enter();
         let _own_delivery = if prev_capture_mode == Some(CaptureMode::Invoke) {
             Some(OwnInvokeDeliveryGuard::set(Some(registry_id)))
         } else {
@@ -3960,6 +3990,14 @@ impl AgentRegistry {
                 change.value = Value::String(REDACTED.to_string());
                 change.previous = Value::String(REDACTED.to_string());
             }
+            struct FlushObserverGuard;
+            impl Drop for FlushObserverGuard {
+                fn drop(&mut self) {
+                    DELIVERING_TO_OBSERVERS.with(|c| c.set(c.get().saturating_sub(1)));
+                }
+            }
+            DELIVERING_TO_OBSERVERS.with(|c| c.set(c.get() + 1));
+            let _flush_obs_guard = FlushObserverGuard;
             if from_invoke {
                 // Deliver outside `CaptureScopeGuard` so observer-emitted writes are NEVER
                 // captured into `ActResult.changes`, while marking this specific delivery
