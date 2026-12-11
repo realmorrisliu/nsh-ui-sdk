@@ -1242,11 +1242,13 @@ impl McpBridge {
                 *truncated = true;
             }
         };
-        let build_wait_payload = |matched: bool,
+        let build_wait_payload = |client: &mut IpcClient,
+                                  matched: bool,
                                   timed_out: bool,
                                   change: Option<nsh_ui_agent::ObservedChange>,
                                   list: &[nsh_ui_agent::ObservedChange],
                                   truncated: bool| {
+            let final_truncated = truncated || client.take_dropped_events_flag();
             let mut obj = serde_json::Map::new();
             obj.insert("matched".to_string(), json!(matched));
             if timed_out {
@@ -1256,7 +1258,7 @@ impl McpBridge {
                 obj.insert("change".to_string(), json!(ch));
             }
             obj.insert("changes".to_string(), json!(list));
-            if truncated {
+            if final_truncated {
                 obj.insert("changesTruncated".to_string(), json!(true));
             }
             Value::Object(obj)
@@ -1271,6 +1273,7 @@ impl McpBridge {
             let Some(rem) = remaining_budget(deadline) else {
                 // Deadline expired: drop connection immediately (server prunes subscription).
                 return Ok(build_wait_payload(
+                    &mut wait_client,
                     false,
                     true,
                     None,
@@ -1291,6 +1294,7 @@ impl McpBridge {
                         let unsub_id = next_req_id();
                         unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                         return Ok(build_wait_payload(
+                            &mut wait_client,
                             true,
                             false,
                             None,
@@ -1300,6 +1304,7 @@ impl McpBridge {
                     }
                     Ok(None) => {
                         return Ok(build_wait_payload(
+                            &mut wait_client,
                             false,
                             true,
                             None,
@@ -1332,6 +1337,7 @@ impl McpBridge {
                         let unsub_id = next_req_id();
                         unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                         return Ok(build_wait_payload(
+                            &mut wait_client,
                             true,
                             false,
                             None,
@@ -1341,6 +1347,7 @@ impl McpBridge {
                     }
                     Ok(None) => {
                         return Ok(build_wait_payload(
+                            &mut wait_client,
                             false,
                             true,
                             None,
@@ -1354,6 +1361,7 @@ impl McpBridge {
                         }
                         let Some(tail_rem) = remaining_budget(deadline) else {
                             return Ok(build_wait_payload(
+                                &mut wait_client,
                                 false,
                                 true,
                                 None,
@@ -1424,6 +1432,7 @@ impl McpBridge {
                     }
                     if Instant::now() > deadline {
                         return Ok(build_wait_payload(
+                            &mut wait_client,
                             false,
                             true,
                             None,
@@ -1468,6 +1477,7 @@ impl McpBridge {
                                         change_data.clone(),
                                     );
                                     return Ok(build_wait_payload(
+                                        &mut wait_client,
                                         true,
                                         false,
                                         Some(change_data),
@@ -1476,6 +1486,7 @@ impl McpBridge {
                                     ));
                                 }
                                 return Ok(build_wait_payload(
+                                    &mut wait_client,
                                     true,
                                     false,
                                     None,
@@ -1485,6 +1496,7 @@ impl McpBridge {
                             }
                             Ok(None) => {
                                 return Ok(build_wait_payload(
+                                    &mut wait_client,
                                     false,
                                     true,
                                     None,
@@ -1590,6 +1602,7 @@ impl McpBridge {
                                     ) =>
                                 {
                                     return Ok(build_wait_payload(
+                                        &mut wait_client,
                                         false,
                                         true,
                                         None,
@@ -1613,6 +1626,7 @@ impl McpBridge {
                         let unsub_id = next_req_id();
                         unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                         return Ok(build_wait_payload(
+                            &mut wait_client,
                             true,
                             false,
                             Some(change_data),

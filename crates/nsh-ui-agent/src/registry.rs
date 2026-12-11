@@ -3624,6 +3624,18 @@ impl AgentRegistry {
         if !to_notify.is_empty() {
             let _cap = CaptureScopeGuard::enter(self.instance_id());
             for (key, next_val, prev_val) in to_notify {
+                // Stop emitting synthesized changes if an earlier observer replaced or
+                // unmounted this registration so changes are never attributed to a new ref.
+                let still_same_reg = {
+                    let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner
+                        .entries_by_id
+                        .get(&entry.id)
+                        .is_some_and(|e| e.token == entry.token)
+                };
+                if !still_same_reg {
+                    break;
+                }
                 self.emit_change_with_redaction(
                     &entry.id,
                     key,

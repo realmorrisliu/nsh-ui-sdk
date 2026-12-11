@@ -1556,24 +1556,29 @@ function cloneStateValue(
 function snapshotVisibleRedactedStates(): Map<string, VisibleInvokeSnapshot> {
   const out = new Map<string, VisibleInvokeSnapshot>();
   for (const entry of entriesByRef.values()) {
-    if (isHidden(entry)) continue;
-    const secret = isSecret(entry);
-    const comp = serializeEntry(entry);
-    const state = cloneStateValue(
-      extractRedactedState(comp) ?? {}
-    ) as Record<string, unknown>;
-    // Only clone public serialized keys from raw state (never touching private store fields
-    // that aren't exposed in snapshots, and only needed when `secret` redacts `state`).
-    const raw: Record<string, unknown> = {};
-    if (secret) {
-      const liveRaw = readRawState(entry);
-      for (const key of Object.keys(state)) {
-        if (key in liveRaw) {
-          raw[key] = cloneStateValue(liveRaw[key]);
+    try {
+      if (isHidden(entry)) continue;
+      const secret = isSecret(entry);
+      const comp = serializeEntry(entry);
+      const state = cloneStateValue(
+        extractRedactedState(comp) ?? {}
+      ) as Record<string, unknown>;
+      // Only clone public serialized keys from raw state (never touching private store fields
+      // that aren't exposed in snapshots, and only needed when `secret` redacts `state`).
+      const raw: Record<string, unknown> = {};
+      if (secret) {
+        const liveRaw = readRawState(entry);
+        for (const key of Object.keys(state)) {
+          if (key in liveRaw) {
+            raw[key] = cloneStateValue(liveRaw[key]);
+          }
         }
       }
+      out.set(entry.ref, { entry, comp, state, raw, secret });
+    } catch {
+      // Isolate diff capture failures per control so a throwing unrelated sibling
+      // state provider cannot abort a completed action batch.
     }
-    out.set(entry.ref, { entry, comp, state, raw, secret });
   }
   return out;
 }
@@ -1590,7 +1595,12 @@ function scrubTsxBatchSecrets(
   // Check secrecy across live entries (regardless of visibility), retained offPage
   // entries, and any newly masked controls that unmounted during an active batch.
   for (const entry of entriesByRef.values()) {
-    if (isSecret(entry)) {
+    try {
+      if (isSecret(entry)) {
+        secretRefs.add(entry.ref);
+      }
+    } catch {
+      // If reading a control's secrecy predicate throws during scrub, fail closed on it.
       secretRefs.add(entry.ref);
     }
   }

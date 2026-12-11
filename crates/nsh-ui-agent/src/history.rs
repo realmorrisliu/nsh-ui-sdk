@@ -360,6 +360,28 @@ impl AgentHistory {
                     resolve_inverse_step(&self.registry, &comp.r#ref, k, v.clone(), comp);
                 protected_conflicts.push((comp.r#ref.clone(), k.clone(), v.clone(), restore_step));
             }
+            // Also protect absent-but-restorable cleared selections (`value` omitted when empty)
+            // if the control is not secret and exposes a clearing inverse (`clearSelection`/`clear`).
+            if !comp.state.contains_key("value") && !self.registry.is_control_secret(&comp.r#ref) {
+                let pair = (comp.r#ref.clone(), "value".to_string());
+                if !planned_pairs.contains(&pair)
+                    && !conflict_pairs.contains(&pair)
+                    && let Some(restore_step) = resolve_inverse_step(
+                        &self.registry,
+                        &comp.r#ref,
+                        "value",
+                        Value::Null,
+                        comp,
+                    )
+                {
+                    protected_conflicts.push((
+                        comp.r#ref.clone(),
+                        "value".to_string(),
+                        Value::Null,
+                        Some(restore_step),
+                    ));
+                }
+            }
         }
 
         if planned.is_empty() {
