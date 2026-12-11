@@ -1624,7 +1624,7 @@ impl AgentRegistry {
         reason: impl Into<String>,
         source: ChangeSource,
     ) {
-        self.emit_change_with_redaction(id, key, value, previous, reason, source, false);
+        self.emit_change_with_redaction(id, key, value, previous, reason, source, false, true);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1637,15 +1637,18 @@ impl AgentRegistry {
         reason: impl Into<String>,
         source: ChangeSource,
         force_secret: bool,
+        count_as_domain_change: bool,
     ) {
         let (entry, subs) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = inner.entries_by_id.get(id).cloned() else {
                 return;
             };
-            inner.change_seq += 1;
-            let seq = inner.change_seq;
-            inner.last_change_by_id.insert(id.to_string(), seq);
+            if count_as_domain_change {
+                inner.change_seq += 1;
+                let seq = inner.change_seq;
+                inner.last_change_by_id.insert(id.to_string(), seq);
+            }
             (entry, inner.subscriptions.clone())
         };
 
@@ -2709,34 +2712,68 @@ impl AgentRegistry {
                         }
                         approval_bound = true;
                     } else {
-                        let approval_id = match try_generate_approval_id() {
-                            Ok(id) => id,
-                            Err(err) => {
-                                return AgentStepResult::failure(
-                                    &target_ref,
-                                    &step.action,
-                                    AgentErrorCode::ConfirmationDenied,
-                                )
-                                .with_detail(err);
-                            }
-                        };
+                        const MAX_PENDING_HOST_APPROVALS: usize = 64;
+                        const MAX_APPROVAL_ARGS_BYTES: usize = 64 * 1024;
+                        let args_bytes = serde_json::to_vec(&auth_req.args)
+                            .map(|b| b.len())
+                            .unwrap_or(usize::MAX);
+                        if args_bytes > MAX_APPROVAL_ARGS_BYTES {
+                            return AgentStepResult::failure(
+                                &target_ref,
+                                &step.action,
+                                AgentErrorCode::ConfirmationDenied,
+                            )
+                            .with_detail("Host approval request arguments exceed size limit");
+                        }
                         let expires_at_secs = now_secs.saturating_add(confirm_ttl.as_secs().max(1));
-                        {
+                        let (approval_id, coalesced) = {
                             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                             inner
                                 .host_approvals
                                 .retain(|_, info| info.expires_at_secs >= now_secs);
-                            inner.host_approvals.insert(
-                                approval_id.clone(),
-                                PendingApprovalInfo {
-                                    id: approval_id.clone(),
-                                    request: auth_req.clone(),
-                                    expires_at_secs,
-                                    status: ApprovalStatus::Pending,
-                                },
-                            );
-                        }
-                        if let Some(hook) = &host_approval_hook {
+                            // Coalesce identical pending requests so retries without `approvalId`
+                            // do not flood the host approval queue or UI.
+                            if let Some(existing) = inner.host_approvals.values().find(|info| {
+                                info.status == ApprovalStatus::Pending
+                                    && info.request.r#ref == auth_req.r#ref
+                                    && info.request.action == auth_req.action
+                                    && info.request.args == auth_req.args
+                                    && info.request.confirm == auth_req.confirm
+                            }) {
+                                (existing.id.clone(), true)
+                            } else {
+                                if inner.host_approvals.len() >= MAX_PENDING_HOST_APPROVALS {
+                                    return AgentStepResult::failure(
+                                        &target_ref,
+                                        &step.action,
+                                        AgentErrorCode::ConfirmationDenied,
+                                    )
+                                    .with_detail("Too many pending host approval requests");
+                                }
+                                let approval_id = match try_generate_approval_id() {
+                                    Ok(id) => id,
+                                    Err(err) => {
+                                        return AgentStepResult::failure(
+                                            &target_ref,
+                                            &step.action,
+                                            AgentErrorCode::ConfirmationDenied,
+                                        )
+                                        .with_detail(err);
+                                    }
+                                };
+                                inner.host_approvals.insert(
+                                    approval_id.clone(),
+                                    PendingApprovalInfo {
+                                        id: approval_id.clone(),
+                                        request: auth_req.clone(),
+                                        expires_at_secs,
+                                        status: ApprovalStatus::Pending,
+                                    },
+                                );
+                                (approval_id, false)
+                            }
+                        };
+                        if !coalesced && let Some(hook) = &host_approval_hook {
                             hook(&approval_id, &auth_req);
                         }
                         return AgentStepResult::failure(
@@ -3121,15 +3158,9 @@ impl AgentRegistry {
             {
                 let was_secret = is_secret(&entry, &before_state);
                 let _cap = CaptureScopeGuard::enter(self.instance_id());
-                self.emit_auto_observe_diff(
-                    &entry,
-                    &before_state,
-                    before_change,
-                    exec_source,
-                    was_secret,
-                );
-                // Also capture settled controlled target updates into `ActResult.changes`
-                // even when `auto_observe` is false, without capturing unrelated settle events.
+                // Capture settled target updates into `ActResult.changes` (and publish
+                // auto-observe transitions via `append_diff_into_batch` without duplicating
+                // already-captured keys or faking domain `last_change_by_id` bumps).
                 let after_raw = read_raw_state(&entry);
                 let secret_event = was_secret || is_secret(&entry, &after_raw);
                 let after_comp = serialize_entry(&entry);
@@ -3300,24 +3331,19 @@ impl AgentRegistry {
                     return false;
                 };
 
-                let (before_change, before_ext_change, my_invoke_gen) = {
+                let (before_ext_change, my_invoke_gen) = {
                     let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     inner.next_invoke_gen += 1;
                     let inv_gen = inner.next_invoke_gen;
                     inner
                         .invocation_gen_by_id
                         .insert(revealer.id.clone(), inv_gen);
-                    let change = inner
-                        .last_change_by_id
-                        .get(&revealer.id)
-                        .copied()
-                        .unwrap_or(0);
                     let ext = inner
                         .last_external_change_by_id
                         .get(&revealer.id)
                         .copied()
                         .unwrap_or(0);
-                    (change, ext, inv_gen)
+                    (ext, inv_gen)
                 };
                 let ctx = ActionContext {
                     registry: self.clone(),
@@ -3402,13 +3428,6 @@ impl AgentRegistry {
                 {
                     let rev_was_secret = is_secret(&revealer, &rev_before_state);
                     let _cap = CaptureScopeGuard::enter(self.instance_id());
-                    self.emit_auto_observe_diff(
-                        &revealer,
-                        &rev_before_state,
-                        before_change,
-                        exec_source,
-                        rev_was_secret,
-                    );
                     let rev_after_raw = read_raw_state(&revealer);
                     let rev_secret = rev_was_secret || is_secret(&revealer, &rev_after_raw);
                     let rev_after_comp = serialize_entry(&revealer);
@@ -3613,51 +3632,7 @@ impl AgentRegistry {
                     "agent-action",
                     exec_source,
                     secret_event,
-                );
-            }
-        }
-    }
-
-    fn emit_auto_observe_diff(
-        &self,
-        entry: &LiveEntry,
-        before_state: &BTreeMap<String, Value>,
-        before_change: u64,
-        source: ChangeSource,
-        force_secret: bool,
-    ) {
-        if !entry.auto_observe {
-            return;
-        }
-        let after_change = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.last_change_by_id.get(&entry.id).copied().unwrap_or(0)
-        };
-        if after_change != before_change {
-            return;
-        }
-        let after_state = read_raw_state(entry);
-        let secret =
-            force_secret || is_secret(entry, before_state) || is_secret(entry, &after_state);
-        let mut keys: Vec<String> = before_state
-            .keys()
-            .chain(after_state.keys())
-            .cloned()
-            .collect();
-        keys.sort();
-        keys.dedup();
-        for key in keys {
-            let prev = before_state.get(&key).cloned().unwrap_or(Value::Null);
-            let next = after_state.get(&key).cloned().unwrap_or(Value::Null);
-            if prev != next {
-                self.emit_change_with_redaction(
-                    &entry.id,
-                    key,
-                    next,
-                    prev,
-                    "agent-action",
-                    source,
-                    secret,
+                    false,
                 );
             }
         }

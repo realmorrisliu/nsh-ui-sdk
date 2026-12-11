@@ -1730,6 +1730,9 @@ function finalizeTsxInvokeChanges(
   scrubTsxBatchSecrets(batchChanges, invokeChangeStart, preSecretRefs);
 
   for (const [ref, after] of afterVisibleStates) {
+    // Skip controls already claimed by a newer nested invocation so parent batches
+    // never duplicate transitions already recorded by an inner `actBatch()`.
+    if ((after.entry.lastWriteToken ?? 0) > writeToken) continue;
     const before = beforeVisibleStates.get(ref);
     if (!before) continue;
     const secretEvent = before.secret || after.secret;
@@ -2485,23 +2488,30 @@ export function createAgentRegistryApi(): Agent {
       args: authArgs,
       confirm: targetConfirm,
     };
-    // Build ONE immutable JSON-native request snapshot for confirmation/approval flows
-    // (rejecting lossy values like Date/Map/Set/NaN/undefined/bigint/cycles on guarded
-    // paths while allowing non-JSON in-process arguments on unconfirmed actions).
+    // Build ONE immutable JSON-native request snapshot LAZILY only on guarded
+    // confirmation/approval flows so unguarded in-process actions keep non-JSON
+    // arguments (and properties with throwing getters) completely opaque.
     let approvedArgsJson: string | undefined;
     let authSnapshotReq: AgentActionRequest | undefined;
-    if (isJsonNativeValue(authArgs)) {
-      try {
-        approvedArgsJson = JSON.stringify(authArgs);
-        authSnapshotReq = {
-          ...authReq,
-          args: JSON.parse(approvedArgsJson) as unknown[],
-        };
-      } catch {
-        approvedArgsJson = undefined;
-        authSnapshotReq = undefined;
+    let snapshotEvaluated = false;
+    const ensureGuardedSnapshot = (): boolean => {
+      if (!snapshotEvaluated) {
+        snapshotEvaluated = true;
+        try {
+          if (isJsonNativeValue(authArgs)) {
+            approvedArgsJson = JSON.stringify(authArgs);
+            authSnapshotReq = {
+              ...authReq,
+              args: JSON.parse(approvedArgsJson) as unknown[],
+            };
+          }
+        } catch {
+          approvedArgsJson = undefined;
+          authSnapshotReq = undefined;
+        }
       }
-    }
+      return approvedArgsJson !== undefined && authSnapshotReq !== undefined;
+    };
 
     const effectiveTwoPhase = options.twoPhaseConfirm ?? twoPhaseConfirm;
     const effectiveTtl = options.confirmTokenTtlMs ?? confirmTokenTtlMs;
@@ -2522,7 +2532,7 @@ export function createAgentRegistryApi(): Agent {
         };
       }
       if (decision === "require-host-approval") {
-        if (approvedArgsJson === undefined || !authSnapshotReq) {
+        if (!ensureGuardedSnapshot() || !authSnapshotReq || approvedArgsJson === undefined) {
           return {
             ok: false,
             ref: targetRef,
@@ -2584,6 +2594,44 @@ export function createAgentRegistryApi(): Agent {
           approvalBound = true;
           approvedValidatedArgs = JSON.parse(rec.argsJson) as unknown[];
         } else {
+          const MAX_PENDING_HOST_APPROVALS = 64;
+          const MAX_APPROVAL_ARGS_BYTES = 64 * 1024;
+          if (approvedArgsJson.length > MAX_APPROVAL_ARGS_BYTES) {
+            return {
+              ok: false,
+              ref: targetRef,
+              action: step.action,
+              error: "confirmation-denied",
+              detail: "Host approval request arguments exceed size limit",
+            };
+          }
+          for (const [existingId, rec] of sharedHostApprovals.entries()) {
+            if (
+              rec.info.status === "pending" &&
+              rec.info.request.ref === authSnapshotReq.ref &&
+              rec.info.request.action === authSnapshotReq.action &&
+              rec.argsJson === approvedArgsJson &&
+              rec.info.request.confirm === authSnapshotReq.confirm
+            ) {
+              return {
+                ok: false,
+                ref: targetRef,
+                action: step.action,
+                error: "pending-approval",
+                approvalId: existingId,
+                detail: prompt,
+              };
+            }
+          }
+          if (sharedHostApprovals.size >= MAX_PENDING_HOST_APPROVALS) {
+            return {
+              ok: false,
+              ref: targetRef,
+              action: step.action,
+              error: "confirmation-denied",
+              detail: "Too many pending host approval requests",
+            };
+          }
           let approvalId: string;
           try {
             approvalId = generateApprovalId();
@@ -2619,7 +2667,7 @@ export function createAgentRegistryApi(): Agent {
         }
       }
       if (decision === "require-confirmation") {
-        if (approvedArgsJson === undefined || !authSnapshotReq) {
+        if (!ensureGuardedSnapshot() || !authSnapshotReq || approvedArgsJson === undefined) {
           return {
             ok: false,
             ref: targetRef,
@@ -2684,7 +2732,7 @@ export function createAgentRegistryApi(): Agent {
       }
     } else if (authReq.confirm !== undefined) {
       if (step.confirmToken !== undefined) {
-        if (approvedArgsJson === undefined || !authSnapshotReq) {
+        if (!ensureGuardedSnapshot() || !authSnapshotReq || approvedArgsJson === undefined) {
           return {
             ok: false,
             ref: targetRef,
@@ -2717,7 +2765,7 @@ export function createAgentRegistryApi(): Agent {
         approvalBound = true;
         approvedValidatedArgs = JSON.parse(approvedArgsJson) as unknown[];
       } else if (effectiveTwoPhase) {
-        if (approvedArgsJson === undefined || !authSnapshotReq) {
+        if (!ensureGuardedSnapshot() || !authSnapshotReq || approvedArgsJson === undefined) {
           return {
             ok: false,
             ref: targetRef,

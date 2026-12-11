@@ -30,6 +30,7 @@ pub const MAX_RESPONSE_LINE_BYTES: usize = 64 * 1024 * 1024;
 /// Upper bound on pending out-of-band observe events buffered inside an [`IpcClient`]
 /// while awaiting request/response frames so high-frequency emitters cannot exhaust memory.
 const MAX_BUFFERED_EVENTS: usize = 512;
+const MAX_BUFFERED_EVENT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum queued outbound `observe` events per IPC session before dropping a stalled subscriber.
 pub const OBSERVE_CHANNEL_CAPACITY: usize = 64;
@@ -1761,7 +1762,9 @@ pub fn send_request(
 pub struct IpcClient {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
-    buffered_events: VecDeque<IpcEvent>,
+    buffered_events: VecDeque<(IpcEvent, usize)>,
+    buffered_event_bytes: usize,
+    buffered_events_dropped: bool,
     partial_line: Vec<u8>,
     partial_overflow: bool,
 }
@@ -1782,6 +1785,8 @@ impl IpcClient {
             reader: BufReader::new(stream),
             writer,
             buffered_events: VecDeque::new(),
+            buffered_event_bytes: 0,
+            buffered_events_dropped: false,
             partial_line: Vec::new(),
             partial_overflow: false,
         })
@@ -1812,9 +1817,17 @@ impl IpcClient {
             reader: BufReader::new(stream),
             writer,
             buffered_events: VecDeque::new(),
+            buffered_event_bytes: 0,
+            buffered_events_dropped: false,
             partial_line: Vec::new(),
             partial_overflow: false,
         })
+    }
+
+    /// Returns `true` (and clears the flag) if one or more buffered observe events were
+    /// dropped due to buffer count or byte limits while awaiting a response.
+    pub fn take_dropped_events_flag(&mut self) -> bool {
+        std::mem::take(&mut self.buffered_events_dropped)
     }
 
     /// Updates the socket read timeout (useful for bounded event-wait loops).
@@ -1967,10 +1980,24 @@ impl IpcClient {
                     if val.get("event").is_some() {
                         let ev: IpcEvent = serde_json::from_value(val)
                             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-                        if self.buffered_events.len() >= MAX_BUFFERED_EVENTS {
-                            self.buffered_events.pop_front();
+                        let ev_bytes = line.len();
+                        if ev_bytes > MAX_BUFFERED_EVENT_BYTES {
+                            self.buffered_events_dropped = true;
+                        } else {
+                            while self.buffered_events.len() >= MAX_BUFFERED_EVENTS
+                                || self.buffered_event_bytes + ev_bytes > MAX_BUFFERED_EVENT_BYTES
+                            {
+                                if let Some((_, dropped_bytes)) = self.buffered_events.pop_front() {
+                                    self.buffered_event_bytes =
+                                        self.buffered_event_bytes.saturating_sub(dropped_bytes);
+                                    self.buffered_events_dropped = true;
+                                } else {
+                                    break;
+                                }
+                            }
+                            self.buffered_event_bytes += ev_bytes;
+                            self.buffered_events.push_back((ev, ev_bytes));
                         }
-                        self.buffered_events.push_back(ev);
                         continue;
                     }
                     let resp: IpcResponse = serde_json::from_value(val)
@@ -2014,7 +2041,8 @@ impl IpcClient {
     }
 
     fn read_event_inner(&mut self, deadline: Option<Instant>) -> io::Result<IpcEvent> {
-        if let Some(ev) = self.buffered_events.pop_front() {
+        if let Some((ev, ev_bytes)) = self.buffered_events.pop_front() {
+            self.buffered_event_bytes = self.buffered_event_bytes.saturating_sub(ev_bytes);
             return Ok(ev);
         }
         match self.read_line_framed(deadline)? {

@@ -1265,6 +1265,9 @@ impl McpBridge {
         const PREDICATE_POLL_INTERVAL: Duration = Duration::from_millis(50);
         let mut next_predicate_poll = Instant::now() + PREDICATE_POLL_INTERVAL;
         loop {
+            if wait_client.take_dropped_events_flag() {
+                changes_truncated = true;
+            }
             let Some(rem) = remaining_budget(deadline) else {
                 // Deadline expired: drop connection immediately (server prunes subscription).
                 return Ok(build_wait_payload(
