@@ -1799,10 +1799,19 @@ impl McpBridge {
                                 if !target_is_literal_ref {
                                     resolved_runtime_ref = canon_ref.clone();
                                 }
-                                if canon_ref
-                                    .as_deref()
-                                    .is_some_and(|canon| change_data.r#ref == canon)
-                                {
+                                let retain_event = match canon_ref.as_deref() {
+                                    Some(canon) => change_data.r#ref == canon,
+                                    // If a named target emitted a matching event and unmounted
+                                    // before the follow-up `expect` check, retain the event in
+                                    // `changes` without marking the predicate satisfied.
+                                    None => {
+                                        !target_is_literal_ref
+                                            && target_ref.as_deref().is_some_and(|raw| {
+                                                matches_change_target(&change_data, raw)
+                                            })
+                                    }
+                                };
+                                if retain_event {
                                     push_wait_change(
                                         &mut changes,
                                         &mut changes_bytes,

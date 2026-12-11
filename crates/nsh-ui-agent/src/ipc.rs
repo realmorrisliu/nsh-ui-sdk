@@ -2123,6 +2123,11 @@ impl IpcClient {
     /// across `WouldBlock`/`TimedOut` retries and enforcing an optional absolute `deadline`
     /// before every underlying blocking socket read.
     fn read_line_framed(&mut self, deadline: Option<Instant>) -> io::Result<LineRead> {
+        // Once an oversized frame poisons this connection, reject immediately without
+        // waiting indefinitely for a peer to terminate a malformed frame.
+        if self.partial_overflow {
+            return Ok(LineRead::TooLong);
+        }
         loop {
             if let Some(dl) = deadline {
                 let rem = dl.saturating_duration_since(Instant::now());
@@ -2136,15 +2141,10 @@ impl IpcClient {
             }
             let available = self.reader.fill_buf()?;
             if available.is_empty() {
-                if self.partial_line.is_empty() && !self.partial_overflow {
+                if self.partial_line.is_empty() {
                     return Ok(LineRead::Eof);
                 }
-                let overflow = self.partial_overflow;
-                self.partial_overflow = false;
                 let raw = std::mem::take(&mut self.partial_line);
-                if overflow {
-                    return Ok(LineRead::TooLong);
-                }
                 let line = String::from_utf8(raw).map_err(|err| {
                     io::Error::new(io::ErrorKind::InvalidData, format!("Invalid UTF-8: {err}"))
                 })?;
@@ -2153,21 +2153,15 @@ impl IpcClient {
 
             if let Some(pos) = available.iter().position(|&b| b == b'\n') {
                 let slice = &available[..pos];
-                if !self.partial_overflow {
-                    if self.partial_line.len() + slice.len() > MAX_RESPONSE_LINE_BYTES {
-                        self.partial_overflow = true;
-                        self.partial_line.clear();
-                    } else {
-                        self.partial_line.extend_from_slice(slice);
-                    }
-                }
-                self.reader.consume(pos + 1);
-                let overflow = self.partial_overflow;
-                self.partial_overflow = false;
-                let mut raw = std::mem::take(&mut self.partial_line);
-                if overflow {
+                if self.partial_line.len() + slice.len() > MAX_RESPONSE_LINE_BYTES {
+                    self.partial_overflow = true;
+                    self.partial_line.clear();
+                    self.reader.consume(pos + 1);
                     return Ok(LineRead::TooLong);
                 }
+                self.partial_line.extend_from_slice(slice);
+                self.reader.consume(pos + 1);
+                let mut raw = std::mem::take(&mut self.partial_line);
                 if raw.last() == Some(&b'\r') {
                     raw.pop();
                 }
@@ -2178,14 +2172,13 @@ impl IpcClient {
             }
 
             let avail_len = available.len();
-            if !self.partial_overflow {
-                if self.partial_line.len() + avail_len > MAX_RESPONSE_LINE_BYTES {
-                    self.partial_overflow = true;
-                    self.partial_line.clear();
-                } else {
-                    self.partial_line.extend_from_slice(available);
-                }
+            if self.partial_line.len() + avail_len > MAX_RESPONSE_LINE_BYTES {
+                self.partial_overflow = true;
+                self.partial_line.clear();
+                self.reader.consume(avail_len);
+                return Ok(LineRead::TooLong);
             }
+            self.partial_line.extend_from_slice(available);
             self.reader.consume(avail_len);
         }
     }

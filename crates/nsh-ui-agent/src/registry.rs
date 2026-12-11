@@ -1447,6 +1447,30 @@ impl AgentRegistry {
                     });
                 }
             }
+            let was_hidden = if std::thread::panicking() {
+                prev.scope.hidden.unwrap_or(false)
+            } else {
+                Self::is_hidden_fail_closed(&prev)
+            };
+            if was_hidden {
+                if any_active_batch {
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if inner.active_batch_count > 0 {
+                        inner
+                            .active_batch_unmounted_hidden_refs
+                            .insert(prev.r#ref.clone());
+                    }
+                }
+                if in_active_batch {
+                    ACTIVE_BATCH_CHANGES.with(|slot| {
+                        if let Some(col) = slot.borrow_mut().as_mut()
+                            && col.registry_id == registry_id
+                        {
+                            col.unmounted_hidden_refs.insert(prev.r#ref.clone());
+                        }
+                    });
+                }
+            }
         }
 
         RegistrationGuard {
