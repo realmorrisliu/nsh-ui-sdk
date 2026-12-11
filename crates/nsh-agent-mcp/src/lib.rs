@@ -1822,11 +1822,15 @@ impl McpBridge {
                                             } else {
                                                 new_canon.as_deref()
                                             };
+                                            let singular_change = match new_canon.as_deref() {
+                                                Some(c) => (c == ev.data.r#ref).then_some(ev.data),
+                                                None => is_canon_event.then_some(ev.data),
+                                            };
                                             return build_wait_payload(
                                                 &mut wait_client,
                                                 true,
                                                 false,
-                                                is_canon_event.then_some(ev.data),
+                                                singular_change,
                                                 payload_canon,
                                                 &verified_named_refs,
                                                 &mut changes,
@@ -1952,11 +1956,15 @@ impl McpBridge {
                                         &mut changes_truncated,
                                         change_data.clone(),
                                     );
+                                    let singular_change = match canon_ref.as_deref() {
+                                        Some(c) => (c == change_data.r#ref).then_some(change_data),
+                                        None => Some(change_data),
+                                    };
                                     return build_wait_payload(
                                         &mut wait_client,
                                         true,
                                         false,
-                                        Some(change_data),
+                                        singular_change,
                                         payload_canon,
                                         &verified_named_refs,
                                         &mut changes,

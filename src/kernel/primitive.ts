@@ -427,25 +427,33 @@ export function definePrimitive<
           const nextPending = effectivePending(nextStore, currOpts);
           if (prevPending !== nextPending) {
             pendingSyncEvents.push(() => {
-              watchers.change?.(
-                id,
-                "pending",
-                nextPending,
-                createChangeDetails("sync", syncSource),
-                prevPending
-              );
+              try {
+                watchers.change?.(
+                  id,
+                  "pending",
+                  nextPending,
+                  createChangeDetails("sync", syncSource),
+                  prevPending
+                );
+              } catch {
+                // Isolate throwing status observers so option/controller listeners still run.
+              }
             });
           }
           const nextError = effectiveError(nextStore, currOpts);
           if (prevError !== nextError) {
             pendingSyncEvents.push(() => {
-              watchers.change?.(
-                id,
-                "error",
-                nextError,
-                createChangeDetails("sync", syncSource),
-                prevError
-              );
+              try {
+                watchers.change?.(
+                  id,
+                  "error",
+                  nextError,
+                  createChangeDetails("sync", syncSource),
+                  prevError
+                );
+              } catch {
+                // Isolate throwing status observers so option/controller listeners still run.
+              }
             });
           }
           pendingSyncEvents.push(() => {

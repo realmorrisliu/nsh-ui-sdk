@@ -856,11 +856,6 @@ fn discover_sockets_in_bounded(
 
     for (is_nsh_candidate, path) in candidate_paths {
         let now = Instant::now();
-        let per_probe_cap = if is_nsh_candidate {
-            per_probe_timeout
-        } else {
-            per_probe_timeout.min(Duration::from_millis(50))
-        };
         let deadline = match overall_deadline {
             Some(dl) => {
                 if now >= dl {
@@ -869,9 +864,9 @@ fn discover_sockets_in_bounded(
                     }
                     break;
                 }
-                (now + per_probe_cap).min(dl)
+                (now + per_probe_timeout).min(dl)
             }
-            None => now + per_probe_cap,
+            None => now + per_probe_timeout,
         };
         let req = IpcRequest::new(IpcId::Number(1), "ping", json!({}));
         let mut client = match IpcClient::connect_until(&path, deadline) {
