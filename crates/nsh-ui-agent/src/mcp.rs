@@ -72,7 +72,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "closed": {
                         "type": "boolean",
                         "default": false,
-                        "description": "When true, safely probes non-confirm, non-disabled closed/inactive revealers (tabs, disclosures) to discover cold-start offPage controls before querying."
+                        "description": "When true, invokes any host-registered read-only closed-probe hook to lazily declare cold-start offPage controls before querying (strictly read-only; never invokes state-mutating actions)."
                     }
                 },
                 "additionalProperties": false

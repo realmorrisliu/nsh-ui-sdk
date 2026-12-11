@@ -452,6 +452,39 @@ fn mcp_wait_matches_async_change_handles_already_satisfied_and_cleans_up_on_time
     assert_eq!(body4["matched"], true);
     assert_eq!(body4["change"]["id"], "sec-b.state");
 
+    // 5. Predicate wait wakes when `pending_fn` flips WITHOUT emitting an observe event.
+    *pending.lock().unwrap() = true;
+    let pending_silent = Arc::clone(&pending);
+    let bg_silent = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        *pending_silent.lock().unwrap() = false;
+    });
+    let silent_req = json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "nsh_wait",
+            "arguments": {
+                "ref": "Build Status",
+                "expect": { "pending": false },
+                "timeoutMs": 1500
+            }
+        }
+    })
+    .to_string()
+        + "\n";
+    let mut out5 = Vec::new();
+    bridge
+        .run_stdio(&mut Cursor::new(silent_req.as_bytes()), &mut out5)
+        .unwrap();
+    bg_silent.join().unwrap();
+    let resp5: Value = serde_json::from_str(String::from_utf8(out5).unwrap().trim()).unwrap();
+    assert_eq!(resp5["result"]["isError"], false);
+    let body5: Value =
+        serde_json::from_str(resp5["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body5["matched"], true);
+
     server.shutdown();
 }
 

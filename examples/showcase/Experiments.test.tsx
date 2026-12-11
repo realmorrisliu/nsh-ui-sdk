@@ -204,11 +204,12 @@ test("Experiment 2 (P1 Efficiency): actBatch.changes + pending/error eliminates 
   }
 });
 
-test("Experiment 3 (P1 Cold-Start Discovery): query({ closed: true }) discovers undeclared closed panels while keeping confirm-gated panels untouched", async () => {
+test("Experiment 3 (P1 Cold-Start Discovery): query({ closed: true }) discovers cold-start closed panels via read-only probe hook with zero live UI mutation", async () => {
   const agent = createAgent();
   let activeTab = "pipeline";
+  let tabMutations = 0;
   let dangerOpened = false;
-  let unregSecurityChild: (() => void) | undefined;
+  let unregDeclared: (() => void) | undefined;
 
   const unregTabs = registerExternal({
     id: "exp3-tabs",
@@ -216,7 +217,6 @@ test("Experiment 3 (P1 Cold-Start Discovery): query({ closed: true }) discovers 
     component: "tabs",
     label: () => "Release Tabs",
     reveals: true,
-    probeClosed: true,
     items: () => [
       { value: "pipeline", label: "Pipeline" },
       { value: "audit", label: "Audit Log" },
@@ -224,22 +224,8 @@ test("Experiment 3 (P1 Cold-Start Discovery): query({ closed: true }) discovers 
     state: () => ({ value: activeTab }),
     actions: {
       setValue: (next: string) => {
+        tabMutations++;
         activeTab = next;
-        if (next === "audit" && !unregSecurityChild) {
-          unregSecurityChild = registerExternal({
-            id: "exp3-audit-export",
-            explicitId: true,
-            component: "button",
-            label: () => "Export Audit CSV",
-            revealBy: "exp3-tabs",
-            revealValue: "audit",
-            state: () => ({}),
-            actions: { press: () => true },
-          });
-        } else if (next !== "audit" && unregSecurityChild) {
-          unregSecurityChild();
-          unregSecurityChild = undefined;
-        }
       },
     },
   });
@@ -250,7 +236,6 @@ test("Experiment 3 (P1 Cold-Start Discovery): query({ closed: true }) discovers 
     component: "dialog",
     label: () => "Production Override",
     reveals: true,
-    probeClosed: true,
     confirm: "Open production override panel?",
     state: () => ({ open: dangerOpened }),
     actions: {
@@ -260,23 +245,38 @@ test("Experiment 3 (P1 Cold-Start Discovery): query({ closed: true }) discovers 
     },
   });
 
+  agent.onClosedProbe(() => {
+    if (!unregDeclared) {
+      unregDeclared = agent.declareOffPage({
+        id: "exp3-audit-export",
+        component: "button",
+        label: "Export Audit CSV",
+        revealBy: "exp3-tabs",
+        revealValue: "audit",
+        actions: ["press"],
+      });
+    }
+  });
+
   try {
-    // Baseline (v0.9.0): standard query misses undeclared cold-start controls (0 found).
+    // Baseline (v0.9.0): standard query does not trigger lazy cold-start probe (0 found).
     const baseline = agent.query({ text: "Export Audit CSV" });
     expect(baseline.components.length).toBe(0);
 
-    // New: query({ closed: true }) discovers it as offPage: true, restores activeTab,
-    // and NEVER touches confirm-gated Production Override.
+    // New: query({ closed: true }) invokes read-only probe hook, discovers control as offPage: true,
+    // causes ZERO live setter mutations, and NEVER touches confirm-gated Production Override.
     const discovered = agent.query({ text: "Export Audit CSV", closed: true });
     expect(discovered.components.length).toBe(1);
     expect(discovered.components[0].offPage).toBe(true);
     expect(activeTab).toBe("pipeline");
+    expect(tabMutations).toBe(0);
     expect(dangerOpened).toBe(false);
     console.log(
-      `[Exp3] coldStartDiscovery: 0 -> 1 | uiDrift: false (tab=${activeTab}) | confirmRevealerProbed: ${dangerOpened}`
+      `[Exp3] coldStartDiscovery: 0 -> 1 | liveSetterMutations: ${tabMutations} | confirmRevealerProbed: ${dangerOpened}`
     );
   } finally {
-    unregSecurityChild?.();
+    agent.onClosedProbe(undefined);
+    unregDeclared?.();
     unregDanger();
     unregTabs();
   }

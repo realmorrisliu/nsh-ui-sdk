@@ -10,9 +10,9 @@ use serde_json::Value;
 
 use crate::guard::{
     AgentActionRequest, AllowDecision, ConfirmTokenError, DEFAULT_CONFIRM_TOKEN_TTL,
-    authorize_action, generate_approval_id, is_redacted_field, mint_confirm_token, redact_value,
-    resolve_action_synonym, resolve_closed_item_value, validate_closed_item,
-    verify_confirm_token_claims,
+    authorize_action, is_redacted_field, redact_value, resolve_action_synonym,
+    resolve_closed_item_value, try_generate_approval_id, try_mint_confirm_token,
+    validate_closed_item, verify_confirm_token_claims,
 };
 use crate::types::{
     AgentComponent, AgentErrorCode, AgentItem, AgentQueryOptions, AgentQueryResult,
@@ -205,9 +205,6 @@ pub struct ComponentDescriptor {
     pub secret: bool,
     pub closed: bool,
     pub reveals: bool,
-    /// Explicit host opt-in allowing `query({ closed: true })` to transiently probe and
-    /// restore this revealer (fail-closed `false` by default).
-    pub probe_closed: bool,
     pub auto_observe: bool,
     pub confirm: Option<String>,
     pub scope: AgentScopeMeta,
@@ -235,7 +232,6 @@ impl ComponentDescriptor {
             secret: false,
             closed: false,
             reveals: false,
-            probe_closed: false,
             auto_observe: false,
             confirm: None,
             scope: AgentScopeMeta::default(),
@@ -429,13 +425,6 @@ impl ComponentDescriptor {
 
     pub fn reveals(mut self, reveals: bool) -> Self {
         self.reveals = reveals;
-        self
-    }
-
-    /// Explicitly opts this `reveals: true` control into reversible `query({ closed: true })`
-    /// probing. Host controls must guarantee that restoring the original state succeeds cleanly.
-    pub fn probe_closed(mut self, probe_closed: bool) -> Self {
-        self.probe_closed = probe_closed;
         self
     }
 
@@ -690,7 +679,6 @@ struct LiveEntry {
     secret: bool,
     closed: bool,
     reveals: bool,
-    probe_closed: bool,
     auto_observe: bool,
     confirm: Option<String>,
     version: Option<VersionFn>,
@@ -1163,7 +1151,6 @@ impl AgentRegistry {
             secret: descriptor.secret,
             closed: descriptor.closed,
             reveals: descriptor.reveals,
-            probe_closed: descriptor.probe_closed,
             auto_observe: descriptor.auto_observe,
             confirm: descriptor.confirm,
             version: descriptor.version,
@@ -1815,24 +1802,12 @@ impl AgentRegistry {
 
     /// Queries registered components or performs uncapped item search when `options.within` is set.
     ///
-    /// When `options.closed == Some(true)`, invokes any registered host closed-probe hook and
-    /// probes explicitly opted-in (`probe_closed(true)`), non-confirm, non-disabled `reveals: true`
-    /// controls so cold-start subtrees become retained `offPage: true` entries without bypassing
-    /// guardrails.
+    /// When `options.closed == Some(true)`, invokes any registered read-only host closed-probe hook
+    /// (`set_closed_probe_hook`) so the host can lazily call `declare_off_page` for cold-start
+    /// unmounted subtrees without mutating live UI state.
     pub fn query(&self, options: &AgentQueryOptions) -> AgentQueryResult {
-        self.query_with_allow(options, None, None)
-    }
-
-    /// Queries registered components while enforcing optional host `allow` / `allow_decision`
-    /// authorization policies on any `options.closed == Some(true)` revealer probe operations.
-    pub fn query_with_allow(
-        &self,
-        options: &AgentQueryOptions,
-        allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
-        allow_decision: Option<&dyn Fn(&AgentActionRequest) -> AllowDecision>,
-    ) -> AgentQueryResult {
         if options.closed == Some(true) {
-            self.probe_closed_revealers(allow, allow_decision);
+            self.run_closed_probe_hook();
         }
         if let Some(within) = options.within.as_deref().filter(|s| !s.is_empty()) {
             let include_off_page = options.include_off_page_or_default();
@@ -1978,29 +1953,9 @@ impl AgentRegistry {
     /// Executes semantic action steps sequentially and returns the full [`ActResult`]
     /// summary (`ok`, `stopped_at`, `appeared`, `changes`, and `results`).
     pub fn act_batch(&self, steps: &[AgentStep], options: ActOptions<'_>) -> ActResult {
-        let (initial_refs, auto_observe_before) = {
+        let initial_refs: HashSet<String> = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let refs: HashSet<String> = inner.live_order.iter().cloned().collect();
-            let auto_entries = inner
-                .snapshot_live_entries()
-                .into_iter()
-                .filter(|e| e.auto_observe)
-                .map(|e| {
-                    let seq = inner.last_change_by_id.get(&e.id).copied().unwrap_or(0);
-                    (e, seq)
-                })
-                .collect::<Vec<_>>();
-            drop(inner);
-            // Evaluate host visibility & state callbacks strictly outside `self.inner` lock.
-            let snapshots: Vec<_> = auto_entries
-                .into_iter()
-                .filter(|(e, _)| !is_hidden(e))
-                .map(|(e, seq)| {
-                    let st = read_raw_state(&e);
-                    (e, st, seq)
-                })
-                .collect();
-            (refs, snapshots)
+            inner.live_order.iter().cloned().collect()
         };
 
         let captured_changes: Arc<Mutex<Vec<ObservedChange>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2019,27 +1974,52 @@ impl AgentRegistry {
         let mut stopped_at = None;
 
         for (idx, step) in steps.iter().enumerate() {
+            // Snapshot live `auto_observe` controls per step (evaluating visibility & state
+            // strictly outside `self.inner` lock) so cascading changes on a control modified
+            // earlier in the same batch are still captured accurately.
+            let auto_before = {
+                let auto_entries = {
+                    let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner
+                        .snapshot_live_entries()
+                        .into_iter()
+                        .filter(|e| e.auto_observe)
+                        .map(|e| {
+                            let seq = inner.last_change_by_id.get(&e.id).copied().unwrap_or(0);
+                            (e, seq)
+                        })
+                        .collect::<Vec<_>>()
+                };
+                auto_entries
+                    .into_iter()
+                    .filter(|(e, _)| !is_hidden(e))
+                    .map(|(e, seq)| {
+                        let st = read_raw_state(&e);
+                        (e, st, seq)
+                    })
+                    .collect::<Vec<_>>()
+            };
+
             let result = self.execute_step(step, &options);
+
+            for (entry, before_state, before_seq) in auto_before {
+                let still_live = {
+                    let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner
+                        .entries_by_id
+                        .get(&entry.id)
+                        .is_some_and(|cur| cur.token == entry.token)
+                };
+                if still_live && !is_hidden(&entry) {
+                    self.emit_auto_observe_diff(&entry, &before_state, before_seq);
+                }
+            }
+
             let failed = !result.ok;
             results.push(result);
             if failed && !options.continue_on_error {
                 stopped_at = Some(idx);
                 break;
-            }
-        }
-
-        // Capture cascading state mutations on sibling `auto_observe` controls whose
-        // reactive signals changed as a side effect of any step in this batch.
-        for (entry, before_state, before_seq) in auto_observe_before {
-            let still_live = {
-                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                inner
-                    .entries_by_id
-                    .get(&entry.id)
-                    .is_some_and(|cur| cur.token == entry.token)
-            };
-            if still_live && !is_hidden(&entry) {
-                self.emit_auto_observe_diff(&entry, &before_state, before_seq);
             }
         }
 
@@ -2069,131 +2049,13 @@ impl AgentRegistry {
         }
     }
 
-    fn probe_closed_revealers(
-        &self,
-        allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
-        allow_decision: Option<&dyn Fn(&AgentActionRequest) -> AllowDecision>,
-    ) {
-        // Collect candidates under lock, then drop lock before invoking ANY host callbacks.
-        let (probe_hook, revealers) = {
+    fn run_closed_probe_hook(&self) {
+        let probe_hook = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let revealers: Vec<Arc<LiveEntry>> = inner
-                .snapshot_live_entries()
-                .into_iter()
-                .filter(|e| e.reveals && e.probe_closed)
-                .collect();
-            (inner.closed_probe_hook.clone(), revealers)
+            inner.closed_probe_hook.clone()
         };
-
         if let Some(hook) = probe_hook {
             hook(self);
-        }
-
-        let is_probe_authorized = |rev: &LiveEntry, action: &str, args: &[Value]| -> bool {
-            let req = AgentActionRequest {
-                r#ref: rev.r#ref.clone(),
-                component: rev.component.clone(),
-                label: read_label(rev),
-                section: rev.scope.section.clone(),
-                action: action.to_string(),
-                args: args.to_vec(),
-                confirm: effective_confirm(rev),
-            };
-            if let Some(decider) = allow_decision {
-                return matches!(decider(&req), AllowDecision::Allow);
-            }
-            if let Some(cb) = allow {
-                return cb(&req);
-            }
-            true
-        };
-
-        let no_opts = ActOptions::default();
-        for rev in revealers {
-            let raw_state = read_raw_state(&rev);
-            // Strictly fail-closed: never probe hidden, disabled, or confirm-gated revealers.
-            if is_hidden(&rev) || is_disabled(&rev, &raw_state) || effective_confirm(&rev).is_some()
-            {
-                continue;
-            }
-            let ctx = ActionContext {
-                registry: self.clone(),
-                r#ref: rev.r#ref.clone(),
-                id: rev.id.clone(),
-            };
-
-            // 1. Opt-in boolean open/close revealer currently closed.
-            if raw_state.get("open") == Some(&Value::Bool(false))
-                && let Some((_, set_open)) = rev.actions.iter().find(|(n, _)| n == "setOpen")
-            {
-                let open_args = [Value::Bool(true)];
-                let close_args = [Value::Bool(false)];
-                if !is_probe_authorized(&rev, "setOpen", &open_args)
-                    || !is_probe_authorized(&rev, "setOpen", &close_args)
-                {
-                    continue;
-                }
-                let opened = with_source(ChangeSource::Programmatic, || {
-                    set_open.invoke(&ctx, &open_args)
-                });
-                if matches!(opened, ActionOutcome::Ok) {
-                    self.run_settle(&no_opts);
-                    let restored = with_source(ChangeSource::Programmatic, || {
-                        set_open.invoke(&ctx, &close_args)
-                    });
-                    debug_assert!(
-                        matches!(restored, ActionOutcome::Ok),
-                        "probe_closed revealer `{}` failed to restore closed state",
-                        rev.id
-                    );
-                    self.run_settle(&no_opts);
-                }
-                continue;
-            }
-
-            // 2. Opt-in multi-panel collection revealer with inactive items.
-            if let Some(items) = read_items(&rev)
-                && let Some((_, set_value)) = rev.actions.iter().find(|(n, _)| n == "setValue")
-                && let Some(original) = raw_state.get("value").cloned()
-                && !original.is_null()
-            {
-                let restore_args = [original.clone()];
-                if !is_probe_authorized(&rev, "setValue", &restore_args) {
-                    continue;
-                }
-                let mut switched = false;
-                for item in items {
-                    if item.is_disabled() {
-                        continue;
-                    }
-                    let next_val = Value::String(item.value);
-                    if next_val == original {
-                        continue;
-                    }
-                    let next_args = [next_val];
-                    if !is_probe_authorized(&rev, "setValue", &next_args) {
-                        continue;
-                    }
-                    let res = with_source(ChangeSource::Programmatic, || {
-                        set_value.invoke(&ctx, &next_args)
-                    });
-                    if matches!(res, ActionOutcome::Ok) {
-                        switched = true;
-                        self.run_settle(&no_opts);
-                    }
-                }
-                if switched {
-                    let restored = with_source(ChangeSource::Programmatic, || {
-                        set_value.invoke(&ctx, &restore_args)
-                    });
-                    debug_assert!(
-                        matches!(restored, ActionOutcome::Ok),
-                        "probe_closed revealer `{}` failed to restore original value",
-                        rev.id
-                    );
-                    self.run_settle(&no_opts);
-                }
-            }
         }
     }
 
@@ -2385,6 +2247,7 @@ impl AgentRegistry {
             confirm: target_confirm,
         };
 
+        let mut approval_bound = false;
         if let Some(decider) = options.allow_decision {
             match decider(&auth_req) {
                 AllowDecision::Allow => {}
@@ -2408,8 +2271,19 @@ impl AgentRegistry {
                             )
                             .with_detail(confirm_token_error_detail(token_err));
                         }
+                        approval_bound = true;
                     } else {
-                        let token = mint_confirm_token(&auth_req, confirm_ttl);
+                        let token = match try_mint_confirm_token(&auth_req, confirm_ttl) {
+                            Ok(t) => t,
+                            Err(err) => {
+                                return AgentStepResult::failure(
+                                    &target_ref,
+                                    &step.action,
+                                    AgentErrorCode::ConfirmationDenied,
+                                )
+                                .with_detail(err);
+                            }
+                        };
                         if let Some(hook) = &confirm_hook {
                             hook(&auth_req, &token);
                         }
@@ -2485,8 +2359,19 @@ impl AgentRegistry {
                             }
                             return res;
                         }
+                        approval_bound = true;
                     } else {
-                        let approval_id = generate_approval_id();
+                        let approval_id = match try_generate_approval_id() {
+                            Ok(id) => id,
+                            Err(err) => {
+                                return AgentStepResult::failure(
+                                    &target_ref,
+                                    &step.action,
+                                    AgentErrorCode::ConfirmationDenied,
+                                )
+                                .with_detail(err);
+                            }
+                        };
                         let expires_at_secs = now_secs.saturating_add(confirm_ttl.as_secs().max(1));
                         {
                             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2526,6 +2411,7 @@ impl AgentRegistry {
                     )
                     .with_detail(confirm_token_error_detail(token_err));
                 }
+                approval_bound = true;
             } else if let Some(allow) = options.allow {
                 if !allow(&auth_req) {
                     return AgentStepResult::failure(
@@ -2535,7 +2421,17 @@ impl AgentRegistry {
                     );
                 }
             } else if two_phase_enabled {
-                let token = mint_confirm_token(&auth_req, confirm_ttl);
+                let token = match try_mint_confirm_token(&auth_req, confirm_ttl) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        return AgentStepResult::failure(
+                            &target_ref,
+                            &step.action,
+                            AgentErrorCode::ConfirmationDenied,
+                        )
+                        .with_detail(err);
+                    }
+                };
                 if let Some(hook) = &confirm_hook {
                     hook(&auth_req, &token);
                 }
@@ -2655,6 +2551,20 @@ impl AgentRegistry {
             && !final_args.is_empty()
         {
             final_args[0] = Value::String(canonical);
+        }
+
+        // Verify post-reveal live resolution still matches the exact approved action & args.
+        if approval_bound
+            && (resolved.action != auth_req.action
+                || final_args != auth_req.args
+                || effective_confirm(&entry) != auth_req.confirm)
+        {
+            return AgentStepResult::failure(
+                &entry.r#ref,
+                &step.action,
+                AgentErrorCode::ConfirmationDenied,
+            )
+            .with_detail("Live control state changed after approval; fresh confirmation required");
         }
 
         // Stage 7: Capture pre-action state and invoke under source = "agent".

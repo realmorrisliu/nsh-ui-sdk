@@ -125,8 +125,6 @@ export interface ExternalAgentTarget {
   items?: () => AgentItem[];
   closed?: boolean;
   reveals?: boolean;
-  /** Explicit host opt-in allowing `query({ closed: true })` to transiently probe and restore this revealer (default `false`). */
-  probeClosed?: boolean;
   secret?: boolean;
   hidden?: boolean;
   confirm?: string;
@@ -1604,10 +1602,8 @@ export interface AgentQueryOptions {
   component?: string;
   section?: string;
   includeOffPage?: boolean;
-  /** When `true`, invokes host closed-probe hooks and probes explicitly opt-in (`probeClosed: true`) non-confirm, non-disabled revealers. */
+  /** When `true`, invokes any host-registered read-only `onClosedProbe` hook to lazily declare cold-start `offPage` controls without mutating live UI state. */
   closed?: boolean;
-  /** Optional synchronous host authorization predicate checked before probing any `probeClosed` revealer. */
-  allow?: (action: AgentActionRequest) => boolean;
 }
 
 export interface AgentQueryResult {
@@ -1668,6 +1664,42 @@ function tokenErrorDetail(reason: ConfirmTokenError): string {
   }
 }
 
+interface HostApprovalRecord {
+  info: PendingApprovalInfo;
+  argsJson: string;
+}
+
+// Shared across all `createAgent()` handles because they share the same target registry
+// and process HMAC key (prevents cross-handle token replay).
+const sharedConsumedConfirmNonces = new Map<string, number>();
+const sharedHostApprovals = new Map<string, HostApprovalRecord>();
+
+function deepCloneActionRequest(req: AgentActionRequest): {
+  cloned: AgentActionRequest;
+  argsJson: string;
+} {
+  const argsJson = JSON.stringify(req.args ?? []);
+  const clonedArgs = JSON.parse(argsJson) as unknown[];
+  return {
+    cloned: {
+      ref: req.ref,
+      component: req.component,
+      ...(req.label !== undefined ? { label: req.label } : {}),
+      ...(req.section !== undefined ? { section: req.section } : {}),
+      action: req.action,
+      args: clonedArgs,
+      ...(req.confirm !== undefined ? { confirm: req.confirm } : {}),
+    },
+    argsJson,
+  };
+}
+
+function pruneSharedExpiredApprovals(nowSecs: number): void {
+  for (const [id, rec] of sharedHostApprovals) {
+    if (rec.info.expiresAtSecs < nowSecs) sharedHostApprovals.delete(id);
+  }
+}
+
 export function createAgentRegistryApi(): Agent {
   ensureRegistryInstalled();
   let twoPhaseConfirm = false;
@@ -1675,38 +1707,6 @@ export function createAgentRegistryApi(): Agent {
   let confirmRequestHook: ConfirmRequestHook | undefined;
   let hostApprovalHook: HostApprovalHook | undefined;
   let closedProbeHook: (() => void) | undefined;
-  const consumedConfirmNonces = new Map<string, number>();
-  interface HostApprovalRecord {
-    info: PendingApprovalInfo;
-    argsJson: string;
-  }
-  const hostApprovals = new Map<string, HostApprovalRecord>();
-
-  function deepCloneActionRequest(req: AgentActionRequest): {
-    cloned: AgentActionRequest;
-    argsJson: string;
-  } {
-    const argsJson = JSON.stringify(req.args ?? []);
-    const clonedArgs = JSON.parse(argsJson) as unknown[];
-    return {
-      cloned: {
-        ref: req.ref,
-        component: req.component,
-        ...(req.label !== undefined ? { label: req.label } : {}),
-        ...(req.section !== undefined ? { section: req.section } : {}),
-        action: req.action,
-        args: clonedArgs,
-        ...(req.confirm !== undefined ? { confirm: req.confirm } : {}),
-      },
-      argsJson,
-    };
-  }
-
-  function pruneExpiredApprovals(nowSecs: number): void {
-    for (const [id, rec] of hostApprovals) {
-      if (rec.info.expiresAtSecs < nowSecs) hostApprovals.delete(id);
-    }
-  }
 
   function verifyAndConsumeConfirmToken(
     token: string,
@@ -1715,13 +1715,13 @@ export function createAgentRegistryApi(): Agent {
     const v = verifyConfirmToken(token, authReq);
     if (!v.ok) return v;
     const nowSecs = Math.floor(Date.now() / 1000);
-    for (const [nonce, exp] of consumedConfirmNonces) {
-      if (exp < nowSecs) consumedConfirmNonces.delete(nonce);
+    for (const [nonce, exp] of sharedConsumedConfirmNonces) {
+      if (exp < nowSecs) sharedConsumedConfirmNonces.delete(nonce);
     }
-    if (consumedConfirmNonces.has(v.nonce)) {
+    if (sharedConsumedConfirmNonces.has(v.nonce)) {
       return { ok: false, reason: "replayed" };
     }
-    consumedConfirmNonces.set(v.nonce, v.expirySecs);
+    sharedConsumedConfirmNonces.set(v.nonce, v.expirySecs);
     return { ok: true };
   }
 
@@ -1870,6 +1870,7 @@ export function createAgentRegistryApi(): Agent {
     const effectiveHook = options.onConfirmRequest ?? confirmRequestHook;
     const effectiveHostHook = options.onHostApprovalRequest ?? hostApprovalHook;
 
+    let approvalBound = false;
     if (options.allow) {
       const decision = await authorizeActionDecision(authReq, options.allow);
       if (decision === "deny") {
@@ -1883,10 +1884,10 @@ export function createAgentRegistryApi(): Agent {
       }
       if (decision === "require-host-approval") {
         const nowSecs = Math.floor(Date.now() / 1000);
-        pruneExpiredApprovals(nowSecs);
+        pruneSharedExpiredApprovals(nowSecs);
         const prompt = authReq.confirm ?? "Host approval required";
         if (step.approvalId !== undefined) {
-          const rec = hostApprovals.get(step.approvalId);
+          const rec = sharedHostApprovals.get(step.approvalId);
           if (!rec) {
             return {
               ok: false,
@@ -1923,7 +1924,7 @@ export function createAgentRegistryApi(): Agent {
             };
           }
           if (rec.info.status === "denied") {
-            hostApprovals.delete(step.approvalId);
+            sharedHostApprovals.delete(step.approvalId);
             return {
               ok: false,
               ref: targetRef,
@@ -1932,12 +1933,13 @@ export function createAgentRegistryApi(): Agent {
               detail: "Host denied approval",
             };
           }
-          hostApprovals.delete(step.approvalId);
+          sharedHostApprovals.delete(step.approvalId);
+          approvalBound = true;
         } else {
           const approvalId = generateApprovalId();
           const ttlSecs = Math.max(1, Math.ceil(effectiveTtl / 1000));
           const { cloned, argsJson } = deepCloneActionRequest(authReq);
-          hostApprovals.set(approvalId, {
+          sharedHostApprovals.set(approvalId, {
             info: {
               id: approvalId,
               request: cloned,
@@ -1969,6 +1971,7 @@ export function createAgentRegistryApi(): Agent {
               detail: tokenErrorDetail(v.reason),
             };
           }
+          approvalBound = true;
         } else {
           const token = mintConfirmToken(authReq, effectiveTtl);
           effectiveHook?.(authReq, token);
@@ -1994,6 +1997,7 @@ export function createAgentRegistryApi(): Agent {
             detail: tokenErrorDetail(v.reason),
           };
         }
+        approvalBound = true;
       } else if (effectiveTwoPhase) {
         const token = mintConfirmToken(authReq, effectiveTtl);
         effectiveHook?.(authReq, token);
@@ -2155,6 +2159,23 @@ export function createAgentRegistryApi(): Agent {
       }
     }
 
+    // Ensure post-reveal / post-async live resolution still matches the approved action & args.
+    if (
+      approvalBound &&
+      (resolved.action !== authReq.action ||
+        JSON.stringify(finalArgs) !== JSON.stringify(authReq.args ?? []) ||
+        entry.scope.confirm !== authReq.confirm)
+    ) {
+      return {
+        ok: false,
+        ref: entry.ref,
+        action: step.action,
+        error: "confirmation-denied",
+        detail:
+          "Live control state changed after approval; fresh confirmation required",
+      };
+    }
+
     const beforeState = readRawState(entry);
     const beforeVersion = entry.instance?.store.version();
     const beforeCommit = lastCommitById.get(entry.id) ?? 0;
@@ -2262,108 +2283,21 @@ export function createAgentRegistryApi(): Agent {
     };
   }
 
-  function invokeEntryMethod(
-    target: RegistryEntry,
-    action: string,
-    args: unknown[]
-  ): boolean {
-    let ok = true;
-    withSource("programmatic", () => {
-      try {
-        if (target.external) {
-          const fn = target.external.actions[action];
-          if (!fn || fn(...args) === false) ok = false;
-        } else if (target.instance) {
-          const api = target.instance.api as Record<string, (...a: any[]) => unknown>;
-          const fn = api[action];
-          if (!fn || fn(...args) === false) ok = false;
-        } else {
-          ok = false;
-        }
-      } catch {
-        ok = false;
-      }
-    });
-    return ok;
-  }
-
-  function isProbeClosedOptIn(entry: RegistryEntry): boolean {
-    if (entry.external?.probeClosed === true) return true;
-    const opts = entry.instance?.options() as Record<string, unknown> | undefined;
-    return opts?.probeClosed === true;
-  }
-
-  function probeClosedRevealers(
-    allow?: (action: AgentActionRequest) => boolean
-  ): void {
-    closedProbeHook?.();
-    const revealers = Array.from(entriesByRef.values()).filter(
-      (e) => isRevealer(e) && isProbeClosedOptIn(e) && !isHidden(e)
-    );
-    const isAuthorized = (
-      rev: RegistryEntry,
-      action: string,
-      args: unknown[]
-    ): boolean => {
-      if (!allow) return true;
-      return Boolean(
-        allow({
-          ref: rev.ref,
-          component: rev.component,
-          label: readLabel(rev),
-          section: rev.scope.section,
-          action,
-          args,
-          confirm: rev.scope.confirm,
-        })
-      );
-    };
-
-    for (const rev of revealers) {
-      if (isHidden(rev) || isDisabled(rev) || rev.scope.confirm) {
-        continue;
-      }
-      const rawState = readRawState(rev);
-      const actions = listActions(rev);
-
-      if (rawState.open === false && actions.includes("setOpen")) {
-        if (
-          !isAuthorized(rev, "setOpen", [true]) ||
-          !isAuthorized(rev, "setOpen", [false])
-        ) {
-          continue;
-        }
-        if (invokeEntryMethod(rev, "setOpen", [true])) {
-          invokeEntryMethod(rev, "setOpen", [false]);
-        }
-        continue;
-      }
-
-      const items = readItems(rev);
-      const original = rawState.value;
-      if (
-        items &&
-        items.length > 0 &&
-        actions.includes("setValue") &&
-        original !== undefined &&
-        original !== null
-      ) {
-        if (!isAuthorized(rev, "setValue", [original])) {
-          continue;
-        }
-        let switched = false;
-        for (const item of items) {
-          if (item.disabled || item.value === original) continue;
-          if (!isAuthorized(rev, "setValue", [item.value])) continue;
-          if (invokeEntryMethod(rev, "setValue", [item.value])) {
-            switched = true;
-          }
-        }
-        if (switched) {
-          invokeEntryMethod(rev, "setValue", [original]);
-        }
-      }
+  function snapshotVisibleRedactedStates(): Map<
+    string,
+    { entry: RegistryEntry; comp: AgentComponent; state: Record<string, unknown> }
+  > {
+    const out = new Map<
+      string,
+      { entry: RegistryEntry; comp: AgentComponent; state: Record<string, unknown> }
+    >();
+    for (const entry of entriesByRef.values()) {
+      if (isHidden(entry)) continue;
+      const comp = serializeEntry(entry);
+      const state = extractRedactedState(comp) ?? {};
+      out.set(entry.ref, { entry, comp, state });
     }
+    return out;
   }
 
   return {
@@ -2406,7 +2340,7 @@ export function createAgentRegistryApi(): Agent {
 
     query(options = {}) {
       if (options.closed === true) {
-        probeClosedRevealers(options.allow);
+        closedProbeHook?.();
       }
       if (options.within) {
         const liveMatch = resolveLiveTarget(options.within);
@@ -2489,7 +2423,47 @@ export function createAgentRegistryApi(): Agent {
       });
       try {
         for (let idx = 0; idx < steps.length; idx++) {
+          const beforeStates = snapshotVisibleRedactedStates();
+          const stepStartChangeIdx = changes.length;
           const res = await executeStep(steps[idx], options);
+          // Capture visible redacted state changes (including controlled props / pending / error)
+          // that transitioned without emitting an explicit observer event.
+          const afterStates = snapshotVisibleRedactedStates();
+          for (const [ref, after] of afterStates) {
+            const before = beforeStates.get(ref);
+            if (!before) continue;
+            const keys = new Set([
+              ...Object.keys(before.state),
+              ...Object.keys(after.state),
+            ]);
+            for (const key of keys) {
+              const prevVal = key in before.state ? before.state[key] : null;
+              const nextVal = key in after.state ? after.state[key] : null;
+              if (sameValue(prevVal, nextVal)) continue;
+              const alreadyCaptured = changes
+                .slice(stepStartChangeIdx)
+                .some(
+                  (c) =>
+                    c.ref === ref &&
+                    c.key === key &&
+                    sameValue(c.value, nextVal)
+                );
+              if (!alreadyCaptured) {
+                changes.push({
+                  ref,
+                  component: after.comp.component,
+                  id: after.entry.id,
+                  ...(after.comp.label ? { label: after.comp.label } : {}),
+                  ...(after.comp.section ? { section: after.comp.section } : {}),
+                  key,
+                  value: nextVal,
+                  previous: prevVal,
+                  reason: "agent-action",
+                  source: "agent",
+                });
+              }
+            }
+          }
           results.push(res);
           if (!res.ok && !options.continueOnError) {
             stoppedAt = idx;
@@ -2549,8 +2523,8 @@ export function createAgentRegistryApi(): Agent {
 
     approveRequest(approvalId) {
       const nowSecs = Math.floor(Date.now() / 1000);
-      pruneExpiredApprovals(nowSecs);
-      const rec = hostApprovals.get(approvalId);
+      pruneSharedExpiredApprovals(nowSecs);
+      const rec = sharedHostApprovals.get(approvalId);
       if (!rec || rec.info.status !== "pending") return false;
       rec.info.status = "approved";
       return true;
@@ -2558,8 +2532,8 @@ export function createAgentRegistryApi(): Agent {
 
     denyRequest(approvalId) {
       const nowSecs = Math.floor(Date.now() / 1000);
-      pruneExpiredApprovals(nowSecs);
-      const rec = hostApprovals.get(approvalId);
+      pruneSharedExpiredApprovals(nowSecs);
+      const rec = sharedHostApprovals.get(approvalId);
       if (!rec || rec.info.status !== "pending") return false;
       rec.info.status = "denied";
       return true;
@@ -2567,9 +2541,9 @@ export function createAgentRegistryApi(): Agent {
 
     pendingApprovals() {
       const nowSecs = Math.floor(Date.now() / 1000);
-      pruneExpiredApprovals(nowSecs);
+      pruneSharedExpiredApprovals(nowSecs);
       const out: PendingApprovalInfo[] = [];
-      for (const rec of hostApprovals.values()) {
+      for (const rec of sharedHostApprovals.values()) {
         if (rec.info.status === "pending") {
           out.push({
             ...rec.info,

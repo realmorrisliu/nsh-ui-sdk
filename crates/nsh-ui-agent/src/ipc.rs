@@ -312,7 +312,7 @@ pub fn dispatch_request(
                     );
                 }
             };
-            let result = registry.query_with_allow(&params, allow, None);
+            let result = registry.query(&params);
             match serde_json::to_value(result) {
                 Ok(val) => IpcResponse::ok(req.id.clone(), val),
                 Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),
@@ -1249,6 +1249,30 @@ impl IpcClient {
     /// Sends `req` and reads lines until the matching [`IpcResponse`] arrives.
     /// Any streaming [`IpcEvent`] frames arriving beforehand are buffered for [`Self::read_event`].
     pub fn send(&mut self, req: &IpcRequest) -> io::Result<IpcResponse> {
+        self.send_inner(req, None)
+    }
+
+    /// Sends `req` and waits for the matching [`IpcResponse`], enforcing an absolute
+    /// `deadline` across both socket writes and every buffered streaming frame read.
+    pub fn send_until(&mut self, req: &IpcRequest, deadline: Instant) -> io::Result<IpcResponse> {
+        self.send_inner(req, Some(deadline))
+    }
+
+    fn send_inner(
+        &mut self,
+        req: &IpcRequest,
+        deadline: Option<Instant>,
+    ) -> io::Result<IpcResponse> {
+        if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "IPC request exceeded deadline before write",
+                ));
+            }
+            self.writer.set_write_timeout(Some(rem))?;
+        }
         let mut bytes = serde_json::to_vec(req)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         bytes.push(b'\n');
@@ -1256,6 +1280,16 @@ impl IpcClient {
         self.writer.flush()?;
 
         loop {
+            if let Some(dl) = deadline {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "IPC request exceeded deadline while waiting for response",
+                    ));
+                }
+                self.reader.get_ref().set_read_timeout(Some(rem))?;
+            }
             match read_bounded_line(&mut self.reader, MAX_LINE_BYTES)? {
                 LineRead::Eof => {
                     return Err(io::Error::new(

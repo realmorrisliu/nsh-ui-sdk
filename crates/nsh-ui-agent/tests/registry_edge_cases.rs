@@ -1464,21 +1464,25 @@ fn act_batch_captures_cascading_changes_redacts_secrets_and_filters_hidden() {
 }
 
 #[test]
-fn query_closed_probes_safe_revealers_and_respects_confirm_and_disabled_guardrails() {
+fn query_closed_invokes_readonly_probe_hook_without_mutating_live_revealers() {
+    use nsh_ui_agent::OffPageDescriptor;
+
     let registry = AgentRegistry::new();
     let active_tab = Arc::new(Mutex::new("general".to_string()));
-    let sec_guard: Arc<Mutex<Option<nsh_ui_agent::RegistrationGuard>>> = Arc::new(Mutex::new(None));
+    let tab_mutations = Arc::new(Mutex::new(0usize));
     let confirm_opened = Arc::new(Mutex::new(false));
     let hook_called = Arc::new(Mutex::new(0usize));
+    let declared_guards: Arc<Mutex<Vec<nsh_ui_agent::RegistrationGuard>>> =
+        Arc::new(Mutex::new(Vec::new()));
 
     let t_r = Arc::clone(&active_tab);
     let t_w = Arc::clone(&active_tab);
+    let tm_w = Arc::clone(&tab_mutations);
     let _tabs = registry.register(
         ComponentDescriptor::new("tabs")
             .id("main.tabs")
             .label("Main Tabs")
             .reveals(true)
-            .probe_closed(true)
             .items(vec![
                 AgentItem::new("general", "General"),
                 AgentItem::new("security", "Security"),
@@ -1489,27 +1493,8 @@ fn query_closed_probes_safe_revealers_and_respects_confirm_and_disabled_guardrai
                 m
             })
             .action("setValue", move |args| {
+                *tm_w.lock().unwrap() += 1;
                 *t_w.lock().unwrap() = args[0].as_str().unwrap().to_string();
-                ActionOutcome::Ok
-            }),
-    );
-
-    // Non-opt-in revealer (probe_closed == false by default) MUST NEVER be probed.
-    let non_opt_in_opened = Arc::new(Mutex::new(false));
-    let noi_r = Arc::clone(&non_opt_in_opened);
-    let noi_w = Arc::clone(&non_opt_in_opened);
-    let _non_opt_in = registry.register(
-        ComponentDescriptor::new("disclosure")
-            .id("non.optin.dialog")
-            .label("Non Opt-In Panel")
-            .reveals(true)
-            .state_fn(move || {
-                let mut m = BTreeMap::new();
-                m.insert("open".to_string(), json!(*noi_r.lock().unwrap()));
-                m
-            })
-            .action("setOpen", move |args| {
-                *noi_w.lock().unwrap() = args[0].as_bool().unwrap();
                 ActionOutcome::Ok
             }),
     );
@@ -1532,7 +1517,6 @@ fn query_closed_probes_safe_revealers_and_respects_confirm_and_disabled_guardrai
             .id("danger.dialog")
             .label("Danger Modal")
             .reveals(true)
-            .probe_closed(true)
             .confirm("Open dangerous modal?")
             .state_fn(move || {
                 let mut m = BTreeMap::new();
@@ -1545,35 +1529,22 @@ fn query_closed_probes_safe_revealers_and_respects_confirm_and_disabled_guardrai
             }),
     );
 
-    // Settle listener mounts Security panel control dynamically when active_tab == "security".
-    let reg_s = registry.clone();
-    let tab_s = Arc::clone(&active_tab);
-    let sg = Arc::clone(&sec_guard);
-    let _settle = registry.on_settle(move || {
-        let cur = tab_s.lock().unwrap().clone();
-        let mut slot = sg.lock().unwrap();
-        if cur == "security" && slot.is_none() {
-            *slot = Some(
-                reg_s.register(
-                    ComponentDescriptor::new("switch")
+    // Host read-only probe hook lazily declares cold-start offPage stubs on demand.
+    let hc = Arc::clone(&hook_called);
+    let dg = Arc::clone(&declared_guards);
+    registry.set_closed_probe_hook(move |reg| {
+        *hc.lock().unwrap() += 1;
+        let mut guards = dg.lock().unwrap();
+        if guards.is_empty() {
+            guards.push(
+                reg.declare_off_page(
+                    OffPageDescriptor::new("switch")
                         .id("sec.mfa")
                         .label("Require MFA")
-                        .reveal_by("main.tabs", "security")
-                        .state_fn(|| {
-                            let mut m = BTreeMap::new();
-                            m.insert("checked".to_string(), json!(true));
-                            m
-                        }),
+                        .reveal_by("main.tabs", "security"),
                 ),
             );
-        } else if cur != "security" && slot.is_some() {
-            slot.take();
         }
-    });
-
-    let hc = Arc::clone(&hook_called);
-    registry.set_closed_probe_hook(move |_| {
-        *hc.lock().unwrap() += 1;
     });
 
     // Before query({ closed: true }), Security control is unknown.
@@ -1583,27 +1554,14 @@ fn query_closed_probes_safe_revealers_and_respects_confirm_and_disabled_guardrai
     });
     assert!(before.components.is_empty());
 
-    // Host authorization denying probes blocks even opt-in `probe_closed(true)` revealers.
-    let deny_all = |_: &nsh_ui_agent::AgentActionRequest| false;
-    let denied_probe = registry.query_with_allow(
-        &AgentQueryOptions {
-            text: Some("MFA".to_string()),
-            closed: Some(true),
-            ..Default::default()
-        },
-        Some(&deny_all),
-        None,
-    );
-    assert!(denied_probe.components.is_empty());
-
     // Re-entrant hidden_fn must not deadlock `act_batch`.
     let _ = registry.act_batch(
         &[AgentStep::new("main.tabs", "expect").with_arg(json!({ "value": "general" }))],
         ActOptions::default(),
     );
 
-    // query({ closed: true }) probes opted-in Main Tabs, discovers Require MFA as offPage,
-    // restores active tab to "general", fires probe hook, and NEVER opens non-opt-in or Danger Modal!
+    // query({ closed: true }) invokes read-only probe hook, discovers Require MFA as offPage,
+    // and invokes ZERO setters on live revealers!
     let probed = registry.query(&AgentQueryOptions {
         text: Some("MFA".to_string()),
         closed: Some(true),
@@ -1613,7 +1571,157 @@ fn query_closed_probes_safe_revealers_and_respects_confirm_and_disabled_guardrai
     assert_eq!(probed.components[0].label.as_deref(), Some("Require MFA"));
     assert_eq!(probed.components[0].off_page, Some(true));
     assert_eq!(*active_tab.lock().unwrap(), "general");
+    assert_eq!(*tab_mutations.lock().unwrap(), 0);
     assert!(!*confirm_opened.lock().unwrap());
-    assert!(!*non_opt_in_opened.lock().unwrap());
-    assert_eq!(*hook_called.lock().unwrap(), 2);
+    assert_eq!(*hook_called.lock().unwrap(), 1);
+}
+
+#[test]
+fn host_approval_rejects_post_reveal_live_action_drift_and_per_step_auto_observe() {
+    use nsh_ui_agent::{AllowDecision, OffPageDescriptor};
+
+    let registry = AgentRegistry::new();
+    let panel_open = Arc::new(Mutex::new(false));
+    let switch_checked = Arc::new(Mutex::new(true)); // Live state differs from retained offPage `false`!
+    let switch_calls = Arc::new(Mutex::new(0usize));
+    let child_guard: Arc<Mutex<Option<nsh_ui_agent::RegistrationGuard>>> =
+        Arc::new(Mutex::new(None));
+
+    let po_r = Arc::clone(&panel_open);
+    let po_w = Arc::clone(&panel_open);
+    let _panel = registry.register(
+        ComponentDescriptor::new("disclosure")
+            .id("sec.panel")
+            .label("Security Panel")
+            .reveals(true)
+            .state_fn(move || {
+                let mut m = BTreeMap::new();
+                m.insert("open".to_string(), json!(*po_r.lock().unwrap()));
+                m
+            })
+            .action("setOpen", move |args| {
+                *po_w.lock().unwrap() = args[0].as_bool().unwrap();
+                ActionOutcome::Ok
+            }),
+    );
+
+    // Declare offPage stub with absent `checked` (falsy, so `toggle` resolves to `setChecked([true])`).
+    let _stub = registry.declare_off_page(
+        OffPageDescriptor::new("switch")
+            .id("sec.lock")
+            .label("Lockdown")
+            .reveal_by("sec.panel", true)
+            .confirm("Toggle lockdown?")
+            .actions(["setChecked"]),
+    );
+
+    let reg_s = registry.clone();
+    let po_s = Arc::clone(&panel_open);
+    let sc_r = Arc::clone(&switch_checked);
+    let sc_w = Arc::clone(&switch_checked);
+    let calls_w = Arc::clone(&switch_calls);
+    let cg = Arc::clone(&child_guard);
+    let _settle = registry.on_settle(move || {
+        let is_open = *po_s.lock().unwrap();
+        let mut slot = cg.lock().unwrap();
+        if is_open && slot.is_none() {
+            let sr = Arc::clone(&sc_r);
+            let sw = Arc::clone(&sc_w);
+            let cw = Arc::clone(&calls_w);
+            *slot = Some(
+                reg_s.register(
+                    ComponentDescriptor::new("switch")
+                        .id("sec.lock")
+                        .label("Lockdown")
+                        .reveal_by("sec.panel", true)
+                        .confirm("Toggle lockdown?")
+                        .state_fn(move || {
+                            let mut m = BTreeMap::new();
+                            m.insert("checked".to_string(), json!(*sr.lock().unwrap()));
+                            m
+                        })
+                        .action("setChecked", move |args| {
+                            *cw.lock().unwrap() += 1;
+                            *sw.lock().unwrap() = args[0].as_bool().unwrap();
+                            ActionOutcome::Ok
+                        }),
+                ),
+            );
+        }
+    });
+
+    let decider = |_: &nsh_ui_agent::AgentActionRequest| AllowDecision::RequireHostApproval;
+    let step = AgentStep::new("sec.lock", "toggle");
+    let r1 = registry.act_batch(
+        std::slice::from_ref(&step),
+        ActOptions {
+            allow_decision: Some(&decider),
+            ..Default::default()
+        },
+    );
+    let apr_id = r1.results[0].approval_id.clone().unwrap();
+    assert!(registry.approve_request(&apr_id));
+
+    // When revealed, live `sec.lock` has `checked: true`, so `toggle` re-resolves to
+    // `setChecked([false])` != approved `setChecked([true])` -> MUST reject without invoking!
+    let r2 = registry.act_batch(
+        &[step.with_approval_id(apr_id)],
+        ActOptions {
+            allow_decision: Some(&decider),
+            ..Default::default()
+        },
+    );
+    assert!(!r2.ok);
+    assert_eq!(
+        r2.results[0].error,
+        Some(AgentErrorCode::ConfirmationDenied)
+    );
+    assert_eq!(*switch_calls.lock().unwrap(), 0);
+
+    // Per-step auto_observe: step 1 sets `flag` to true, step 2 indirectly resets `flag` to false
+    // via a sibling button -> `batch.changes` captures BOTH transitions!
+    let flag = Arc::new(Mutex::new(false));
+    let fr = Arc::clone(&flag);
+    let fw1 = Arc::clone(&flag);
+    let fw2 = Arc::clone(&flag);
+    let _g_flag = registry.register(
+        ComponentDescriptor::new("switch")
+            .id("multi.flag")
+            .label("Multi Flag")
+            .auto_observe(true)
+            .state_fn(move || {
+                let mut m = BTreeMap::new();
+                m.insert("checked".to_string(), json!(*fr.lock().unwrap()));
+                m
+            })
+            .action("setChecked", move |args| {
+                *fw1.lock().unwrap() = args[0].as_bool().unwrap();
+                ActionOutcome::Ok
+            }),
+    );
+    let _g_reset = registry.register(
+        ComponentDescriptor::new("button")
+            .id("multi.reset")
+            .label("Reset Flag")
+            .action("press", move |_| {
+                *fw2.lock().unwrap() = false;
+                ActionOutcome::Ok
+            }),
+    );
+
+    let multi = registry.act_batch(
+        &[
+            AgentStep::new("multi.flag", "setChecked").with_arg(json!(true)),
+            AgentStep::new("multi.reset", "press"),
+        ],
+        ActOptions::default(),
+    );
+    assert!(multi.ok);
+    let flag_events: Vec<Value> = multi
+        .changes
+        .iter()
+        .filter(|c| c.id == "multi.flag" && c.key == "checked")
+        .map(|c| c.value.clone())
+        .collect();
+    assert_eq!(flag_events, vec![json!(true), json!(false)]);
 }

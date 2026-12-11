@@ -1294,8 +1294,9 @@ test("nsh-agent/0.3 fail-fast, expect, Section > Label + row + ambiguous, confir
   expect(rSecond[0].ok).toBe(true);
   expect(resetCalls).toBe(1);
 
-  // Single-use anti-replay: reusing the exact same confirmToken must fail.
-  const rReplay = await agent.act(
+  // Single-use anti-replay: reusing the exact same confirmToken must fail (even via another createAgent() handle!).
+  const secondHandle = createAgent();
+  const rReplay = await secondHandle.act(
     [{ ref: "Reset Account", action: "press", confirmToken: tok }],
     { allow: () => "require-confirmation" }
   );
@@ -1481,36 +1482,19 @@ test("nsh-agent/0.3 fail-fast, expect, Section > Label + row + ambiguous, confir
   unregSec();
   unregCasc();
 
-  // 4e. query({ closed: true }) probes safe closed revealers & skips confirm-gated revealers
+  // 4e. query({ closed: true }) invokes read-only onClosedProbe without mutating live revealers
   let probeOpen = false;
   let dangerProbed = false;
-  let unregInner: (() => void) | undefined;
   const unregSafeRev = registerExternal({
     id: "safe-disc",
     explicitId: true,
     component: "disclosure",
     label: () => "Advanced Panel",
     reveals: true,
-    probeClosed: true,
     state: () => ({ open: probeOpen }),
     actions: {
       setOpen: (v: boolean) => {
         probeOpen = v;
-        if (v && !unregInner) {
-          unregInner = registerExternal({
-            id: "inner-opt",
-            explicitId: true,
-            component: "switch",
-            label: () => "Verbose Telemetry",
-            revealBy: "safe-disc",
-            revealValue: true,
-            state: () => ({ checked: false }),
-            actions: {},
-          });
-        } else if (!v && unregInner) {
-          unregInner();
-          unregInner = undefined;
-        }
       },
     },
   });
@@ -1520,7 +1504,6 @@ test("nsh-agent/0.3 fail-fast, expect, Section > Label + row + ambiguous, confir
     component: "disclosure",
     label: () => "Danger Zone",
     reveals: true,
-    probeClosed: true,
     confirm: "Unlock danger zone?",
     state: () => ({ open: dangerProbed }),
     actions: {
@@ -1530,8 +1513,19 @@ test("nsh-agent/0.3 fail-fast, expect, Section > Label + row + ambiguous, confir
     },
   });
   let closedHookCount = 0;
+  let unregDeclared: (() => void) | undefined;
   agent.onClosedProbe(() => {
     closedHookCount++;
+    if (!unregDeclared) {
+      unregDeclared = agent.declareOffPage({
+        id: "inner-opt",
+        component: "switch",
+        label: "Verbose Telemetry",
+        revealBy: "safe-disc",
+        revealValue: true,
+        state: { checked: false },
+      });
+    }
   });
   expect(agent.query({ text: "Verbose Telemetry" }).components.length).toBe(0);
   const closedRes = agent.query({ text: "Verbose Telemetry", closed: true });
@@ -1541,8 +1535,43 @@ test("nsh-agent/0.3 fail-fast, expect, Section > Label + row + ambiguous, confir
   expect(dangerProbed).toBe(false);
   expect(closedHookCount).toBe(1);
   agent.onClosedProbe(undefined);
+  unregDeclared?.();
   unregDangerRev();
   unregSafeRev();
+
+  // 4f. actBatch.changes captures non-emitting TSX state/pending changes via redacted post-step diff
+  let silentPending = true;
+  const unregSilent = registerExternal({
+    id: "silent-status",
+    explicitId: true,
+    component: "status",
+    label: () => "Silent Status",
+    state: () => ({ value: silentPending ? "busy" : "done" }),
+    pending: () => silentPending,
+    actions: {},
+  });
+  const unregSilentBtn = registerExternal({
+    id: "silent-finish",
+    explicitId: true,
+    component: "button",
+    label: () => "Finish Silent",
+    state: () => ({}),
+    actions: {
+      press: () => {
+        silentPending = false;
+      },
+    },
+  });
+  const silentBatch = await agent.actBatch([{ ref: "Finish Silent", action: "press" }]);
+  expect(silentBatch.ok).toBe(true);
+  expect(
+    silentBatch.changes?.some((c) => c.id === "silent-status" && c.key === "value" && c.value === "done")
+  ).toBe(true);
+  expect(
+    silentBatch.changes?.some((c) => c.id === "silent-status" && c.key === "pending" && c.value === null)
+  ).toBe(true);
+  unregSilentBtn();
+  unregSilent();
 
   // 5. 100-cap snapshotPage + appeared refs
   const filler: ReturnType<typeof btnPrim.create>[] = [];

@@ -859,6 +859,7 @@ fn agent_ipc_queue_skips_timed_out_requests_before_mutating() {
         registry,
         nsh_ui_nsh::AgentIpcOptions {
             socket_path: Some(sock.clone()),
+            exposure: nsh_ui_nsh::IpcExposurePolicy::Always,
             timeout: Some(std::time::Duration::from_millis(40)),
             ..Default::default()
         },
@@ -2528,6 +2529,7 @@ fn ipc_host_approval_policy_blocks_remote_self_approval_until_host_approves() {
         registry.clone(),
         AgentIpcOptions {
             socket_path: Some(sock.clone()),
+            exposure: nsh_ui_nsh::IpcExposurePolicy::Always,
             allow_decision: Some(host_approval_confirm_policy()),
             ..Default::default()
         },

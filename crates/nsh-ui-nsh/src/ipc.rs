@@ -108,26 +108,6 @@ pub fn dispatch_ipc_request(
     req: &IpcRequest,
     allow_decision: Option<&AllowDecisionPolicy>,
 ) -> IpcResponse {
-    if req.method == "query"
-        && let Some(decision) = allow_decision
-    {
-        return match serde_json::from_value::<nsh_ui_agent::AgentQueryOptions>(req.params.clone()) {
-            Ok(params) => {
-                let decider_ref =
-                    decision.as_ref() as &dyn Fn(&AgentActionRequest) -> AllowDecision;
-                let res = registry.query_with_allow(&params, None, Some(decider_ref));
-                match serde_json::to_value(res) {
-                    Ok(val) => IpcResponse::ok(req.id.clone(), val),
-                    Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),
-                }
-            }
-            Err(err) => IpcResponse::err(
-                req.id.clone(),
-                "invalid-request",
-                format!("Invalid query params: {err}"),
-            ),
-        };
-    }
     if req.method == "act"
         && let Some(decision) = allow_decision
     {

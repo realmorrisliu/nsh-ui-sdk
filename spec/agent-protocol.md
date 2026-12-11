@@ -142,7 +142,7 @@ When hidden:
 | `component` | `string` | Case-insensitive exact match against `AgentComponent.component`. |
 | `section` | `string` | Case-insensitive substring match against `AgentComponent.section`. |
 | `includeOffPage` | `boolean` | Defaults to `true`. Passed to underlying snapshot lookup. |
-| `closed` | `boolean` | Defaults to `false`. When `true`, invokes any registered host closed-probe hook (`set_closed_probe_hook` / `onClosedProbe`) and probes only host-authorized, explicitly opt-in (`probe_closed: true` / `probeClosed: true`) non-confirm, non-disabled, visible `reveals: true` controls (temporarily mounting inactive tabs/disclosures under `source: "programmatic"` and immediately restoring their prior state) so cold-start unmounted subtrees are retained as `offPage: true` before filtering. Non-opt-in, host-denied, confirm-gated, disabled, and hidden revealers are strictly never probed. |
+| `closed` | `boolean` | Defaults to `false`. When `true`, invokes any host-registered read-only closed-probe hook (`set_closed_probe_hook` / `onClosedProbe`) so the host can lazily call `declare_off_page` for cold-start unmounted subtrees on demand before filtering. Strictly read-only: `query` never invokes state-mutating setters (`setOpen` / `setValue`) on live controls. |
 
 #### Result (`AgentQueryResult`)
 

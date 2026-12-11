@@ -221,7 +221,7 @@ fn current_unix_secs() -> u64 {
         .as_secs()
 }
 
-fn fill_csprng(out: &mut [u8]) {
+fn fill_csprng(out: &mut [u8]) -> Result<(), &'static str> {
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
@@ -237,6 +237,7 @@ fn fill_csprng(out: &mut [u8]) {
         unsafe {
             arc4random_buf(out.as_mut_ptr().cast(), out.len());
         }
+        Ok(())
     }
 
     #[cfg(all(
@@ -252,32 +253,63 @@ fn fill_csprng(out: &mut [u8]) {
     {
         use std::io::Read;
         let mut f = std::fs::File::open("/dev/urandom")
-            .expect("OS CSPRNG (/dev/urandom) is required to mint confirmation credentials");
+            .map_err(|_| "OS CSPRNG (/dev/urandom) unavailable")?;
         f.read_exact(out)
-            .expect("failed to read secure random bytes from /dev/urandom");
+            .map_err(|_| "failed to read secure random bytes from /dev/urandom")?;
+        Ok(())
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        panic!("OS CSPRNG is required to mint confirmation credentials on this platform");
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut std::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        let len = u32::try_from(out.len()).map_err(|_| "CSPRNG buffer too large")?;
+        // SAFETY: `out` is a valid mutable byte buffer of `len` bytes.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                out.as_mut_ptr(),
+                len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err("Windows BCryptGenRandom failed")
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = out;
+        Err("OS CSPRNG is unavailable on this target platform")
     }
 }
 
-fn next_confirm_nonce_hex() -> String {
+fn try_next_confirm_nonce_hex() -> Result<String, &'static str> {
     static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
     let seq = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut raw = [0u8; 16];
-    fill_csprng(&mut raw);
+    fill_csprng(&mut raw)?;
     // Mix monotonic counter into the last 8 bytes so even simultaneous calls cannot collide.
     let seq_bytes = seq.to_be_bytes();
     for i in 0..8 {
         raw[8 + i] ^= seq_bytes[i];
     }
-    encode_hex(&raw)
+    Ok(encode_hex(&raw))
 }
 
-pub(crate) fn generate_approval_id() -> String {
-    format!("apr_{}", next_confirm_nonce_hex())
+pub(crate) fn try_generate_approval_id() -> Result<String, &'static str> {
+    Ok(format!("apr_{}", try_next_confirm_nonce_hex()?))
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -327,19 +359,38 @@ fn canonical_confirm_payload(
     .into_bytes()
 }
 
-fn process_confirm_key() -> &'static [u8; 32] {
-    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
-    KEY.get_or_init(|| {
+fn try_process_confirm_key() -> Result<&'static [u8; 32], &'static str> {
+    static KEY: OnceLock<Result<[u8; 32], &'static str>> = OnceLock::new();
+    match KEY.get_or_init(|| {
         let mut key = [0u8; 32];
-        fill_csprng(&mut key);
-        key
-    })
+        fill_csprng(&mut key)?;
+        Ok(key)
+    }) {
+        Ok(k) => Ok(k),
+        Err(err) => Err(err),
+    }
+}
+
+/// Fallibly mints a short-lived two-phase `ct2` HMAC-SHA256 confirmation token using OS CSPRNG.
+pub fn try_mint_confirm_token(
+    request: &AgentActionRequest,
+    ttl: Duration,
+) -> Result<String, &'static str> {
+    let key = try_process_confirm_key()?;
+    let nonce = try_next_confirm_nonce_hex()?;
+    Ok(mint_confirm_token_with_nonce(
+        request,
+        current_unix_secs(),
+        ttl,
+        key,
+        &nonce,
+    ))
 }
 
 /// Mints a short-lived two-phase `ct2` HMAC-SHA256 confirmation token with a unique
 /// single-use nonce, bound to `request` and valid for `ttl`.
 pub fn mint_confirm_token(request: &AgentActionRequest, ttl: Duration) -> String {
-    mint_confirm_token_at(request, current_unix_secs(), ttl, process_confirm_key())
+    try_mint_confirm_token(request, ttl).expect("OS CSPRNG unavailable")
 }
 
 /// Mints a `ct2` confirmation token with an explicit timestamp and HMAC key (primarily for testing).
@@ -349,7 +400,7 @@ pub fn mint_confirm_token_at(
     ttl: Duration,
     key: &[u8],
 ) -> String {
-    let nonce = next_confirm_nonce_hex();
+    let nonce = try_next_confirm_nonce_hex().expect("OS CSPRNG unavailable");
     mint_confirm_token_with_nonce(request, now_secs, ttl, key, &nonce)
 }
 
@@ -381,7 +432,8 @@ pub fn verify_confirm_token_claims(
     token: &str,
     request: &AgentActionRequest,
 ) -> Result<VerifiedConfirmToken, ConfirmTokenError> {
-    verify_confirm_token_at_claims(token, request, current_unix_secs(), process_confirm_key())
+    let key = try_process_confirm_key().map_err(|_| ConfirmTokenError::Mismatch)?;
+    verify_confirm_token_at_claims(token, request, current_unix_secs(), key)
 }
 
 /// Verifies a `ct2` confirmation token against an explicit timestamp and HMAC key.

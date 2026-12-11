@@ -40,6 +40,7 @@ struct HistoryState {
     max_batches: usize,
     batches: VecDeque<AgentHistoryBatch>,
     active_batch: Option<Vec<ObservedChange>>,
+    batch_depth: usize,
 }
 
 impl HistoryState {
@@ -77,6 +78,7 @@ impl AgentHistory {
             max_batches,
             batches: VecDeque::new(),
             active_batch: None,
+            batch_depth: 0,
         }));
         let undoing = Arc::new(AtomicBool::new(false));
 
@@ -112,18 +114,24 @@ impl AgentHistory {
     }
 
     /// Groups all `ChangeSource::Agent` changes emitted during `f` into a single undoable batch.
+    ///
+    /// Nested calls coalesce into the outermost batch and flush only when the outer call returns.
     pub fn record_batch<R>(&self, f: impl FnOnce() -> R) -> R {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.active_batch.is_none() {
+            if st.batch_depth == 0 {
                 st.active_batch = Some(Vec::new());
             }
+            st.batch_depth += 1;
         }
         struct BatchFlush<'a>(&'a Mutex<HistoryState>);
         impl Drop for BatchFlush<'_> {
             fn drop(&mut self) {
                 let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(changes) = st.active_batch.take() {
+                st.batch_depth = st.batch_depth.saturating_sub(1);
+                if st.batch_depth == 0
+                    && let Some(changes) = st.active_batch.take()
+                {
                     st.push_batch(changes);
                 }
             }
@@ -441,5 +449,28 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert_eq!(history.batches()[0].changes[0].value, json!("b"));
         assert_eq!(history.batches()[1].changes[0].value, json!("c"));
+
+        // 5. Nested record_batch coalesces into a single outer batch until outer exit.
+        history.clear();
+        history.record_batch(|| {
+            registry.act(
+                &[AgentStep::new("theme", "setValue").with_arg(json!("d"))],
+                None,
+            );
+            history.record_batch(|| {
+                registry.act(
+                    &[AgentStep::new("sync", "setChecked").with_arg(json!(true))],
+                    None,
+                );
+            });
+            // Still inside outer record_batch -> must not have flushed yet!
+            assert_eq!(history.len(), 0);
+            registry.act(
+                &[AgentStep::new("theme", "setValue").with_arg(json!("e"))],
+                None,
+            );
+        });
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.batches()[0].changes.len(), 3);
     }
 }
