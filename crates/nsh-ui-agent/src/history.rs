@@ -347,6 +347,24 @@ impl AgentHistory {
             })
         };
 
+        // Track any non-Programmatic (external/user) edits emitted while undo runs so
+        // undo NEVER overwrites a concurrent user edit, while still detecting and restoring
+        // silent cascading clobbers caused by inverse setters on sibling controls.
+        let external_edited_during_undo: Arc<Mutex<HashSet<(String, String)>>> =
+            Arc::new(Mutex::new(HashSet::new()));
+        let ext_writer = Arc::clone(&external_edited_during_undo);
+        let _ext_guard = self.registry.observe(
+            move |change| {
+                if change.source != ChangeSource::Programmatic {
+                    ext_writer
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert((change.r#ref.clone(), change.key.clone()));
+                }
+            },
+            ObserveOptions::default(),
+        );
+
         let mut act_res = run_undo_steps(&steps);
 
         // If an inverse setter (e.g. switching workspace back) clobbered an earlier
@@ -378,12 +396,6 @@ impl AgentHistory {
                 .collect()
         };
 
-        let undo_touched_pairs: HashSet<(String, String)> = act_res
-            .changes
-            .iter()
-            .map(|c| (c.r#ref.clone(), c.key.clone()))
-            .collect();
-
         let find_clobbered_conflicts = || -> Vec<usize> {
             let after_snap = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
                 include_off_page: Some(true),
@@ -392,13 +404,15 @@ impl AgentHistory {
             });
             let after_by_ref: HashMap<&str, &crate::types::AgentComponent> =
                 after_snap.iter().map(|c| (c.r#ref.as_str(), c)).collect();
+            let external_edits = external_edited_during_undo
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             protected_conflicts
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, (ref_id, key, preserved_val, _))| {
-                    // Only restore keys actually touched by our inverse undo batch — never
-                    // overwrite unrelated user edits made concurrently while undo settled.
-                    if !undo_touched_pairs.contains(&(ref_id.clone(), key.clone())) {
+                    // Never overwrite a concurrent user/external edit emitted during undo settle.
+                    if external_edits.contains(&(ref_id.clone(), key.clone())) {
                         return None;
                     }
                     let current = after_by_ref

@@ -2790,6 +2790,9 @@ impl AgentRegistry {
         // Stage 8: Settle, verify & auto-observe.
         if ok {
             self.run_settle(options);
+            // Re-scrub captured batch events after settle in case a settle callback
+            // marked a control secret/masked after a synchronous event was emitted.
+            self.scrub_captured_secret_events(&secret_refs_before, invoke_change_start);
 
             let (still_mounted, after_commit, after_change, after_ext_change, cur_invoke_gen) = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());

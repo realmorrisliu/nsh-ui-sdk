@@ -77,9 +77,34 @@ fn normalize_app_slug(app: &str) -> String {
         .collect()
 }
 
-fn app_name_matches_discovered(discovered_app: &str, expected_app: &str) -> bool {
-    discovered_app.eq_ignore_ascii_case(expected_app)
-        || discovered_app.eq_ignore_ascii_case(&normalize_app_slug(expected_app))
+fn app_identity_matches(
+    advertised_app: Option<&str>,
+    socket_path: &Path,
+    expected_app: &str,
+) -> bool {
+    if let Some(advertised) = advertised_app {
+        // Explicit `ping.app` metadata uses exact case-insensitive equality only.
+        return advertised.eq_ignore_ascii_case(expected_app);
+    }
+    // Filename-inferred identity (when `ping.app` is omitted) allows slug normalization.
+    if let Some(stem) = socket_path.file_stem().and_then(|s| s.to_str()) {
+        let inferred = match stem.rsplit_once('-') {
+            Some((prefix, suffix))
+                if !prefix.is_empty()
+                    && !suffix.is_empty()
+                    && suffix.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                prefix
+            }
+            _ => stem,
+        };
+        if inferred.eq_ignore_ascii_case(expected_app)
+            || inferred.eq_ignore_ascii_case(&normalize_app_slug(expected_app))
+        {
+            return true;
+        }
+    }
+    conventional_app_control_socket(expected_app).as_deref() == Some(socket_path)
 }
 /// Discovers live `nsh-agent/0.3` sockets in `dir` by sending a short-timeout `ping` probe.
 pub fn list_live_sockets_in(dir: &Path) -> Vec<DiscoveredSocket> {
@@ -119,9 +144,12 @@ fn resolve_socket_path_bounded(
         let matches: Vec<&DiscoveredSocket> = discovered
             .iter()
             .filter(|s| {
-                s.app
-                    .as_deref()
-                    .is_some_and(|a| app_name_matches_discovered(a, trimmed))
+                let advertised = if s.app_advertised {
+                    s.app.as_deref()
+                } else {
+                    None
+                };
+                app_identity_matches(advertised, &s.path, trimmed)
             })
             .collect();
         return match matches.as_slice() {
@@ -375,29 +403,11 @@ impl McpBridge {
         if ping.protocol != PROTOCOL_VERSION {
             return Ok(false);
         }
-        if let Some(advertised) = ping.app.as_deref() {
-            return Ok(advertised.eq_ignore_ascii_case(expected_app));
-        }
-        // Compatible server without optional `ping.app`: match by filename prefix or legacy path.
-        if let Some(stem) = socket_path.file_stem().and_then(|s| s.to_str()) {
-            let inferred = match stem.rsplit_once('-') {
-                Some((prefix, suffix))
-                    if !prefix.is_empty()
-                        && !suffix.is_empty()
-                        && suffix.bytes().all(|b| b.is_ascii_digit()) =>
-                {
-                    prefix
-                }
-                _ => stem,
-            };
-            if app_name_matches_discovered(inferred, expected_app) {
-                return Ok(true);
-            }
-        }
-        if conventional_app_control_socket(expected_app).as_deref() == Some(socket_path) {
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(app_identity_matches(
+            ping.app.as_deref(),
+            socket_path,
+            expected_app,
+        ))
     }
 
     /// Connects a new [`IpcClient`], revalidating the target app via `ping` when `--app`
@@ -817,8 +827,10 @@ impl McpBridge {
         };
 
         // Check immediately after subscribing to close subscribe-before-event races.
-        let expect_target = resolved_runtime_ref.as_deref().or(target_ref.as_deref());
-        if let (Some(r), Some(exp)) = (expect_target, expected.as_ref()) {
+        if let (Some(r), Some(exp)) = (
+            resolved_runtime_ref.as_deref().or(target_ref.as_deref()),
+            expected.as_ref(),
+        ) {
             let id = next_req_id();
             match check_expect(&mut wait_client, id, r, exp, deadline) {
                 Ok(Some(true)) => {
@@ -860,8 +872,10 @@ impl McpBridge {
             // When waiting on an `expect` predicate in the tail window, check the predicate
             // without returning early on false; keep waiting for events or rechecks until
             // the actual deadline expires.
-            if let (Some(r), Some(exp)) = (expect_target, expected.as_ref())
-                && rem <= PREDICATE_RESERVE
+            if let (Some(r), Some(exp)) = (
+                resolved_runtime_ref.as_deref().or(target_ref.as_deref()),
+                expected.as_ref(),
+            ) && rem <= PREDICATE_RESERVE
             {
                 let id = next_req_id();
                 match check_expect(&mut wait_client, id, r, exp, deadline) {
@@ -961,7 +975,10 @@ impl McpBridge {
                         continue;
                     }
                     changes.push(change_data.clone());
-                    if let (Some(r), Some(exp)) = (expect_target, expected.as_ref()) {
+                    if let (Some(r), Some(exp)) = (
+                        resolved_runtime_ref.as_deref().or(target_ref.as_deref()),
+                        expected.as_ref(),
+                    ) {
                         let id = next_req_id();
                         match check_expect(&mut wait_client, id, r, exp, deadline) {
                             Ok(Some(true)) => {
@@ -988,6 +1005,84 @@ impl McpBridge {
                             }
                         }
                     } else if matches_target {
+                        // If the target was initially unresolved (late-mounted control), run
+                        // canonical target resolution before accepting the match so ambiguous
+                        // labels behave identically whether controls mounted before or after wait.
+                        if resolved_runtime_ref.is_none()
+                            && let Some(raw_target) = target_ref.as_deref()
+                        {
+                            let resolve_id = next_req_id();
+                            match wait_client.send_until(
+                                &IpcRequest::new(
+                                    resolve_id,
+                                    "act",
+                                    json!({
+                                        "steps": [{
+                                            "ref": raw_target,
+                                            "action": "expect",
+                                            "args": [{ "visible": true }]
+                                        }]
+                                    }),
+                                ),
+                                deadline,
+                            ) {
+                                Ok(resp) if resp.ok => {
+                                    if let Some(step_res) = resp
+                                        .result
+                                        .as_ref()
+                                        .and_then(|v| v.get("results"))
+                                        .and_then(Value::as_array)
+                                        .and_then(|arr| arr.first())
+                                    {
+                                        let err_code =
+                                            step_res.get("error").and_then(Value::as_str);
+                                        if err_code == Some("ambiguous") {
+                                            let detail = step_res
+                                                .get("detail")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("multiple controls matched target");
+                                            let unsub_id = next_req_id();
+                                            unobserve_within_budget(
+                                                &mut wait_client,
+                                                unsub_id,
+                                                deadline,
+                                            );
+                                            return Err(format!(
+                                                "Ambiguous `nsh_wait` target `{raw_target}`: {detail}"
+                                            ));
+                                        }
+                                        if err_code != Some("not-found")
+                                            && let Some(canon_ref) =
+                                                step_res.get("ref").and_then(Value::as_str)
+                                            && is_runtime_ref(canon_ref)
+                                        {
+                                            resolved_runtime_ref = Some(canon_ref.to_string());
+                                            if change_data.r#ref != canon_ref {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(err)
+                                    if matches!(
+                                        err.kind(),
+                                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    return Ok(json!({
+                                        "matched": false,
+                                        "timedOut": true,
+                                        "changes": changes
+                                    }));
+                                }
+                                Err(err) => {
+                                    let unsub_id = next_req_id();
+                                    unobserve_within_budget(&mut wait_client, unsub_id, deadline);
+                                    return Err(format!("IPC target resolution failed: {err}"));
+                                }
+                            }
+                        }
                         let unsub_id = next_req_id();
                         unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                         return Ok(json!({
@@ -1006,7 +1101,10 @@ impl McpBridge {
                     // On idle read slice, re-evaluate `expect` predicates so async status
                     // closures (`pending_fn` / `error_fn`) that update without emitting an
                     // explicit observe event still wake `nsh_wait` promptly.
-                    if let (Some(r), Some(exp)) = (expect_target, expected.as_ref()) {
+                    if let (Some(r), Some(exp)) = (
+                        resolved_runtime_ref.as_deref().or(target_ref.as_deref()),
+                        expected.as_ref(),
+                    ) {
                         let id = next_req_id();
                         match check_expect(&mut wait_client, id, r, exp, deadline) {
                             Ok(Some(true)) => {

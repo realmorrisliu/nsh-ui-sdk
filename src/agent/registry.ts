@@ -1497,24 +1497,42 @@ function finalizeTsxInvokeChanges(
             : null;
       const serPrev = key in before.state ? before.state[key] : null;
       const serNext = key in after.state ? after.state[key] : null;
-      if (sameValue(rawPrev, rawNext) && sameValue(serPrev, serNext)) continue;
-      entryMutated = true;
-      const prevVal = secretEvent
-        ? REDACTED
-        : key in before.state
-          ? before.state[key]
-          : rawPrev;
       const nextVal = secretEvent
         ? REDACTED
         : key in after.state
           ? after.state[key]
           : rawNext;
-      const alreadyCaptured = batchChanges
-        .slice(invokeChangeStart)
-        .some(
-          (c) => c.ref === ref && c.key === key && sameValue(c.value, nextVal)
-        );
-      if (!alreadyCaptured) {
+      let lastReported: ObservedChange | undefined;
+      for (let i = batchChanges.length - 1; i >= invokeChangeStart; i--) {
+        const c = batchChanges[i];
+        if (c.ref === ref && c.key === key) {
+          lastReported = c;
+          break;
+        }
+      }
+      if (lastReported) {
+        if (sameValue(lastReported.value, nextVal)) continue;
+        entryMutated = true;
+        batchChanges.push({
+          ref,
+          component: after.comp.component,
+          id: after.entry.id,
+          ...(after.comp.label ? { label: after.comp.label } : {}),
+          ...(after.comp.section ? { section: after.comp.section } : {}),
+          key,
+          value: nextVal,
+          previous: secretEvent ? REDACTED : lastReported.value,
+          reason: "agent-action",
+          source: "agent",
+        });
+      } else {
+        if (sameValue(rawPrev, rawNext) && sameValue(serPrev, serNext)) continue;
+        entryMutated = true;
+        const prevVal = secretEvent
+          ? REDACTED
+          : key in before.state
+            ? before.state[key]
+            : rawPrev;
         batchChanges.push({
           ref,
           component: after.comp.component,

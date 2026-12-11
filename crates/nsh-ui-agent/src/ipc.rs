@@ -488,6 +488,9 @@ pub struct DiscoveredSocket {
     pub path: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
+    /// True when `app` was explicitly advertised in `ping.app` rather than inferred from filename.
+    #[serde(skip)]
+    pub app_advertised: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -548,7 +551,7 @@ fn discover_sockets_in_bounded(
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.file_type().is_socket() {
+        if !meta.file_type().is_socket() || meta.uid() != current_euid() {
             continue;
         }
         let req = IpcRequest::new(IpcId::Number(1), "ping", json!({}));
@@ -569,10 +572,12 @@ fn discover_sockets_in_bounded(
         if ping.protocol != PROTOCOL_VERSION {
             continue;
         }
+        let app_advertised = ping.app.is_some();
         let app = ping.app.or_else(|| infer_app_from_filename(&path));
         found.push(DiscoveredSocket {
             path,
             app,
+            app_advertised,
             pid: Some(ping.pid),
             windows: ping.windows,
         });
@@ -1590,6 +1595,12 @@ pub struct IpcClient {
 impl IpcClient {
     pub fn connect(socket_path: impl AsRef<Path>, timeout: Duration) -> io::Result<Self> {
         let stream = UnixStream::connect(socket_path)?;
+        if !verify_same_uid(&stream) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "IPC server peer UID does not match current user",
+            ));
+        }
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         let writer = stream.try_clone()?;
@@ -1603,9 +1614,16 @@ impl IpcClient {
     }
 
     /// Connects to `socket_path` using a cancellable non-blocking socket + `poll()` bounded
-    /// by an absolute `deadline`, closing the socket immediately on timeout with zero leaked threads.
+    /// by an absolute `deadline`, verifying same-UID peer credentials and closing the socket
+    /// immediately on timeout or UID mismatch with zero leaked threads.
     pub fn connect_until(socket_path: impl AsRef<Path>, deadline: Instant) -> io::Result<Self> {
         let stream = connect_unix_nonblocking_until(socket_path.as_ref(), deadline)?;
+        if !verify_same_uid(&stream) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "IPC server peer UID does not match current user",
+            ));
+        }
         let post_rem = deadline.saturating_duration_since(Instant::now());
         if post_rem.is_zero() {
             return Err(io::Error::new(
