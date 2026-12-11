@@ -331,10 +331,15 @@ impl McpBridge {
         }
     }
 
-    /// Validates that a freshly connected IPC client actually belongs to `expected_app`
-    /// (preventing requests from routing to a different app that reused a socket path).
+    /// Validates that a freshly connected IPC client matches `expected_app`:
+    /// - Rejects any incompatible protocol version.
+    /// - When `ping.app` is present, requires case-insensitive equality (rejecting mismatches).
+    /// - When optional `ping.app` is omitted (compatible older servers), falls back to the
+    ///   same socket-path identity rules used by discovery (`<app>-<pid>.sock` or
+    ///   `<app_data_dir>/<app>/control.sock`).
     fn verify_connected_app(
         client: &mut IpcClient,
+        socket_path: &Path,
         expected_app: &str,
         deadline: Option<Instant>,
     ) -> Result<bool, io::Error> {
@@ -353,14 +358,34 @@ impl McpBridge {
         if ping.protocol != PROTOCOL_VERSION {
             return Ok(false);
         }
-        Ok(ping
-            .app
-            .as_deref()
-            .is_some_and(|a| a.eq_ignore_ascii_case(expected_app)))
+        if let Some(advertised) = ping.app.as_deref() {
+            return Ok(advertised.eq_ignore_ascii_case(expected_app));
+        }
+        // Compatible server without optional `ping.app`: match by filename prefix or legacy path.
+        if let Some(stem) = socket_path.file_stem().and_then(|s| s.to_str()) {
+            let inferred = match stem.rsplit_once('-') {
+                Some((prefix, suffix))
+                    if !prefix.is_empty()
+                        && !suffix.is_empty()
+                        && suffix.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    prefix
+                }
+                _ => stem,
+            };
+            if inferred.eq_ignore_ascii_case(expected_app) {
+                return Ok(true);
+            }
+        }
+        if conventional_app_control_socket(expected_app).as_deref() == Some(socket_path) {
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Connects a new [`IpcClient`], revalidating the target app via `ping` when `--app`
-    /// is configured and propagating rediscovery errors instead of falling back to a stale path.
+    /// is configured and propagating rediscovery errors (or `TimedOut` on deadline expiry)
+    /// instead of falling back to a stale path.
     fn connect_client(&mut self, deadline: Option<Instant>) -> Result<IpcClient, io::Error> {
         let connect_once = |path: &Path, timeout: Duration, dl: Option<Instant>| match dl {
             Some(d) => IpcClient::connect_until(path, d),
@@ -371,15 +396,16 @@ impl McpBridge {
             return connect_once(&self.config.socket_path, self.config.timeout, deadline);
         };
 
-        // Fast path: cached path still connects AND `ping` confirms it is the same app.
+        // Fast path: cached path still connects AND `ping` confirms compatible identity.
         if let Ok(mut client) =
             connect_once(&self.config.socket_path, self.config.timeout, deadline)
-            && Self::verify_connected_app(&mut client, &app, deadline).unwrap_or(false)
+            && Self::verify_connected_app(&mut client, &self.config.socket_path, &app, deadline)
+                .unwrap_or(false)
         {
             return Ok(client);
         }
 
-        // Rediscover strictly within deadline and propagate no-match / ambiguity errors.
+        // Rediscover strictly within deadline and propagate timeouts separately from no-match.
         if let Some(dl) = deadline
             && Instant::now() >= dl
         {
@@ -388,12 +414,23 @@ impl McpBridge {
                 "IPC app rediscovery exceeded deadline",
             ));
         }
-        let updated = resolve_socket_path_bounded(None, Some(&app), &dir, deadline)
-            .map_err(|msg| io::Error::new(io::ErrorKind::NotFound, msg))?;
+        let updated = match resolve_socket_path_bounded(None, Some(&app), &dir, deadline) {
+            Ok(p) => p,
+            Err(msg) => {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "IPC app rediscovery exceeded deadline",
+                    ));
+                }
+                return Err(io::Error::new(io::ErrorKind::NotFound, msg));
+            }
+        };
         self.config.socket_path = updated;
 
         let mut fresh = connect_once(&self.config.socket_path, self.config.timeout, deadline)?;
-        let matches = Self::verify_connected_app(&mut fresh, &app, deadline)?;
+        let matches =
+            Self::verify_connected_app(&mut fresh, &self.config.socket_path, &app, deadline)?;
         if !matches {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,

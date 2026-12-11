@@ -784,12 +784,17 @@ let nextWriteToken = 1;
 let activeInvokeWriteToken: number | undefined;
 
 function dispatchObservedChange(change: ObservedChange) {
-  // Stamp the entry's write token on every observed write (using the active invocation
-  // token during synchronous execution, or a fresh token for external/pointer/other-batch
-  // writes) so an older settling action never claims a write made by another actor.
+  // Stamp the entry's write token on writes from outside the currently settling agent
+  // invocation (any active invocation stamps its own token; non-agent writes stamp a
+  // fresh token; deferred `source === "agent"` events emitted during microtask settle
+  // preserve the settling invocation's write token so they are reconciled cleanly).
   const entry = entriesByRef.get(change.ref);
   if (entry) {
-    entry.lastWriteToken = activeInvokeWriteToken ?? ++nextWriteToken;
+    if (activeInvokeWriteToken !== undefined) {
+      entry.lastWriteToken = activeInvokeWriteToken;
+    } else if (change.source !== "agent") {
+      entry.lastWriteToken = ++nextWriteToken;
+    }
   }
   for (const sub of [...observeSubscriptions]) {
     const opts = sub.options;

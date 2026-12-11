@@ -93,6 +93,16 @@ impl Drop for OwnedRawFd {
     }
 }
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "linux",
+    target_os = "android"
+))]
 fn connect_unix_nonblocking_until(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     const AF_UNIX: std::ffi::c_int = 1;
     const SOCK_STREAM: std::ffi::c_int = 1;
@@ -323,6 +333,26 @@ fn connect_unix_nonblocking_until(path: &Path, deadline: Instant) -> io::Result<
     }
     // SAFETY: `fd` is now a connected blocking AF_UNIX stream socket transferred exclusively to `UnixStream`.
     Ok(unsafe { UnixStream::from_raw_fd(fd.into_raw()) })
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "linux",
+    target_os = "android"
+)))]
+fn connect_unix_nonblocking_until(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "IPC connect exceeded deadline",
+        ));
+    }
+    UnixStream::connect(path)
 }
 
 fn current_euid() -> u32 {

@@ -272,6 +272,32 @@ impl AgentHistory {
             planned.push((ref_id, key, prev, step));
         }
 
+        // Also protect reversible keys on ALL other visible non-planned controls so a
+        // cascading inverse setter (e.g. switching workspace back) cannot silently clobber
+        // a sibling control edited by the user after the batch.
+        let planned_pairs: HashSet<(String, String)> = planned
+            .iter()
+            .map(|(r, k, _, _)| (r.clone(), k.clone()))
+            .collect();
+        let conflict_pairs: HashSet<(String, String)> = protected_conflicts
+            .iter()
+            .map(|(r, k, _, _)| (r.clone(), k.clone()))
+            .collect();
+        for comp in &live_snapshot {
+            for (k, v) in &comp.state {
+                if !is_reversible_key(k) || is_redacted_value(v) {
+                    continue;
+                }
+                let pair = (comp.r#ref.clone(), k.clone());
+                if planned_pairs.contains(&pair) || conflict_pairs.contains(&pair) {
+                    continue;
+                }
+                let restore_step =
+                    resolve_inverse_step(&self.registry, &comp.r#ref, k, v.clone(), comp);
+                protected_conflicts.push((comp.r#ref.clone(), k.clone(), v.clone(), restore_step));
+            }
+        }
+
         if planned.is_empty() {
             return Some(UndoBatchResult {
                 ok: true,

@@ -780,6 +780,7 @@ struct RegistryInner {
     subscriptions: Vec<ObserveSubscription>,
     last_commit_by_id: HashMap<String, u64>,
     last_change_by_id: HashMap<String, u64>,
+    last_external_change_by_id: HashMap<String, u64>,
     settle_hook: Option<SettleHook>,
     settle_listeners: Vec<(u64, SettleHook)>,
     two_phase_confirm: bool,
@@ -813,6 +814,7 @@ impl RegistryInner {
             subscriptions: Vec::new(),
             last_commit_by_id: HashMap::new(),
             last_change_by_id: HashMap::new(),
+            last_external_change_by_id: HashMap::new(),
             settle_hook: None,
             settle_listeners: Vec::new(),
             two_phase_confirm: false,
@@ -1439,6 +1441,7 @@ impl AgentRegistry {
             }
             inner.last_commit_by_id.remove(id);
             inner.last_change_by_id.remove(id);
+            inner.last_external_change_by_id.remove(id);
 
             (
                 entry,
@@ -1561,15 +1564,23 @@ impl AgentRegistry {
         };
 
         let registry_id = self.instance_id();
-        ACTIVE_BATCH_CHANGES.with(|slot| {
+        let captured_in_batch = ACTIVE_BATCH_CHANGES.with(|slot| {
             let mut guard = slot.borrow_mut();
             if let Some(col) = guard.as_mut()
                 && col.registry_id == registry_id
                 && col.capturing
             {
                 col.changes.push(change.clone());
+                return true;
             }
+            false
         });
+        if !captured_in_batch && source != ChangeSource::Agent {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.change_seq += 1;
+            let seq = inner.change_seq;
+            inner.last_external_change_by_id.insert(id.to_string(), seq);
+        }
 
         for sub in subs {
             if matches_observe_options(&change, &sub.options) {
@@ -2682,11 +2693,16 @@ impl AgentRegistry {
         let before_state = read_raw_state(&entry);
         let before_comp = serialize_entry(&entry);
         let before_version = entry.version.as_ref().map(|f| f());
-        let (before_commit, before_change) = {
+        let (before_commit, before_change, before_ext_change) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             (
                 inner.last_commit_by_id.get(&entry.id).copied().unwrap_or(0),
                 inner.last_change_by_id.get(&entry.id).copied().unwrap_or(0),
+                inner
+                    .last_external_change_by_id
+                    .get(&entry.id)
+                    .copied()
+                    .unwrap_or(0),
             )
         };
 
@@ -2764,7 +2780,7 @@ impl AgentRegistry {
         if ok {
             self.run_settle(options);
 
-            let (still_mounted, after_commit, after_change) = {
+            let (still_mounted, after_commit, after_change, after_ext_change) = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let mounted = inner
                     .entries_by_id
@@ -2772,7 +2788,12 @@ impl AgentRegistry {
                     .is_some_and(|e| e.token == entry.token);
                 let commit = inner.last_commit_by_id.get(&entry.id).copied().unwrap_or(0);
                 let change = inner.last_change_by_id.get(&entry.id).copied().unwrap_or(0);
-                (mounted, commit, change)
+                let ext = inner
+                    .last_external_change_by_id
+                    .get(&entry.id)
+                    .copied()
+                    .unwrap_or(0);
+                (mounted, commit, change, ext)
             };
 
             if !is_pending && mutation.verifiable && !mutation.is_idempotent && still_mounted {
@@ -2797,7 +2818,12 @@ impl AgentRegistry {
                 }
             }
 
-            if ok && !is_pending && still_mounted && !is_hidden(&entry) {
+            if ok
+                && !is_pending
+                && still_mounted
+                && !is_hidden(&entry)
+                && after_ext_change == before_ext_change
+            {
                 let was_secret = is_secret(&entry, &before_state);
                 let _cap = CaptureScopeGuard::enter(self.instance_id());
                 self.emit_auto_observe_diff(
