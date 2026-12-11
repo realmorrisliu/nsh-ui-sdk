@@ -2735,3 +2735,59 @@ fn parts_expose_pending_and_error_state_keys_for_snapshot_and_expect() {
         assert_eq!(err_sig.get_untracked(), None);
     });
 }
+
+#[test]
+fn select_parts_on_clear_enables_first_selection_undo() {
+    use nsh_ui_nsh::{
+        ActOptions, AgentCoreHarness, AgentHistory, AgentStep, SelectPartsConfig, use_select_parts,
+    };
+
+    let selected_out = Arc::new(Mutex::new(None::<String>));
+    let selected_w = Arc::clone(&selected_out);
+
+    let mut harness = AgentCoreHarness::mount(move || {
+        let selected = signal(None::<String>);
+        let sw1 = Arc::clone(&selected_w);
+        let sw2 = Arc::clone(&selected_w);
+        let sel = use_select_parts(
+            SelectPartsConfig::new(
+                "filter.region",
+                "Region",
+                vec![
+                    nsh_ui_agent::AgentItem::new("us", "US"),
+                    nsh_ui_agent::AgentItem::new("eu", "EU"),
+                ],
+                move || selected.get(),
+                move |v| {
+                    selected.set(Some(v.to_string()));
+                    *sw1.lock().unwrap() = Some(v.to_string());
+                    Ok(())
+                },
+            )
+            .on_clear(move || {
+                selected.set(None);
+                *sw2.lock().unwrap() = None;
+                Ok(())
+            }),
+        );
+        sel.bind_group(nsh_core::element::view())
+    });
+
+    let history = AgentHistory::attach(harness.registry(), 8);
+    harness.with_agent(move |registry| {
+        history.record_batch(|| {
+            let res = registry.act_batch(
+                &[AgentStep::new("filter.region", "setValue").with_arg(json!("eu"))],
+                ActOptions::default(),
+            );
+            assert!(res.ok, "initial select failed: {res:?}");
+        });
+        assert_eq!(selected_out.lock().unwrap().as_deref(), Some("eu"));
+
+        let undone = history.undo_last_batch().expect("first-selection batch");
+        assert!(undone.ok, "undo first selection failed: {undone:?}");
+        assert_eq!(undone.applied, 1);
+        assert_eq!(undone.skipped, 0);
+        assert_eq!(*selected_out.lock().unwrap(), None);
+    });
+}

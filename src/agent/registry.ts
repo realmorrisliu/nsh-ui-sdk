@@ -10,6 +10,7 @@ import {
   DEFAULT_CONFIRM_TOKEN_TTL_MS,
   REDACTED,
   authorizeActionDecision,
+  canonicalJsonStringify,
   generateApprovalId,
   mintConfirmToken,
   redactValue,
@@ -2458,7 +2459,7 @@ function deepCloneActionRequest(req: AgentActionRequest): {
   cloned: AgentActionRequest;
   argsJson: string;
 } {
-  const argsJson = JSON.stringify(req.args ?? []);
+  const argsJson = canonicalJsonStringify(req.args ?? []);
   const clonedArgs = JSON.parse(argsJson) as unknown[];
   return {
     cloned: {
@@ -2656,7 +2657,7 @@ export function createAgentRegistryApi(): Agent {
         snapshotEvaluated = true;
         try {
           if (isJsonNativeValue(authArgs)) {
-            approvedArgsJson = JSON.stringify(authArgs);
+            approvedArgsJson = canonicalJsonStringify(authArgs);
             authSnapshotReq = {
               ...authReq,
               args: JSON.parse(approvedArgsJson) as unknown[],
@@ -3141,7 +3142,7 @@ export function createAgentRegistryApi(): Agent {
       let finalArgsJson: string | undefined;
       if (isJsonNativeValue(finalArgs)) {
         try {
-          finalArgsJson = JSON.stringify(finalArgs);
+          finalArgsJson = canonicalJsonStringify(finalArgs);
         } catch {
           finalArgsJson = undefined;
         }

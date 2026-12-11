@@ -17,6 +17,7 @@ pub struct SelectPartsConfig {
     get: StringOptGetter,
     on_select: StringSetter,
     on_select_args: Option<ContextActionRunner>,
+    on_clear: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     on_before_set: Option<StringBeforeHook>,
     extra_state_fn: Option<ExtraStateProvider>,
     disabled_fn: Option<BoolPredicate>,
@@ -51,6 +52,7 @@ impl SelectPartsConfig {
             get: Arc::new(get),
             on_select: Arc::new(on_select),
             on_select_args: None,
+            on_clear: None,
             on_before_set: None,
             extra_state_fn: None,
             disabled_fn: None,
@@ -146,6 +148,17 @@ impl SelectPartsConfig {
         F: Fn() -> BTreeMap<String, Value> + Send + Sync + 'static,
     {
         self.extra_state_fn = Some(Arc::new(f));
+        self
+    }
+
+    /// Opt-in callback allowing this select to return to an unselected (`None`) state.
+    /// Registers the canonical `"clearSelection"` agent action so initial selections can
+    /// be cleared directly or undone by [`nsh_ui_agent::AgentHistory`].
+    pub fn on_clear<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.on_clear = Some(Arc::new(f));
         self
     }
 
@@ -384,6 +397,9 @@ pub fn use_select_parts(config: SelectPartsConfig) -> SelectParts {
             })
         };
 
+        if let Some(clear_cb) = config.on_clear {
+            desc = desc.action("clearSelection", move |_| outcome_from_result(clear_cb()));
+        }
         if let Some(prompt) = config.confirm {
             desc = desc.confirm(prompt);
         }

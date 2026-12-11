@@ -258,12 +258,27 @@ export function generateApprovalId(): string {
   return `apr_${nextConfirmNonceHex()}`;
 }
 
+export function canonicalJsonStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJsonStringify(item)).join(",")}]`;
+  }
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec).sort();
+  const entries = keys.map(
+    (k) => `${JSON.stringify(k)}:${canonicalJsonStringify(rec[k])}`
+  );
+  return `{${entries.join(",")}}`;
+}
+
 function canonicalConfirmPayload(
   expirySecs: number,
   nonceHex: string,
   request: AgentActionRequest
 ): Uint8Array {
-  const argsJson = JSON.stringify(request.args ?? []);
+  const argsJson = canonicalJsonStringify(request.args ?? []);
   const prompt = request.confirm ?? "";
   return utf8Bytes(
     `ct2|${expirySecs}|${nonceHex}|${request.ref}|${request.action}|${argsJson}|${prompt}`

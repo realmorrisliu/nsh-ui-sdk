@@ -793,13 +793,14 @@ impl McpBridge {
     /// replacement process because runtime refs may differ and the original mutation may
     /// already have executed.
     fn call_ipc(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let deadline = Instant::now() + self.config.timeout;
         let req_id = IpcId::Number(self.next_ipc_id);
         self.next_ipc_id = self.next_ipc_id.saturating_add(1);
         let req = IpcRequest::new(req_id, method, params);
 
         let had_existing = self.client.is_some();
         if self.client.is_none() {
-            let client = self.connect_client(None).map_err(|err| {
+            let client = self.connect_client(Some(deadline)).map_err(|err| {
                 format!(
                     "Failed to connect to NSH agent socket `{}`: {err}",
                     self.config.socket_path.display()
@@ -809,7 +810,7 @@ impl McpBridge {
         }
 
         let first_attempt = match self.client.as_mut() {
-            Some(client) => client.send(&req),
+            Some(client) => client.send_until(&req, deadline),
             None => unreachable!(),
         };
 
@@ -825,13 +826,13 @@ impl McpBridge {
                         "Lost IPC connection during in-flight `act` ({first_err}); refusing to replay mutation automatically — inspect state via `nsh_snapshot` before retrying"
                     ));
                 }
-                let mut fresh = self.connect_client(None).map_err(|conn_err| {
+                let mut fresh = self.connect_client(Some(deadline)).map_err(|conn_err| {
                     format!(
                         "Lost IPC connection ({first_err}) and failed to reconnect to `{}`: {conn_err}",
                         self.config.socket_path.display()
                     )
                 })?;
-                let retry = fresh.send(&req).map_err(|retry_err| {
+                let retry = fresh.send_until(&req, deadline).map_err(|retry_err| {
                     format!("IPC `{method}` failed after reconnect: {retry_err}")
                 })?;
                 self.client = Some(fresh);
