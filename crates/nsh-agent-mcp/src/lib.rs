@@ -1894,7 +1894,14 @@ impl McpBridge {
                                     verified_named_refs.insert(c.clone());
                                 }
                                 let event_matches_canon = match canon_ref.as_deref() {
-                                    Some(canon) => change_data.r#ref == canon,
+                                    Some(canon) => {
+                                        change_data.r#ref == canon
+                                            || (!target_is_literal_ref
+                                                && verified_named_refs.contains(&change_data.r#ref)
+                                                && target_ref.as_deref().is_some_and(|raw| {
+                                                    matches_change_target(&change_data, raw)
+                                                }))
+                                    }
                                     // For absence predicates (e.g. `expect: { "visible": false }`)
                                     // where the target emitted a final event and unmounted before
                                     // the check, retain the triggering event if it matches the
@@ -1978,7 +1985,14 @@ impl McpBridge {
                                     resolved_runtime_ref = canon_ref.clone();
                                 }
                                 let retain_event = match canon_ref.as_deref() {
-                                    Some(canon) => change_data.r#ref == canon,
+                                    Some(canon) => {
+                                        change_data.r#ref == canon
+                                            || (!target_is_literal_ref
+                                                && verified_named_refs.contains(&change_data.r#ref)
+                                                && target_ref.as_deref().is_some_and(|raw| {
+                                                    matches_change_target(&change_data, raw)
+                                                }))
+                                    }
                                     // If the target emitted a matching event and unmounted
                                     // before the follow-up `expect` check, retain the event in
                                     // `changes` (both for pinned literal refs and for named
@@ -2070,9 +2084,17 @@ impl McpBridge {
                                             .filter(|r| is_runtime_ref(r))
                                         {
                                             Some(canon_ref) => {
+                                                let prev_verified_match = verified_named_refs
+                                                    .contains(&change_data.r#ref)
+                                                    && matches_change_target(
+                                                        &change_data,
+                                                        raw_target,
+                                                    );
                                                 verified_named_refs.insert(canon_ref.to_string());
                                                 resolved_runtime_ref = Some(canon_ref.to_string());
-                                                if change_data.r#ref != canon_ref {
+                                                if change_data.r#ref != canon_ref
+                                                    && !prev_verified_match
+                                                {
                                                     continue;
                                                 }
                                             }
