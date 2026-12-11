@@ -75,7 +75,7 @@ thread_local! {
     static CURRENT_HISTORY_GROUPS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     // Thread-local nesting depth while delivering events to `observe()` subscribers
     // so synchronous writes triggered inside an observer callback are ALWAYS treated
-    // as external writes (advancing `last_external_change_by_id` regardless of ambient
+    // as external writes (advancing `last_external_change_by_id_key` regardless of ambient
     // `ChangeSource`) and never re-attributed to the action via post-invoke diffing.
     static DELIVERING_TO_OBSERVERS: Cell<usize> = const { Cell::new(0) };
     // Per-thread active batch change collector keyed by registry instance_id, with
@@ -904,7 +904,7 @@ struct RegistryInner {
     subscriptions: Vec<ObserveSubscription>,
     last_commit_by_id: HashMap<String, u64>,
     last_change_by_id: HashMap<String, u64>,
-    last_external_change_by_id: HashMap<String, u64>,
+    last_external_change_by_id_key: HashMap<(String, String), u64>,
     invocation_gen_by_id: HashMap<String, u64>,
     settle_hook: Option<SettleHook>,
     settle_listeners: Vec<(u64, SettleHook)>,
@@ -952,7 +952,7 @@ impl RegistryInner {
             subscriptions: Vec::new(),
             last_commit_by_id: HashMap::new(),
             last_change_by_id: HashMap::new(),
-            last_external_change_by_id: HashMap::new(),
+            last_external_change_by_id_key: HashMap::new(),
             invocation_gen_by_id: HashMap::new(),
             settle_hook: None,
             settle_listeners: Vec::new(),
@@ -1693,7 +1693,9 @@ impl AgentRegistry {
             }
             inner.last_commit_by_id.remove(id);
             inner.last_change_by_id.remove(id);
-            inner.last_external_change_by_id.remove(id);
+            inner
+                .last_external_change_by_id_key
+                .retain(|(entry_id, _), _| entry_id != id);
             inner.invocation_gen_by_id.remove(id);
 
             let live_snapshot = inner.snapshot_live_entries();
@@ -1930,7 +1932,9 @@ impl AgentRegistry {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.change_seq += 1;
             let seq = inner.change_seq;
-            inner.last_external_change_by_id.insert(id.to_string(), seq);
+            inner
+                .last_external_change_by_id_key
+                .insert((id.to_string(), change.key.clone()), seq);
         }
 
         // Defer observer delivery whenever an `act` invocation or `run_settle` capture
@@ -3242,7 +3246,7 @@ impl AgentRegistry {
         let before_state = read_raw_state(&entry);
         let before_comp = serialize_entry(&entry);
         let before_version = entry.version.as_ref().map(|f| f());
-        let (before_commit, before_change, before_ext_change, my_invoke_gen) = {
+        let (before_commit, before_change, before_ext_seq, my_invoke_gen) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.next_invoke_gen = inner.next_invoke_gen.saturating_add(1);
             let invoke_gen = inner.next_invoke_gen;
@@ -3252,11 +3256,7 @@ impl AgentRegistry {
             (
                 inner.last_commit_by_id.get(&entry.id).copied().unwrap_or(0),
                 inner.last_change_by_id.get(&entry.id).copied().unwrap_or(0),
-                inner
-                    .last_external_change_by_id
-                    .get(&entry.id)
-                    .copied()
-                    .unwrap_or(0),
+                inner.change_seq,
                 invoke_gen,
             )
         };
@@ -3329,33 +3329,26 @@ impl AgentRegistry {
             }
             // Always scrub pre/post secret events (even on Canceled/Error).
             self.scrub_captured_secret_events(&secret_refs_before, invoke_change_start);
-            let (still_mounted_after_invoke, post_invoke_ext_change, post_invoke_gen) = {
+            let (still_mounted_after_invoke, post_invoke_gen) = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let mounted = inner
                     .entries_by_id
                     .get(&entry.id)
                     .is_some_and(|e| e.token == entry.token);
-                let ext = inner
-                    .last_external_change_by_id
-                    .get(&entry.id)
-                    .copied()
-                    .unwrap_or(0);
                 let inv_gen = inner
                     .invocation_gen_by_id
                     .get(&entry.id)
                     .copied()
                     .unwrap_or(0);
-                (mounted, ext, inv_gen)
+                (mounted, inv_gen)
             };
             // Always capture synchronous target transitions BEFORE `run_settle` (including
-            // `ActionOutcome::Ok`) ONLY if no concurrent invocation or external write
-            // superseded this step while the handler ran; defer publishing synthesized
-            // observer events on `Ok`/`Pending` until after `run_settle` so settle-time
-            // secrecy/visibility changes are applied before any subscriber sees them.
-            if still_mounted_after_invoke
-                && !is_hidden(&entry)
-                && post_invoke_gen == my_invoke_gen
-                && post_invoke_ext_change == before_ext_change
+            // `ActionOutcome::Ok`) ONLY if no concurrent invocation superseded this step
+            // while the handler ran; per-key external writes are filtered inside
+            // `append_diff_into_batch`, and observer publishing on `Ok`/`Pending` is
+            // deferred until after `run_settle` so settle-time secrecy/visibility changes
+            // are applied before any subscriber sees them.
+            if still_mounted_after_invoke && !is_hidden(&entry) && post_invoke_gen == my_invoke_gen
             {
                 let was_secret = is_secret(&entry, &before_state);
                 let after_raw = read_raw_state(&entry);
@@ -3373,6 +3366,7 @@ impl AgentRegistry {
                     exec_source,
                     is_failed,
                     is_failed,
+                    before_ext_seq,
                     &mut step_observed_public_keys,
                 );
             }
@@ -3420,7 +3414,7 @@ impl AgentRegistry {
             // marked a control secret/masked after a synchronous event was emitted.
             self.scrub_captured_secret_events(&secret_refs_before, invoke_change_start);
 
-            let (still_mounted, after_commit, after_change, after_ext_change, cur_invoke_gen) = {
+            let (still_mounted, after_commit, after_change, cur_invoke_gen) = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let mounted = inner
                     .entries_by_id
@@ -3428,17 +3422,12 @@ impl AgentRegistry {
                     .is_some_and(|e| e.token == entry.token);
                 let commit = inner.last_commit_by_id.get(&entry.id).copied().unwrap_or(0);
                 let change = inner.last_change_by_id.get(&entry.id).copied().unwrap_or(0);
-                let ext = inner
-                    .last_external_change_by_id
-                    .get(&entry.id)
-                    .copied()
-                    .unwrap_or(0);
                 let inv_gen = inner
                     .invocation_gen_by_id
                     .get(&entry.id)
                     .copied()
                     .unwrap_or(0);
-                (mounted, commit, change, ext, inv_gen)
+                (mounted, commit, change, inv_gen)
             };
 
             if !is_pending
@@ -3475,11 +3464,7 @@ impl AgentRegistry {
 
             // Reconcile settled target state BEFORE invoking public observers so any
             // state writes performed by observers are never attributed to this agent action.
-            if still_mounted
-                && !is_hidden(&entry)
-                && cur_invoke_gen == my_invoke_gen
-                && after_ext_change == before_ext_change
-            {
+            if still_mounted && !is_hidden(&entry) && cur_invoke_gen == my_invoke_gen {
                 let was_secret = is_secret(&entry, &before_state);
                 let after_raw = read_raw_state(&entry);
                 let secret_event = was_secret || is_secret(&entry, &after_raw);
@@ -3496,6 +3481,7 @@ impl AgentRegistry {
                     exec_source,
                     true,
                     false,
+                    before_ext_seq,
                     &mut step_observed_public_keys,
                 );
                 if !settled_obs.is_empty() {
@@ -4011,19 +3997,14 @@ impl AgentRegistry {
                     return false;
                 };
 
-                let (before_ext_change, my_invoke_gen) = {
+                let (before_ext_seq, my_invoke_gen) = {
                     let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     inner.next_invoke_gen += 1;
                     let inv_gen = inner.next_invoke_gen;
                     inner
                         .invocation_gen_by_id
                         .insert(revealer.id.clone(), inv_gen);
-                    let ext = inner
-                        .last_external_change_by_id
-                        .get(&revealer.id)
-                        .copied()
-                        .unwrap_or(0);
-                    (ext, inv_gen)
+                    (inner.change_seq, inv_gen)
                 };
                 let ctx = ActionContext {
                     registry: self.clone(),
@@ -4048,29 +4029,20 @@ impl AgentRegistry {
                     // Capture synchronous revealer transitions before `run_settle` (even on
                     // `Ok`) only when no concurrent invocation or external write superseded us,
                     // deferring observer publishing on `Ok` until after settle secrecy checks.
-                    let (rev_still_mounted, rev_post_ext, rev_post_gen) = {
+                    let (rev_still_mounted, rev_post_gen) = {
                         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                         let mounted = inner
                             .entries_by_id
                             .get(&revealer.id)
                             .is_some_and(|e| e.token == revealer.token);
-                        let ext = inner
-                            .last_external_change_by_id
-                            .get(&revealer.id)
-                            .copied()
-                            .unwrap_or(0);
                         let inv_gen = inner
                             .invocation_gen_by_id
                             .get(&revealer.id)
                             .copied()
                             .unwrap_or(0);
-                        (mounted, ext, inv_gen)
+                        (mounted, inv_gen)
                     };
-                    if rev_still_mounted
-                        && !is_hidden(&revealer)
-                        && rev_post_gen == my_invoke_gen
-                        && rev_post_ext == before_ext_change
-                    {
+                    if rev_still_mounted && !is_hidden(&revealer) && rev_post_gen == my_invoke_gen {
                         let rev_was_secret = is_secret(&revealer, &rev_before_state);
                         let rev_after_raw = read_raw_state(&revealer);
                         let rev_secret = rev_was_secret || is_secret(&revealer, &rev_after_raw);
@@ -4087,6 +4059,7 @@ impl AgentRegistry {
                             exec_source,
                             rev_is_failed,
                             rev_is_failed,
+                            before_ext_seq,
                             &mut rev_observed_public_keys,
                         );
                     }
@@ -4113,28 +4086,22 @@ impl AgentRegistry {
                 }
                 // Re-scrub reveal-phase captured events after settle in case settle masked a control.
                 self.scrub_captured_secret_events(&rev_secret_refs_before, reveal_change_start);
-                let (revealer_still_mounted, after_ext_change, cur_invoke_gen) = {
+                let (revealer_still_mounted, cur_invoke_gen) = {
                     let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     let mounted = inner
                         .entries_by_id
                         .get(&revealer.id)
                         .is_some_and(|e| e.token == revealer.token);
-                    let ext = inner
-                        .last_external_change_by_id
-                        .get(&revealer.id)
-                        .copied()
-                        .unwrap_or(0);
                     let inv_gen = inner
                         .invocation_gen_by_id
                         .get(&revealer.id)
                         .copied()
                         .unwrap_or(0);
-                    (mounted, ext, inv_gen)
+                    (mounted, inv_gen)
                 };
                 if revealer_still_mounted
                     && !is_hidden(&revealer)
                     && cur_invoke_gen == my_invoke_gen
-                    && after_ext_change == before_ext_change
                 {
                     let rev_was_secret = is_secret(&revealer, &rev_before_state);
                     let rev_after_raw = read_raw_state(&revealer);
@@ -4152,6 +4119,7 @@ impl AgentRegistry {
                         exec_source,
                         true,
                         false,
+                        before_ext_seq,
                         &mut rev_observed_public_keys,
                     );
                     if !rev_settled_obs.is_empty() {
@@ -4499,8 +4467,23 @@ impl AgentRegistry {
         exec_source: ChangeSource,
         reconcile_reported: bool,
         publish_to_observers: bool,
+        before_ext_seq: u64,
         step_observed_public_keys: &mut HashSet<String>,
     ) -> Vec<(String, Value, Value)> {
+        let external_keys: HashSet<String> = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner
+                .last_external_change_by_id_key
+                .iter()
+                .filter_map(|((entry_id, key), &seq)| {
+                    if entry_id == &entry.id && seq > before_ext_seq {
+                        Some(key.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
         let mut to_notify: Vec<(String, Value, Value)> = Vec::new();
         let mut deferred_notify: Vec<(String, Value, Value)> = Vec::new();
         ACTIVE_BATCH_CHANGES.with(|slot| {
@@ -4542,6 +4525,9 @@ impl AgentRegistry {
             keys.dedup();
             for key in &keys {
                 if is_reserved_component_field(key) && key != "text" {
+                    continue;
+                }
+                if external_keys.contains(key) {
                     continue;
                 }
                 let raw_prev = before_raw.get(key).cloned().unwrap_or(Value::Null);

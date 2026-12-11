@@ -1,5 +1,5 @@
 import type { ChangeDetails, ChangeSource } from "../kernel/details";
-import { withSource } from "../kernel/details";
+import { currentSource, withSource } from "../kernel/details";
 import { sameSlotState, sameValue } from "../kernel/store";
 import type { AgentItem, PrimitiveInstance } from "../kernel/types";
 import { watchEarlier, watchers } from "../kernel/watchers";
@@ -843,6 +843,8 @@ let deliveringToObservers = 0;
 const activeSettleCollectors: Array<{
   collector: ObservedChange[];
   writeToken: number;
+  targetRef: string;
+  inMicrotaskFlush: boolean;
 }> = [];
 let executionTurnTail: Promise<void> = Promise.resolve();
 
@@ -990,15 +992,28 @@ function dispatchObservedChange(change: ObservedChange) {
   // active settle collectors only occur when a handler synchronously starts a nested
   // `actBatch()`. Choosing the collector with the highest `writeToken` always selects
   // the innermost nested invocation regardless of settle-entry push order.
-  const settleTarget =
+  const settleCandidate =
     deliveringToObservers === 0 &&
     !activeBatchCollector &&
-    activeSettleCollectors.length > 0 &&
-    change.source === "agent"
+    activeSettleCollectors.length > 0
       ? activeSettleCollectors.reduce((innermost, candidate) =>
           candidate.writeToken > innermost.writeToken ? candidate : innermost
         )
       : undefined;
+  const attributedMicrotaskSync =
+    Boolean(settleCandidate) &&
+    change.source !== "agent" &&
+    change.reason === "sync" &&
+    currentSource() === undefined &&
+    settleCandidate!.inMicrotaskFlush &&
+    change.ref === settleCandidate!.targetRef;
+  const settleTarget =
+    settleCandidate && (change.source === "agent" || attributedMicrotaskSync)
+      ? settleCandidate
+      : undefined;
+  if (attributedMicrotaskSync) {
+    change = { ...change, source: "agent" };
+  }
   const entry = entriesByRef.get(change.ref);
   if (entry) {
     if (deliveringToObservers > 0) {
@@ -1646,9 +1661,10 @@ function evaluateExpectStep(
   return { ok: true, ref: targetComp.ref, action: step.action };
 }
 
-async function settleTick(): Promise<void> {
+async function settleTick(onMicrotasksDone?: () => void): Promise<void> {
   await Promise.resolve();
   await Promise.resolve();
+  onMicrotasksDone?.();
   if (typeof setTimeout === "function") {
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
   }
@@ -2603,10 +2619,14 @@ async function expandRevealChain(
                 const settleEntry = {
                   collector: batchChanges,
                   writeToken: revealWriteToken,
+                  targetRef: revealer.ref,
+                  inMicrotaskFlush: true,
                 };
                 activeSettleCollectors.push(settleEntry);
                 try {
-                  await settleTick();
+                  await settleTick(() => {
+                    settleEntry.inMicrotaskFlush = false;
+                  });
                 } finally {
                   const idx = activeSettleCollectors.lastIndexOf(settleEntry);
                   if (idx >= 0) activeSettleCollectors.splice(idx, 1);
@@ -3863,13 +3883,22 @@ export function createAgentRegistryApi(): Agent {
 
             if (ok) {
               const settleEntry = batchChanges
-                ? { collector: batchChanges, writeToken: myWriteToken }
+                ? {
+                    collector: batchChanges,
+                    writeToken: myWriteToken,
+                    targetRef: entry.ref,
+                    inMicrotaskFlush: true,
+                  }
                 : undefined;
               if (settleEntry) {
                 activeSettleCollectors.push(settleEntry);
               }
               try {
-                await settleTick();
+                await settleTick(() => {
+                  if (settleEntry) {
+                    settleEntry.inMicrotaskFlush = false;
+                  }
+                });
 
                 // Post-action settle & key-specific verification (with bounded async patience).
                 if (

@@ -1,6 +1,6 @@
 import type { ViewRef } from "nsh";
 import { connectController } from "./controller";
-import { createChangeDetails } from "./details";
+import { createChangeDetails, resolveSource } from "./details";
 import { createStore } from "./store";
 import type {
   AnySlot,
@@ -421,13 +421,14 @@ export function definePrimitive<
           // precedence used by `serializeEntry` so subscribers never see phantom transitions
           // or miss store-backed transitions produced by `definition.sync`.
           const nextStore = store.get() as Record<string, unknown>;
+          const syncSource = resolveSource("sync", "programmatic");
           const nextPending = effectivePending(nextStore, currOpts);
           if (prevPending !== nextPending) {
             watchers.change?.(
               id,
               "pending",
               nextPending,
-              createChangeDetails("sync", "programmatic"),
+              createChangeDetails("sync", syncSource),
               prevPending
             );
           }
@@ -437,7 +438,7 @@ export function definePrimitive<
               id,
               "error",
               nextError,
-              createChangeDetails("sync", "programmatic"),
+              createChangeDetails("sync", syncSource),
               prevError
             );
           }

@@ -1574,7 +1574,9 @@ fn write_json_line<W: Write>(
 
 struct SubscriptionEntry {
     guard: ObserveGuard,
-    alive: Arc<AtomicBool>,
+    /// Synchronizes subscription closure with the observe callback's `try_send`
+    /// so `unobserve` cannot insert a flush barrier ahead of an in-flight enqueue.
+    active: Arc<Mutex<bool>>,
 }
 
 enum EventWriterItem {
@@ -1778,7 +1780,7 @@ impl<W: Write + Send + 'static> IpcSession<W> {
             && self
                 .subscriptions
                 .values()
-                .any(|entry| entry.alive.load(Ordering::SeqCst))
+                .any(|entry| *entry.active.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Returns the number of active streaming `observe` subscriptions.
@@ -1788,7 +1790,7 @@ impl<W: Write + Send + 'static> IpcSession<W> {
         }
         self.subscriptions
             .values()
-            .filter(|entry| entry.alive.load(Ordering::SeqCst))
+            .filter(|entry| *entry.active.lock().unwrap_or_else(|e| e.into_inner()))
             .count()
     }
 
@@ -1843,15 +1845,15 @@ impl<W: Write + Send + 'static> IpcSession<W> {
                         let sub_id = format!("sub-{}", self.next_sub_num);
                         self.next_sub_num += 1;
                         let event_sub_id = sub_id.clone();
-                        let alive = Arc::new(AtomicBool::new(true));
-                        let alive_cb = Arc::clone(&alive);
+                        let active = Arc::new(Mutex::new(true));
+                        let active_cb = Arc::clone(&active);
                         let broken_cb = Arc::clone(&self.writer_broken);
                         let dead_subs_cb = Arc::clone(&self.dead_subs);
                         let guard = registry.observe(
                             move |change| {
-                                if !alive_cb.load(Ordering::SeqCst)
-                                    || broken_cb.load(Ordering::SeqCst)
-                                {
+                                let mut is_active =
+                                    active_cb.lock().unwrap_or_else(|e| e.into_inner());
+                                if !*is_active || broken_cb.load(Ordering::SeqCst) {
                                     return;
                                 }
                                 let frame = IpcEvent::change(&event_sub_id, change.clone());
@@ -1859,19 +1861,17 @@ impl<W: Write + Send + 'static> IpcSession<W> {
                                     Ok(()) => {}
                                     Err(TrySendError::Full(_))
                                     | Err(TrySendError::Disconnected(_)) => {
-                                        if alive_cb.swap(false, Ordering::SeqCst) {
-                                            let mut dead = dead_subs_cb
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner());
-                                            dead.push(event_sub_id.clone());
-                                        }
+                                        *is_active = false;
+                                        let mut dead =
+                                            dead_subs_cb.lock().unwrap_or_else(|e| e.into_inner());
+                                        dead.push(event_sub_id.clone());
                                     }
                                 }
                             },
                             opts,
                         );
                         self.subscriptions
-                            .insert(sub_id.clone(), SubscriptionEntry { guard, alive });
+                            .insert(sub_id.clone(), SubscriptionEntry { guard, active });
                         IpcResponse::ok(req.id.clone(), json!({ "subscriptionId": sub_id }))
                     }
                     Err(err) => IpcResponse::err(
@@ -1893,6 +1893,9 @@ impl<W: Write + Send + 'static> IpcSession<W> {
                 Ok(params) => {
                     if let Some(removed) = self.subscriptions.remove(&params.subscription_id) {
                         drop(removed.guard);
+                        // Synchronize closure with any in-flight listener callback BEFORE
+                        // inserting the flush barrier so no event can enqueue after the barrier.
+                        *removed.active.lock().unwrap_or_else(|e| e.into_inner()) = false;
                         // Drain queued event frames on the writer thread BEFORE writing the
                         // `unobserve` reply so clients can rely on `unobserve` as a barrier.
                         // Report `"drained": false` if the writer could not flush within budget.
