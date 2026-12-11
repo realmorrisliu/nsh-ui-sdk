@@ -769,7 +769,43 @@ impl AgentHistory {
                 }) else {
                     continue;
                 };
+                let pre_retry_by_ref: HashMap<&str, &crate::types::AgentComponent> =
+                    snap_now.iter().map(|c| (c.r#ref.as_str(), c)).collect();
                 let (retry_res, sync_touched) = run_single_undo_step(&step);
+                let mut retry_cascades: HashSet<(String, String)> = HashSet::new();
+                for ev in &retry_res.changes {
+                    retry_cascades.insert((ev.r#ref.clone(), ev.key.clone()));
+                }
+                for k_pair in sync_touched.keys() {
+                    retry_cascades.insert(k_pair.clone());
+                }
+                for k_pair in &retry_cascades {
+                    if let Some(comp_before) = pre_retry_by_ref.get(k_pair.0.as_str())
+                        && let Some(slot) = protected_conflicts
+                            .iter_mut()
+                            .find(|(r, k, _, _)| r == &k_pair.0 && k == &k_pair.1)
+                    {
+                        let live_before = comp_before
+                            .state
+                            .get(&k_pair.1)
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let changed_externally = match touched_by_undo_steps.get(k_pair) {
+                            None => live_before != slot.2,
+                            Some(last_undo_val) => live_before != *last_undo_val,
+                        };
+                        if changed_externally {
+                            slot.2 = live_before.clone();
+                            slot.3 = resolve_inverse_step(
+                                &self.registry,
+                                &k_pair.0,
+                                &k_pair.1,
+                                live_before,
+                                comp_before,
+                            );
+                        }
+                    }
+                }
                 let after_retry = snapshot_all_live_values();
                 touched_by_undo_steps.insert(
                     (ref_id.clone(), key.clone()),

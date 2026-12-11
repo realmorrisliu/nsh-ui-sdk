@@ -3248,13 +3248,24 @@ impl AgentRegistry {
                     return false;
                 };
 
-                let before_change = {
-                    let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let (before_change, before_ext_change, my_invoke_gen) = {
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.next_invoke_gen += 1;
+                    let inv_gen = inner.next_invoke_gen;
                     inner
+                        .invocation_gen_by_id
+                        .insert(revealer.id.clone(), inv_gen);
+                    let change = inner
                         .last_change_by_id
                         .get(&revealer.id)
                         .copied()
-                        .unwrap_or(0)
+                        .unwrap_or(0);
+                    let ext = inner
+                        .last_external_change_by_id
+                        .get(&revealer.id)
+                        .copied()
+                        .unwrap_or(0);
+                    (change, ext, inv_gen)
                 };
                 let ctx = ActionContext {
                     registry: self.clone(),
@@ -3284,14 +3295,29 @@ impl AgentRegistry {
                 }
                 // Re-scrub reveal-phase captured events after settle in case settle masked a control.
                 self.scrub_captured_secret_events(&rev_secret_refs_before, reveal_change_start);
-                let revealer_still_mounted = {
+                let (revealer_still_mounted, after_ext_change, cur_invoke_gen) = {
                     let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    inner
+                    let mounted = inner
                         .entries_by_id
                         .get(&revealer.id)
-                        .is_some_and(|e| e.token == revealer.token)
+                        .is_some_and(|e| e.token == revealer.token);
+                    let ext = inner
+                        .last_external_change_by_id
+                        .get(&revealer.id)
+                        .copied()
+                        .unwrap_or(0);
+                    let inv_gen = inner
+                        .invocation_gen_by_id
+                        .get(&revealer.id)
+                        .copied()
+                        .unwrap_or(0);
+                    (mounted, ext, inv_gen)
                 };
-                if revealer_still_mounted && !is_hidden(&revealer) {
+                if revealer_still_mounted
+                    && !is_hidden(&revealer)
+                    && cur_invoke_gen == my_invoke_gen
+                    && after_ext_change == before_ext_change
+                {
                     let rev_was_secret = is_secret(&revealer, &current_state);
                     let _cap = CaptureScopeGuard::enter(self.instance_id());
                     self.emit_auto_observe_diff(

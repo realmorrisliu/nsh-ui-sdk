@@ -77,6 +77,20 @@ unsafe extern "C" {
         target_os = "dragonfly"
     ))]
     fn getpeereid(fildes: std::ffi::c_int, euid: *mut u32, egid: *mut u32) -> std::ffi::c_int;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    fn setsockopt(
+        socket: std::ffi::c_int,
+        level: std::ffi::c_int,
+        option_name: std::ffi::c_int,
+        option_value: *const std::ffi::c_void,
+        option_len: u32,
+    ) -> std::ffi::c_int;
 }
 
 struct OwnedRawFd(RawFd);
@@ -242,6 +256,34 @@ fn connect_unix_nonblocking_until(path: &Path, deadline: Instant) -> io::Result<
     let fd = OwnedRawFd(raw_fd);
     if unsafe { fcntl(fd.0, F_SETFD, FD_CLOEXEC) } < 0 {
         return Err(io::Error::last_os_error());
+    }
+    // Match `std::os::unix::net::UnixStream::connect`: suppress SIGPIPE on platforms that
+    // use `SO_NOSIGPIPE` instead of per-send `MSG_NOSIGNAL` so closed peers yield `BrokenPipe`.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        const SO_NOSIGPIPE: std::ffi::c_int = 0x1022;
+        #[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "dragonfly"))]
+        const SO_NOSIGPIPE: std::ffi::c_int = 0x0800;
+        let yes: std::ffi::c_int = 1;
+        if unsafe {
+            setsockopt(
+                fd.0,
+                SOL_SOCKET,
+                SO_NOSIGPIPE,
+                (&yes as *const std::ffi::c_int).cast(),
+                std::mem::size_of::<std::ffi::c_int>() as u32,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
     }
 
     let orig_flags = unsafe { fcntl(fd.0, F_GETFL, 0) };
