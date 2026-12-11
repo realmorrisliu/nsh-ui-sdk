@@ -3242,7 +3242,7 @@ impl AgentRegistry {
                 });
 
             let available = list_actions(&revealer);
-            let Some(resolved) = resolve_action_synonym(
+            let Some(mut resolved) = resolve_action_synonym(
                 reveal_action,
                 std::slice::from_ref(&link.value),
                 &available,
@@ -3250,6 +3250,24 @@ impl AgentRegistry {
             ) else {
                 return false;
             };
+            let rev_items = read_items(&revealer);
+            if validate_closed_item(
+                revealer.closed,
+                rev_items.as_deref(),
+                &resolved.action,
+                &resolved.args,
+            )
+            .is_some()
+            {
+                return false;
+            }
+            if revealer.closed
+                && matches!(resolved.action.as_str(), "setValue" | "select")
+                && let Some(canonical) =
+                    resolve_closed_item_value(rev_items.as_deref(), resolved.args.first())
+            {
+                resolved.args[0] = Value::String(canonical);
+            }
 
             let state_key = match resolved.action.as_str() {
                 "setOpen" => Some("open"),
@@ -3308,7 +3326,7 @@ impl AgentRegistry {
                         return false;
                     }
                     let fresh_actions = list_actions(&revealer);
-                    let Some(fresh_resolved) = resolve_action_synonym(
+                    let Some(mut fresh_resolved) = resolve_action_synonym(
                         reveal_action,
                         std::slice::from_ref(&link.value),
                         &fresh_actions,
@@ -3316,6 +3334,26 @@ impl AgentRegistry {
                     ) else {
                         return false;
                     };
+                    let fresh_items = read_items(&revealer);
+                    if validate_closed_item(
+                        revealer.closed,
+                        fresh_items.as_deref(),
+                        &fresh_resolved.action,
+                        &fresh_resolved.args,
+                    )
+                    .is_some()
+                    {
+                        return false;
+                    }
+                    if revealer.closed
+                        && matches!(fresh_resolved.action.as_str(), "setValue" | "select")
+                        && let Some(canonical) = resolve_closed_item_value(
+                            fresh_items.as_deref(),
+                            fresh_resolved.args.first(),
+                        )
+                    {
+                        fresh_resolved.args[0] = Value::String(canonical);
+                    }
                     if fresh_resolved.action != resolved.action
                         || fresh_resolved.args != resolved.args
                     {

@@ -754,9 +754,13 @@ impl AgentHistory {
                         if !touched.contains_key(&(ref_id.clone(), key.clone())) {
                             return None;
                         }
-                        // A control legitimately unmounted by undo (e.g. closing a dialog
-                        // unmounts its children) is absent, not clobbered.
+                        // A control legitimately unmounted or retained `offPage` by undo
+                        // (e.g. closing a dialog retains its children off-page) must not
+                        // trigger repair, which would auto-reveal and reopen the dialog.
                         let comp = after_by_ref.get(ref_id.as_str())?;
+                        if comp.off_page == Some(true) {
+                            return None;
+                        }
                         let current = comp.state.get(key).cloned().unwrap_or(Value::Null);
                         if &current != preserved_val {
                             Some(idx)
@@ -933,7 +937,10 @@ impl AgentHistory {
                     limit: Some(0),
                     ..Default::default()
                 });
-                let Some(comp_now) = live_snap.iter().find(|c| c.r#ref == ref_id) else {
+                let Some(comp_now) = live_snap
+                    .iter()
+                    .find(|c| c.r#ref == ref_id && c.off_page != Some(true))
+                else {
                     continue;
                 };
                 let current_val = comp_now.state.get(&key).cloned().unwrap_or(Value::Null);

@@ -1201,18 +1201,24 @@ impl McpBridge {
                 Ok(Some((true, _))) => {
                     let unsub_id = next_req_id();
                     unobserve_within_budget(&mut wait_client, unsub_id, deadline);
-                    return Ok(json!({
-                        "matched": true,
-                        "alreadySatisfied": true,
-                        "changes": []
-                    }));
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("matched".to_string(), json!(true));
+                    obj.insert("alreadySatisfied".to_string(), json!(true));
+                    obj.insert("changes".to_string(), json!([]));
+                    if wait_client.take_dropped_events_flag() {
+                        obj.insert("changesTruncated".to_string(), json!(true));
+                    }
+                    return Ok(Value::Object(obj));
                 }
                 Ok(None) => {
-                    return Ok(json!({
-                        "matched": false,
-                        "timedOut": true,
-                        "changes": []
-                    }));
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("matched".to_string(), json!(false));
+                    obj.insert("timedOut".to_string(), json!(true));
+                    obj.insert("changes".to_string(), json!([]));
+                    if wait_client.take_dropped_events_flag() {
+                        obj.insert("changesTruncated".to_string(), json!(true));
+                    }
+                    return Ok(Value::Object(obj));
                 }
                 Ok(Some((false, Some(canon)))) if !target_is_literal_ref => {
                     resolved_runtime_ref = Some(canon);

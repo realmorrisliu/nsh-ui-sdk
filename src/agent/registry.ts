@@ -801,19 +801,38 @@ function dispatchObservedChange(change: ObservedChange) {
     }
   }
   // Capture an independent snapshot into any active batch collector BEFORE invoking
-  // public observers so observer mutations cannot alter `actBatch().changes`.
+  // public observers so observer mutations cannot alter `actBatch().changes`, while
+  // isolating snapshot failures from action execution and preserving observer delivery.
   if (activeBatchCollector) {
+    let clonedVal: unknown;
+    let clonedPrev: unknown;
+    try {
+      clonedVal = cloneStateValue(change.value);
+    } catch {
+      clonedVal = change.value;
+    }
+    try {
+      clonedPrev = cloneStateValue(change.previous);
+    } catch {
+      clonedPrev = change.previous;
+    }
     activeBatchCollector.push({
+      ...change,
+      value: clonedVal,
+      previous: clonedPrev,
+    });
+  }
+  if (observeSubscriptions.size === 0) return;
+  let snapshotChange: ObservedChange;
+  try {
+    snapshotChange = {
       ...change,
       value: cloneStateValue(change.value),
       previous: cloneStateValue(change.previous),
-    });
+    };
+  } catch {
+    snapshotChange = change;
   }
-  const snapshotChange: ObservedChange = {
-    ...change,
-    value: cloneStateValue(change.value),
-    previous: cloneStateValue(change.previous),
-  };
   for (const sub of [...observeSubscriptions]) {
     const opts = sub.options;
     if (opts) {
@@ -1542,13 +1561,18 @@ function cloneStateValue(
   }
   const out: Record<string, unknown> = {};
   seen.set(value, out);
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    Object.defineProperty(out, k, {
-      value: cloneStateValue(v, seen),
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
+  for (const k of Object.keys(value as Record<string, unknown>)) {
+    try {
+      const v = (value as Record<string, unknown>)[k];
+      Object.defineProperty(out, k, {
+        value: cloneStateValue(v, seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } catch {
+      // Skip properties with throwing getters instead of aborting dispatch or action batches.
+    }
   }
   return out;
 }
@@ -1968,6 +1992,24 @@ async function expandRevealChain(
     if (!resolved) {
       return false;
     }
+    const revClosed = Boolean(
+      revealer.external?.closed ?? revealer.instance?.agent?.closed
+    );
+    const revItems = readItems(revealer);
+    if (
+      validateClosedItem(revClosed, revItems, resolved.action, resolved.args)
+    ) {
+      return false;
+    }
+    if (
+      revClosed &&
+      (resolved.action === "setValue" || resolved.action === "select")
+    ) {
+      const canonical = resolveClosedItemValue(revItems, resolved.args[0]);
+      if (canonical !== undefined) {
+        resolved = { action: resolved.action, args: [canonical, ...resolved.args.slice(1)] };
+      }
+    }
 
     const stateKey =
       resolved.action === "setOpen"
@@ -2015,14 +2057,43 @@ async function expandRevealChain(
         }
         const freshActions = listActions(revealer);
         const freshState = readRawState(revealer);
-        const freshResolved = resolveActionSynonym(
+        let freshResolved = resolveActionSynonym(
           revealAction,
           [link.value],
           freshActions,
           freshState
         );
+        if (!freshResolved) {
+          return false;
+        }
+        const freshItems = readItems(revealer);
         if (
-          !freshResolved ||
+          validateClosedItem(
+            revClosed,
+            freshItems,
+            freshResolved.action,
+            freshResolved.args
+          )
+        ) {
+          return false;
+        }
+        if (
+          revClosed &&
+          (freshResolved.action === "setValue" ||
+            freshResolved.action === "select")
+        ) {
+          const canonical = resolveClosedItemValue(
+            freshItems,
+            freshResolved.args[0]
+          );
+          if (canonical !== undefined) {
+            freshResolved = {
+              action: freshResolved.action,
+              args: [canonical, ...freshResolved.args.slice(1)],
+            };
+          }
+        }
+        if (
           freshResolved.action !== resolved.action ||
           !deepSameValue(freshResolved.args, resolved.args)
         ) {
