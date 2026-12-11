@@ -134,7 +134,6 @@ impl ListPartsConfig {
 #[derive(Clone)]
 pub struct ListParts {
     id: String,
-    custom_test_id: Option<String>,
     handle: Option<AgentControlHandle>,
     roving: RovingFocus,
     orientation: RovingOrientation,
@@ -151,15 +150,13 @@ impl ListParts {
 
     /// Overrides the shared `test_id` used by [`Self::bind_list_with_test_id`]
     /// (defaults to [`Self::id`]).
-    pub fn with_test_id(mut self, test_id: impl Into<String>) -> Self {
-        let tid = test_id.into();
-        let trimmed = tid.trim();
-        self.custom_test_id = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    pub fn with_test_id(self, test_id: impl Into<String>) -> Self {
+        set_custom_test_id(&self.test_id_bindings, &test_id.into());
         self
     }
 
-    fn effective_test_id(&self) -> &str {
-        self.custom_test_id.as_deref().unwrap_or(self.id.trim())
+    fn effective_test_id(&self) -> String {
+        effective_test_id_for(&self.test_id_bindings, &self.id)
     }
 
     pub fn handle(&self) -> Option<&AgentControlHandle> {
@@ -207,10 +204,10 @@ impl ListParts {
     /// Attaches list ARIA role, shared `test_id` (defaulting to [`Self::id`]), and orientation to an interactive list container.
     pub fn bind_list_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
         let tid = self.effective_test_id();
-        let test_id_guard = TestIdBindingGuard::acquire(&self.test_id_bindings, tid);
+        let test_id_guard = TestIdBindingGuard::acquire(&self.test_id_bindings, &tid);
         let axis = axis_for_orientation(self.orientation);
         view.role(AccessibilityRole::List)
-            .test_id(tid)
+            .test_id(&tid)
             .accessibility_orientation(move || {
                 test_id_guard.mark_mounted();
                 axis
@@ -360,7 +357,6 @@ pub fn use_list_parts(config: ListPartsConfig) -> ListParts {
 
     let parts = ListParts {
         id: part_id.clone(),
-        custom_test_id: None,
         handle,
         roving,
         orientation: config.roving_options.orientation,

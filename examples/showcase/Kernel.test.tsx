@@ -2039,4 +2039,48 @@ test("combobox updates highlighted on filter and resets query on close", () => {
   unbindUs();
   unbindAp();
   combo.destroy();
+
+  // Reentrant `syncOptions()` from `store.subscribe(...)` must deliver pending/error
+  // status changes strictly in FIFO chronological order (matching live snapshot state).
+  const agent = createAgent();
+  const sf = searchField.create({
+    id: "sf-reenter-sync",
+    value: "a",
+    pending: false,
+    accessibilityLabel: "Reentrant Sync Field",
+  });
+  const pendingEvents: Array<{ prev: unknown; next: unknown }> = [];
+  const unsubObs = agent.subscribe(
+    (ev) => {
+      if (ev.id === "sf-reenter-sync" && ev.key === "pending") {
+        pendingEvents.push({ prev: ev.previous, next: ev.value });
+      }
+    },
+    { component: "search-field" }
+  );
+  let reentered = false;
+  const unsubStore = sf.store.subscribe(() => {
+    if (!reentered && sf.store.get().value === "b") {
+      reentered = true;
+      sf.syncOptions({
+        value: "b",
+        pending: false,
+        accessibilityLabel: "Reentrant Sync Field",
+      });
+    }
+  });
+  sf.syncOptions({
+    value: "b",
+    pending: true,
+    accessibilityLabel: "Reentrant Sync Field",
+  });
+  expect(pendingEvents).toEqual([
+    { prev: false, next: true },
+    { prev: true, next: false },
+  ]);
+  const snap = agent.snapshot().find((c) => c.id === "sf-reenter-sync");
+  expect(snap?.pending).toBe(undefined);
+  unsubStore();
+  unsubObs();
+  sf.destroy();
 });

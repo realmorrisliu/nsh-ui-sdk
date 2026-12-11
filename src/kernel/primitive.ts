@@ -415,16 +415,14 @@ export function definePrimitive<
 
           options = next;
           const synced = definition.sync?.(next);
-          if (synced) {
-            store.set(synced);
-          }
 
-          // Compare effective `pending` / `error` with the exact same store-over-options
-          // precedence used by `serializeEntry` so subscribers never see phantom transitions
-          // or miss store-backed transitions produced by `definition.sync`.
-          // Enqueue both transitions BEFORE invoking subscribers so reentrant `syncOptions()`
-          // calls triggered inside a listener drain strictly in FIFO chronological order.
-          const nextStore = store.get() as Record<string, unknown>;
+          // Compute effective `pending` / `error` from the post-sync state and enqueue
+          // status + option notifications BEFORE calling `store.set(synced)` (while
+          // holding the drain guard) so reentrant `syncOptions()` calls triggered from
+          // `store.subscribe(...)` or status listeners always drain strictly FIFO.
+          const nextStore = synced
+            ? ({ ...prevStore, ...synced } as Record<string, unknown>)
+            : prevStore;
           const syncSource = resolveSource("sync", "programmatic");
           const nextPending = effectivePending(nextStore, currOpts);
           if (prevPending !== nextPending) {
@@ -458,6 +456,9 @@ export function definePrimitive<
           if (!drainingSyncEvents) {
             drainingSyncEvents = true;
             try {
+              if (synced) {
+                store.set(synced);
+              }
               while (pendingSyncEvents.length > 0) {
                 const emit = pendingSyncEvents.shift()!;
                 emit();
@@ -465,6 +466,8 @@ export function definePrimitive<
             } finally {
               drainingSyncEvents = false;
             }
+          } else if (synced) {
+            store.set(synced);
           }
         },
         part<S extends SlotKey>(

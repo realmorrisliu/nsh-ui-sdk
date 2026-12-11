@@ -142,7 +142,6 @@ impl StatusPartsConfig {
 #[derive(Clone)]
 pub struct StatusParts {
     id: String,
-    custom_test_id: Option<String>,
     label: String,
     handle: Option<AgentControlHandle>,
     disabled_fn: Option<BoolPredicate>,
@@ -156,15 +155,13 @@ impl StatusParts {
 
     /// Overrides the shared `test_id` used by [`Self::bind_status_with_test_id`]
     /// (defaults to [`Self::id`]).
-    pub fn with_test_id(mut self, test_id: impl Into<String>) -> Self {
-        let tid = test_id.into();
-        let trimmed = tid.trim();
-        self.custom_test_id = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    pub fn with_test_id(self, test_id: impl Into<String>) -> Self {
+        set_custom_test_id(&self.test_id_bindings, &test_id.into());
         self
     }
 
-    fn effective_test_id(&self) -> &str {
-        self.custom_test_id.as_deref().unwrap_or(self.id.trim())
+    fn effective_test_id(&self) -> String {
+        effective_test_id_for(&self.test_id_bindings, &self.id)
     }
 
     pub fn handle(&self) -> Option<&AgentControlHandle> {
@@ -199,8 +196,8 @@ impl StatusParts {
     /// Attaches `Summary` ARIA role, label, shared `test_id` (defaulting to [`Self::id`]), and disabled state onto an interactive summary container view.
     pub fn bind_status_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
         let tid = self.effective_test_id();
-        let guard = TestIdBindingGuard::acquire(&self.test_id_bindings, tid);
-        self.bind_status_inner(view, Some(guard)).test_id(tid)
+        let guard = TestIdBindingGuard::acquire(&self.test_id_bindings, &tid);
+        self.bind_status_inner(view, Some(guard)).test_id(&tid)
     }
 }
 
@@ -254,7 +251,6 @@ pub fn use_status_parts(config: StatusPartsConfig) -> StatusParts {
 
     let parts = StatusParts {
         id: part_id.clone(),
-        custom_test_id: None,
         label,
         handle,
         disabled_fn: disabled_ui,

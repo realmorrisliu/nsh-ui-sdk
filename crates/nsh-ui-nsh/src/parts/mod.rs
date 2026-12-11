@@ -313,10 +313,31 @@ pub(super) fn lazy_element_ref(slot: &Arc<Mutex<Option<ElementRef>>>) -> Element
 
 static NEXT_TEST_ID_BINDING_TOKEN: AtomicU64 = AtomicU64::new(1);
 
-pub(super) type TestIdBindingSlot = Arc<Mutex<Vec<(u64, String)>>>;
+#[derive(Default)]
+pub(super) struct TestIdBindingState {
+    custom_test_id: Option<String>,
+    mounted: Vec<(u64, String)>,
+}
+
+pub(super) type TestIdBindingSlot = Arc<Mutex<TestIdBindingState>>;
 
 pub(super) fn new_test_id_slot() -> TestIdBindingSlot {
-    Arc::new(Mutex::new(Vec::new()))
+    Arc::new(Mutex::new(TestIdBindingState::default()))
+}
+
+pub(super) fn set_custom_test_id(slot: &TestIdBindingSlot, test_id: &str) {
+    let trimmed = test_id.trim();
+    slot.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .custom_test_id = (!trimmed.is_empty()).then(|| trimmed.to_string());
+}
+
+pub(super) fn effective_test_id_for(slot: &TestIdBindingSlot, fallback_id: &str) -> String {
+    slot.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .custom_test_id
+        .clone()
+        .unwrap_or_else(|| fallback_id.trim().to_string())
 }
 
 /// Ref-counted RAII guard held inside a bound native element's reactive attribute closure
@@ -346,6 +367,7 @@ impl TestIdBindingGuard {
             self.slot
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .mounted
                 .push((self.token, self.test_id.clone()));
         }
     }
@@ -357,6 +379,7 @@ impl Drop for TestIdBindingGuard {
             self.slot
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .mounted
                 .retain(|(t, _)| *t != self.token);
         }
     }
@@ -369,6 +392,7 @@ pub(super) fn test_id_provider(
     move || {
         slot.lock()
             .unwrap_or_else(|e| e.into_inner())
+            .mounted
             .last()
             .map(|(_, id)| id.clone())
     }

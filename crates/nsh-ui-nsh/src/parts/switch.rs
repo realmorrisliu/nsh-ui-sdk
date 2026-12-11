@@ -123,7 +123,6 @@ impl SwitchPartsConfig {
 #[derive(Clone)]
 pub struct SwitchParts {
     id: String,
-    custom_test_id: Option<String>,
     handle: Option<AgentControlHandle>,
     label: String,
     get: BoolGetter,
@@ -140,15 +139,13 @@ impl SwitchParts {
 
     /// Overrides the shared `test_id` used by [`Self::bind_with_test_id`]
     /// (defaults to [`Self::id`]).
-    pub fn with_test_id(mut self, test_id: impl Into<String>) -> Self {
-        let tid = test_id.into();
-        let trimmed = tid.trim();
-        self.custom_test_id = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    pub fn with_test_id(self, test_id: impl Into<String>) -> Self {
+        set_custom_test_id(&self.test_id_bindings, &test_id.into());
         self
     }
 
-    fn effective_test_id(&self) -> &str {
-        self.custom_test_id.as_deref().unwrap_or(self.id.trim())
+    fn effective_test_id(&self) -> String {
+        effective_test_id_for(&self.test_id_bindings, &self.id)
     }
 
     pub fn handle(&self) -> Option<&AgentControlHandle> {
@@ -223,8 +220,8 @@ impl SwitchParts {
     /// to both the native element and the semantic snapshot for the element's mounted lifetime.
     pub fn bind_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
         let tid = self.effective_test_id();
-        let guard = TestIdBindingGuard::acquire(&self.test_id_bindings, tid);
-        self.bind_inner(view, Some(guard)).test_id(tid)
+        let guard = TestIdBindingGuard::acquire(&self.test_id_bindings, &tid);
+        self.bind_inner(view, Some(guard)).test_id(&tid)
     }
 }
 
@@ -297,7 +294,6 @@ pub fn use_switch_parts(config: SwitchPartsConfig) -> SwitchParts {
 
     let parts = SwitchParts {
         id: part_id.clone(),
-        custom_test_id: None,
         handle,
         label,
         get: get_ui,

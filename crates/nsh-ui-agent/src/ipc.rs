@@ -816,18 +816,8 @@ fn discover_sockets_in_bounded(
     };
     let mut found = Vec::new();
     let mut complete = true;
+    let mut candidate_paths: Vec<(bool, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
-        let now = Instant::now();
-        let deadline = match overall_deadline {
-            Some(dl) => {
-                if now >= dl {
-                    complete = false;
-                    break;
-                }
-                (now + per_probe_timeout).min(dl)
-            }
-            None => now + per_probe_timeout,
-        };
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("sock") {
             continue;
@@ -838,20 +828,54 @@ fn discover_sockets_in_bounded(
         if !meta.file_type().is_socket() || meta.uid() != current_euid() {
             continue;
         }
+        let is_nsh_candidate = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("nsh-agent-"));
+        candidate_paths.push((is_nsh_candidate, path));
+    }
+    // Probe `nsh-agent-*.sock` candidates BEFORE unrelated `.sock` files in shared runtime
+    // directories (like `XDG_RUNTIME_DIR`) so non-NSH sockets cannot starve NSH discovery.
+    candidate_paths.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    for (is_nsh_candidate, path) in candidate_paths {
+        let now = Instant::now();
+        let per_probe_cap = if is_nsh_candidate {
+            per_probe_timeout
+        } else {
+            per_probe_timeout.min(Duration::from_millis(50))
+        };
+        let deadline = match overall_deadline {
+            Some(dl) => {
+                if now >= dl {
+                    if is_nsh_candidate {
+                        complete = false;
+                    }
+                    break;
+                }
+                (now + per_probe_cap).min(dl)
+            }
+            None => now + per_probe_cap,
+        };
         let req = IpcRequest::new(IpcId::Number(1), "ping", json!({}));
         let mut client = match IpcClient::connect_until(&path, deadline) {
             Ok(c) => c,
             Err(err) => {
-                // Any timed-out probe leaves that socket unresolved (it may be a slow
-                // instance of the same app), so mark the scan inconclusive for uniqueness.
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) {
+                // Only treat timed-out `nsh-agent-*.sock` probes as inconclusive for
+                // uniqueness so unrelated non-NSH sockets in `XDG_RUNTIME_DIR` cannot block
+                // discovery of a healthy NSH app.
+                if is_nsh_candidate
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    )
+                {
                     complete = false;
                 }
                 if overall_deadline.is_some_and(|dl| Instant::now() >= dl) {
-                    complete = false;
+                    if is_nsh_candidate {
+                        complete = false;
+                    }
                     break;
                 }
                 continue;
@@ -860,14 +884,18 @@ fn discover_sockets_in_bounded(
         let resp = match client.send_until(&req, deadline) {
             Ok(r) => r,
             Err(err) => {
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) {
+                if is_nsh_candidate
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    )
+                {
                     complete = false;
                 }
                 if overall_deadline.is_some_and(|dl| Instant::now() >= dl) {
-                    complete = false;
+                    if is_nsh_candidate {
+                        complete = false;
+                    }
                     break;
                 }
                 continue;
