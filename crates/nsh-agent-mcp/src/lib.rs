@@ -1055,13 +1055,10 @@ impl McpBridge {
                             }
                         }
                     } else if matches_target {
-                        // For named selectors that were unresolved or may have remounted under
-                        // a new ref, verify canonical resolution before accepting the match.
-                        let needs_re_resolve = !target_is_literal_ref
-                            && (resolved_runtime_ref.is_none()
-                                || resolved_runtime_ref.as_deref()
-                                    != Some(change_data.r#ref.as_str()));
-                        if needs_re_resolve && let Some(raw_target) = target_ref.as_deref() {
+                        // For named selectors, always re-verify canonical resolution before
+                        // accepting an event so newly mounted duplicate labels are caught as
+                        // ambiguous and remounted targets re-bind cleanly.
+                        if !target_is_literal_ref && let Some(raw_target) = target_ref.as_deref() {
                             let resolve_id = next_req_id();
                             match wait_client.send_until(
                                 &IpcRequest::new(

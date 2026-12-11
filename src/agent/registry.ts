@@ -1475,6 +1475,38 @@ function scrubTsxBatchSecrets(
   }
 }
 
+function deepSameValue(a: unknown, b: unknown, depth = 0): boolean {
+  if (sameValue(a, b)) return true;
+  if (depth >= 16) return false;
+  if (
+    a === null ||
+    b === null ||
+    typeof a !== "object" ||
+    typeof b !== "object"
+  ) {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i++) {
+      if (!deepSameValue(a[i], b[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const aRec = a as Record<string, unknown>;
+  const bRec = b as Record<string, unknown>;
+  const aKeys = Object.keys(aRec);
+  const bKeys = Object.keys(bRec);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(bRec, k)) return false;
+    if (!deepSameValue(aRec[k], bRec[k], depth + 1)) return false;
+  }
+  return true;
+}
+
 function finalizeTsxInvokeChanges(
   beforeVisibleStates: Map<string, VisibleInvokeSnapshot>,
   invokeChangeStart: number,
@@ -1531,7 +1563,7 @@ function finalizeTsxInvokeChanges(
         }
       }
       if (lastReported) {
-        if (sameValue(lastReported.value, nextVal)) continue;
+        if (deepSameValue(lastReported.value, nextVal)) continue;
         entryMutated = true;
         batchChanges.push({
           ref,
@@ -1552,7 +1584,7 @@ function finalizeTsxInvokeChanges(
       } else {
         const rawChangedForSecret =
           secretEvent &&
-          !sameValue(
+          !deepSameValue(
             key in before.raw && before.raw[key] !== undefined
               ? before.raw[key]
               : null,
@@ -1560,7 +1592,7 @@ function finalizeTsxInvokeChanges(
               ? after.raw[key]
               : null
           );
-        if (sameValue(serPrev, serNext) && !rawChangedForSecret) continue;
+        if (deepSameValue(serPrev, serNext) && !rawChangedForSecret) continue;
         entryMutated = true;
         const prevVal = secretEvent ? REDACTED : serPrev;
         batchChanges.push({
@@ -2653,7 +2685,7 @@ export function createAgentRegistryApi(): Agent {
               }
             }
             if (lastReported) {
-              if (sameValue(lastReported.value, nextVal)) {
+              if (deepSameValue(lastReported.value, nextVal)) {
                 continue;
               }
               batchChanges.push({
@@ -2675,7 +2707,7 @@ export function createAgentRegistryApi(): Agent {
             } else {
               const rawChangedForSecret =
                 secretEvent &&
-                !sameValue(
+                !deepSameValue(
                   key in beforeTarget.raw && beforeTarget.raw[key] !== undefined
                     ? beforeTarget.raw[key]
                     : null,
@@ -2683,7 +2715,7 @@ export function createAgentRegistryApi(): Agent {
                     ? afterRaw[key]
                     : null
                 );
-              if (sameValue(serPrev, serNext) && !rawChangedForSecret) {
+              if (deepSameValue(serPrev, serNext) && !rawChangedForSecret) {
                 continue;
               }
               const prevVal = secretEvent ? REDACTED : serPrev;

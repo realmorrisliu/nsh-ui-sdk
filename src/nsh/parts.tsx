@@ -573,29 +573,38 @@ function createSlotRenderer<
     };
 
     const renderElement = (): JSX.Element => {
-      const rootOpts = instance.options() as Record<string, unknown>;
-      const rootTestId =
-        typeof rootOpts.testID === "string" && rootOpts.testID.trim()
-          ? rootOpts.testID.trim()
-          : undefined;
-      const explicitRestTestId = (rest as { testID?: string }).testID;
-      const derivedTestId =
-        explicitRestTestId ??
-        (rootTestId &&
-        (typeof own.value === "string" || typeof own.value === "number")
-          ? slotName === "tab" || slotName === "item" || slotName === "option"
-            ? `${rootTestId}.${own.value}`
-            : slotName === "panel"
-              ? `${rootTestId}.panel.${own.value}`
-              : undefined
-          : undefined);
+      const derivedTestId = (): string | undefined => {
+        const explicitRestTestId = (rest as { testID?: string }).testID;
+        if (explicitRestTestId !== undefined) return explicitRestTestId;
+        const rootOpts = instance.options() as Record<string, unknown>;
+        const rootTestId =
+          typeof rootOpts.testID === "string" && rootOpts.testID.trim()
+            ? rootOpts.testID.trim()
+            : undefined;
+        if (
+          rootTestId &&
+          (typeof own.value === "string" || typeof own.value === "number")
+        ) {
+          if (
+            slotName === "tab" ||
+            slotName === "item" ||
+            slotName === "option"
+          ) {
+            return `${rootTestId}.${own.value}`;
+          }
+          if (slotName === "panel") {
+            return `${rootTestId}.panel.${own.value}`;
+          }
+        }
+        return undefined;
+      };
 
       if (target === "input") {
         const inputRest = rest as Omit<InputProps, "children">;
         return (
           <Input
             {...inputRest}
-            testID={derivedTestId}
+            testID={derivedTestId()}
             ref={handleRef}
             role={own.role ?? bindingSig().role}
             accessibilityLabel={
@@ -662,7 +671,7 @@ function createSlotRenderer<
         return (
           <Overlay
             {...overlayRest}
-            testID={derivedTestId}
+            testID={derivedTestId()}
             ref={handleRef}
             anchor={own.anchor ?? bindingSig().anchor}
             placement={own.placement ?? bindingSig().placement}
@@ -745,7 +754,7 @@ function createSlotRenderer<
         return (
           <Scroll
             {...scrollRest}
-            testID={derivedTestId}
+            testID={derivedTestId()}
             ref={handleRef}
             horizontal={own.horizontal ?? bindingSig().horizontal}
             scrollable={own.scrollable ?? bindingSig().scrollable}
@@ -843,7 +852,7 @@ function createSlotRenderer<
         return (
           <CustomComponent
             {...rest}
-            testID={derivedTestId}
+            testID={derivedTestId()}
             ref={handleRef}
             role={own.role ?? bindingSig().role}
             accessibilityLabel={
@@ -958,7 +967,7 @@ function createSlotRenderer<
       return (
         <View
           {...viewRest}
-          testID={derivedTestId}
+          testID={derivedTestId()}
           ref={handleRef}
           selectable={own.selectable ?? bindingSig().selectable}
           role={own.role ?? bindingSig().role}

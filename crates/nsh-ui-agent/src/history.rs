@@ -428,11 +428,37 @@ impl AgentHistory {
             }
             let step_res = run_single_undo_step(step);
             let step_ok = step_res.ok;
+            let step_changes = step_res.changes;
             if let Some(first) = step_res.results.into_iter().next() {
                 results.push(first);
             }
-            expected_live = snapshot_all_live_values();
-            if step_ok && expected_live.get(&pair).unwrap_or(&Value::Null) == expected_prev {
+            // Advance `expected_live` ONLY for keys attributable to this inverse step
+            // (its own target + any sibling changes emitted by this step), never adopting
+            // unreported external edits made to later targets while this step settled.
+            let after_step = snapshot_all_live_values();
+            if let Some(v) = after_step.get(&pair) {
+                expected_live.insert(pair.clone(), v.clone());
+            } else {
+                expected_live.remove(&pair);
+            }
+            let ext_keys: HashSet<(String, String)> = external_edited_during_undo
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned()
+                .collect();
+            for ev in step_changes {
+                let ev_pair = (ev.r#ref, ev.key);
+                if ext_keys.contains(&ev_pair) {
+                    continue;
+                }
+                if let Some(v) = after_step.get(&ev_pair) {
+                    expected_live.insert(ev_pair, v.clone());
+                } else {
+                    expected_live.remove(&ev_pair);
+                }
+            }
+            if step_ok && after_step.get(&pair).unwrap_or(&Value::Null) == expected_prev {
                 restored_ok_indices.insert(idx);
             }
         }
