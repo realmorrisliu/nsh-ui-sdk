@@ -244,17 +244,19 @@ impl AgentHistory {
         };
 
         // For each (ref, key), record the earliest `previous` value, the final agent-written
-        // `value`, and whether any intervening non-agent edit broke the chain (`ch.previous != prior_val`).
-        let mut earliest_prev: Vec<(String, String, Value, Value, bool)> = Vec::new();
+        // `value`, whether any intervening non-agent edit broke the chain (`ch.previous != prior_val`),
+        // and the index of its LAST mutation so undo reverses in true last-mutation order.
+        let mut earliest_prev: Vec<(String, String, Value, Value, bool, usize)> = Vec::new();
         let mut index_by_pair: std::collections::HashMap<(String, String), usize> =
             std::collections::HashMap::new();
-        for ch in &batch.changes {
+        for (pos, ch) in batch.changes.iter().enumerate() {
             let pair = (ch.r#ref.clone(), ch.key.clone());
             if let Some(&idx) = index_by_pair.get(&pair) {
                 if ch.previous != earliest_prev[idx].3 {
                     earliest_prev[idx].4 = true;
                 }
                 earliest_prev[idx].3 = ch.value.clone();
+                earliest_prev[idx].5 = pos;
             } else {
                 let idx = earliest_prev.len();
                 index_by_pair.insert(pair, idx);
@@ -264,10 +266,11 @@ impl AgentHistory {
                     ch.previous.clone(),
                     ch.value.clone(),
                     false,
+                    pos,
                 ));
             }
         }
-        earliest_prev.reverse();
+        earliest_prev.sort_by_key(|a| std::cmp::Reverse(a.5));
 
         // Install the external-edit observer BEFORE taking the initial planning snapshot so
         // any user or independent programmatic edit arriving during planning, settle, or step
@@ -314,7 +317,7 @@ impl AgentHistory {
         let mut protected_conflicts: Vec<(String, String, Value, Option<AgentStep>)> = Vec::new();
         let mut skipped = 0usize;
         let mut conflicts = 0usize;
-        for (ref_id, key, prev, expected_current, broken_chain) in earliest_prev {
+        for (ref_id, key, prev, expected_current, broken_chain, _) in earliest_prev {
             let Some(comp) = live_by_ref.get(ref_id.as_str()) else {
                 if broken_chain {
                     conflicts += 1;

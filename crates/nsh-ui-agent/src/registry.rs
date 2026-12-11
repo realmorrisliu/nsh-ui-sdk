@@ -3791,17 +3791,27 @@ impl AgentRegistry {
             }
         }
         for (entry, mut change, from_invoke) in pending {
-            let still_same_reg = {
+            let (still_same_reg, reg_unmounted_secret) = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                inner
+                let same = inner
                     .entries_by_id
                     .get(&entry.id)
-                    .is_some_and(|e| e.token == entry.token)
+                    .is_some_and(|e| e.token == entry.token);
+                let unmounted_sec = inner
+                    .active_batch_unmounted_secret_refs
+                    .contains(&change.r#ref);
+                (same, unmounted_sec)
             };
             if from_invoke && (!still_same_reg || is_hidden(&entry)) {
                 continue;
             }
-            if secret_refs.contains(&change.r#ref) {
+            // Recheck secrecy right before delivering each event so an earlier synchronous
+            // observer that marks a control secret immediately redacts subsequent deliveries.
+            let now_secret = secret_refs.contains(&change.r#ref)
+                || reg_unmounted_secret
+                || (still_same_reg && is_secret(&entry, &read_raw_state(&entry)));
+            if now_secret {
+                secret_refs.insert(change.r#ref.clone());
                 change.value = Value::String(REDACTED.to_string());
                 change.previous = Value::String(REDACTED.to_string());
             }

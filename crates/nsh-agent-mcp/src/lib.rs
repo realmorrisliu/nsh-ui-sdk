@@ -3,12 +3,13 @@
 //! onto any live `nsh-agent/0.3` `0o600` Unix domain socket.
 
 use std::io::{self, BufRead, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use nsh_ui_agent::ipc::{
-    DiscoveredSocket, IpcClient, PingResult, default_socket_dir, default_socket_path,
-    discover_sockets_in, discover_sockets_in_until_checked,
+    DiscoveredSocket, IpcClient, PingResult, app_socket_prefix_in, default_socket_dir,
+    default_socket_path, discover_sockets_in, discover_sockets_in_until_checked,
 };
 use nsh_ui_agent::{IpcId, IpcRequest, PROTOCOL_VERSION, mcp_tool_definitions};
 use serde_json::{Value, json};
@@ -117,6 +118,11 @@ fn app_identity_matches(
             infer_app_from_socket_filename(socket_path).unwrap_or_else(|| stem.to_string());
         if inferred.eq_ignore_ascii_case(expected_app)
             || inferred.eq_ignore_ascii_case(&normalize_app_slug(expected_app))
+        {
+            return true;
+        }
+        if let Some(parent) = socket_path.parent()
+            && inferred.eq_ignore_ascii_case(&app_socket_prefix_in(parent, expected_app))
         {
             return true;
         }
@@ -486,7 +492,10 @@ where
 pub struct McpBridge {
     config: BridgeConfig,
     client: Option<IpcClient>,
-    connected_pid: Option<u32>,
+    /// `(pid, dev, ino)` of the active server socket so zero-byte `act` reconnects ONLY
+    /// retry against the exact same listening server instance (never a replaced registry
+    /// in the same process or a restarted PID).
+    connected_instance: Option<(u32, u64, u64)>,
     next_ipc_id: i64,
 }
 
@@ -495,12 +504,31 @@ impl McpBridge {
         Self {
             config,
             client: None,
-            connected_pid: None,
+            connected_instance: None,
             next_ipc_id: 1,
         }
     }
 
-    fn probe_server_pid(client: &mut IpcClient, deadline: Instant) -> io::Result<u32> {
+    fn socket_dev_ino(path: &Path) -> Option<(u64, u64)> {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .map(|m| (m.dev(), m.ino()))
+    }
+
+    fn probe_server_instance(
+        client: &mut IpcClient,
+        socket_path: &Path,
+        deadline: Instant,
+    ) -> io::Result<(u32, u64, u64)> {
+        let (dev, ino) = Self::socket_dev_ino(socket_path).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "Socket `{}` vanished before verification",
+                    socket_path.display()
+                ),
+            )
+        })?;
         let ping_req = IpcRequest::new(IpcId::Number(0), "ping", json!({}));
         let resp = client.send_until(&ping_req, deadline)?;
         if !resp.ok {
@@ -517,7 +545,7 @@ impl McpBridge {
                 format!("Incompatible IPC protocol `{}`", ping.protocol),
             ));
         }
-        Ok(ping.pid)
+        Ok((ping.pid, dev, ino))
     }
 
     /// Validates that a freshly connected IPC client matches `expected_app`:
@@ -840,8 +868,10 @@ impl McpBridge {
                     self.config.socket_path.display()
                 )
             })?;
-            if let Ok(pid) = Self::probe_server_pid(&mut client, deadline) {
-                self.connected_pid = Some(pid);
+            if let Ok(inst) =
+                Self::probe_server_instance(&mut client, &self.config.socket_path, deadline)
+            {
+                self.connected_instance = Some(inst);
             }
             self.client = Some(client);
         }
@@ -860,11 +890,12 @@ impl McpBridge {
             Err(first_err) if had_existing => {
                 // Drop stale socket handle.
                 self.client = None;
-                let prev_pid = self.connected_pid;
+                let prev_instance = self.connected_instance;
                 // Never replay an `act` mutation when any bytes were already written (the
                 // server may have executed it); only reconnect & send when 0 bytes left the
                 // client (e.g. idle server closed socket) AND the reconnected server is the
-                // exact same PID (so ephemeral refs like `c1` cannot target a restarted app).
+                // exact same `(pid, dev, ino)` listening socket instance (never a replaced
+                // registry in the same process or a restarted PID).
                 if method == "act" && !wrote_zero_bytes {
                     return Err(format!(
                         "Lost IPC connection during in-flight `act` ({first_err}); refusing to replay mutation automatically — inspect state via `nsh_snapshot` before retrying"
@@ -877,21 +908,26 @@ impl McpBridge {
                     )
                 })?;
                 if method == "act" {
-                    let fresh_pid = Self::probe_server_pid(&mut fresh, deadline).map_err(|err| {
-                        format!(
-                            "Lost IPC connection before sending `act` ({first_err}) and failed to verify reconnected server PID: {err}"
-                        )
-                    })?;
-                    if prev_pid.is_some_and(|p| p != fresh_pid) {
-                        self.connected_pid = Some(fresh_pid);
+                    let fresh_instance =
+                        Self::probe_server_instance(&mut fresh, &self.config.socket_path, deadline)
+                            .map_err(|err| {
+                                format!(
+                                    "Lost IPC connection before sending `act` ({first_err}) and failed to verify reconnected server instance: {err}"
+                                )
+                            })?;
+                    if prev_instance != Some(fresh_instance) {
+                        self.connected_instance = Some(fresh_instance);
                         self.client = Some(fresh);
                         return Err(format!(
-                            "App restarted with new PID ({fresh_pid}) before `act` was sent; refusing to send stale refs — inspect state via `nsh_snapshot` first"
+                            "App or registry instance changed (pid={}) before `act` was sent; refusing to send stale refs — inspect state via `nsh_snapshot` first",
+                            fresh_instance.0
                         ));
                     }
-                    self.connected_pid = Some(fresh_pid);
-                } else if let Ok(pid) = Self::probe_server_pid(&mut fresh, deadline) {
-                    self.connected_pid = Some(pid);
+                    self.connected_instance = Some(fresh_instance);
+                } else if let Ok(inst) =
+                    Self::probe_server_instance(&mut fresh, &self.config.socket_path, deadline)
+                {
+                    self.connected_instance = Some(inst);
                 }
                 let retry = fresh.send_until(&req, deadline).map_err(|retry_err| {
                     format!("IPC `{method}` failed after reconnect: {retry_err}")

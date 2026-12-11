@@ -665,9 +665,10 @@ pub fn default_socket_path() -> PathBuf {
     default_socket_dir().join(format!("nsh-agent-{}.sock", std::process::id()))
 }
 
-/// Returns a convention-based Unix socket path for a named application:
-/// `<default_socket_dir>/<sanitized_app>-<pid>.sock`.
-pub fn app_socket_path(app: &str) -> PathBuf {
+/// Computes the sanitized, `SUN_LEN`-bounded socket filename prefix for `app` inside `dir`
+/// (shared between [`app_socket_path`] and app discovery so shortened hash-suffixed names
+/// match the original app name even when optional `ping.app` is omitted).
+pub fn app_socket_prefix_in(dir: &Path, app: &str) -> String {
     let sanitized: String = app
         .trim()
         .chars()
@@ -684,15 +685,16 @@ pub fn app_socket_path(app: &str) -> PathBuf {
     } else {
         sanitized
     };
-    let pid_suffix = format!("-{}.sock", std::process::id());
-    let dir = default_socket_dir();
+    // Reserve space for `-4294967295.sock` (16 bytes) so the prefix budget is deterministic
+    // across processes (independent of caller PID length).
+    const MAX_PID_SUFFIX_LEN: usize = 16;
     let max_prefix_len =
-        MAX_UNIX_SOCKET_PATH_BYTES.saturating_sub(dir.as_os_str().len() + 1 + pid_suffix.len());
-    let bounded_prefix = if prefix.len() <= max_prefix_len {
+        MAX_UNIX_SOCKET_PATH_BYTES.saturating_sub(dir.as_os_str().len() + 1 + MAX_PID_SUFFIX_LEN);
+    if prefix.len() <= max_prefix_len {
         prefix
     } else {
         // Stable FNV-1a 32-bit suffix so long app names always fit within `SUN_LEN`
-        // without colliding in `default_socket_dir()`.
+        // without colliding in `dir`.
         let mut h: u32 = 0x811c_9dc5;
         for b in prefix.as_bytes() {
             h ^= u32::from(*b);
@@ -710,8 +712,15 @@ pub fn app_socket_path(app: &str) -> PathBuf {
         } else {
             format!("{h:08x}")
         }
-    };
-    dir.join(format!("{bounded_prefix}{pid_suffix}"))
+    }
+}
+
+/// Returns a convention-based Unix socket path for a named application:
+/// `<default_socket_dir>/<sanitized_app>-<pid>.sock` (bounded to fit `SUN_LEN`).
+pub fn app_socket_path(app: &str) -> PathBuf {
+    let dir = default_socket_dir();
+    let bounded_prefix = app_socket_prefix_in(&dir, app);
+    dir.join(format!("{bounded_prefix}-{}.sock", std::process::id()))
 }
 
 /// Live `nsh-agent/0.3` Unix domain socket discovered by probing a socket directory.
