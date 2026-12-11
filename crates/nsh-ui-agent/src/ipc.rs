@@ -1830,6 +1830,13 @@ impl IpcClient {
         std::mem::take(&mut self.buffered_events_dropped)
     }
 
+    /// Drains all currently buffered out-of-band observe events in FIFO order without
+    /// performing socket I/O.
+    pub fn drain_buffered_events(&mut self) -> Vec<IpcEvent> {
+        self.buffered_event_bytes = 0;
+        self.buffered_events.drain(..).map(|(ev, _)| ev).collect()
+    }
+
     /// Updates the socket read timeout (useful for bounded event-wait loops).
     pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.reader.get_ref().set_read_timeout(timeout)

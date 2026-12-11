@@ -1248,13 +1248,43 @@ impl McpBridge {
                 *truncated = true;
             }
         };
+        let drain_buffered_matching = |client: &mut IpcClient,
+                                       canon_ref: Option<&str>,
+                                       list: &mut Vec<nsh_ui_agent::ObservedChange>,
+                                       bytes: &mut usize,
+                                       truncated: &mut bool| {
+            let mut last_matched: Option<nsh_ui_agent::ObservedChange> = None;
+            for ev in client.drain_buffered_events() {
+                if ev.subscription_id != sub_id {
+                    continue;
+                }
+                let matches = match (canon_ref, target_ref.as_deref()) {
+                    (Some(c), _) => ev.data.r#ref == c,
+                    (None, None) => true,
+                    (None, Some(raw_target)) => {
+                        !target_is_literal_ref && matches_change_target(&ev.data, raw_target)
+                    }
+                };
+                if matches {
+                    last_matched = Some(ev.data.clone());
+                    push_wait_change(list, bytes, truncated, ev.data);
+                }
+            }
+            last_matched
+        };
         let build_wait_payload = |client: &mut IpcClient,
                                   matched: bool,
                                   timed_out: bool,
-                                  change: Option<nsh_ui_agent::ObservedChange>,
-                                  list: &[nsh_ui_agent::ObservedChange],
-                                  truncated: bool| {
-            let final_truncated = truncated || client.take_dropped_events_flag();
+                                  mut change: Option<nsh_ui_agent::ObservedChange>,
+                                  canon_ref: Option<&str>,
+                                  list: &mut Vec<nsh_ui_agent::ObservedChange>,
+                                  bytes: &mut usize,
+                                  truncated: &mut bool| {
+            let drained_last = drain_buffered_matching(client, canon_ref, list, bytes, truncated);
+            if matched && change.is_none() {
+                change = drained_last;
+            }
+            let final_truncated = *truncated || client.take_dropped_events_flag();
             let mut obj = serde_json::Map::new();
             obj.insert("matched".to_string(), json!(matched));
             if timed_out {
@@ -1283,8 +1313,10 @@ impl McpBridge {
                     false,
                     true,
                     None,
-                    &changes,
-                    changes_truncated,
+                    resolved_runtime_ref.as_deref(),
+                    &mut changes,
+                    &mut changes_bytes,
+                    &mut changes_truncated,
                 ));
             };
             // Re-evaluate `expect` predicates on a fixed cadence independently of unrelated
@@ -1296,7 +1328,7 @@ impl McpBridge {
                 next_predicate_poll = Instant::now() + PREDICATE_POLL_INTERVAL;
                 let id = next_req_id();
                 match check_expect(&mut wait_client, id, r, exp, deadline) {
-                    Ok(Some((true, _))) => {
+                    Ok(Some((true, canon))) => {
                         let unsub_id = next_req_id();
                         unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                         return Ok(build_wait_payload(
@@ -1304,8 +1336,10 @@ impl McpBridge {
                             true,
                             false,
                             None,
-                            &changes,
-                            changes_truncated,
+                            canon.as_deref().or(resolved_runtime_ref.as_deref()),
+                            &mut changes,
+                            &mut changes_bytes,
+                            &mut changes_truncated,
                         ));
                     }
                     Ok(None) => {
@@ -1314,8 +1348,10 @@ impl McpBridge {
                             false,
                             true,
                             None,
-                            &changes,
-                            changes_truncated,
+                            resolved_runtime_ref.as_deref(),
+                            &mut changes,
+                            &mut changes_bytes,
+                            &mut changes_truncated,
                         ));
                     }
                     Ok(Some((false, canon))) => {
@@ -1339,7 +1375,7 @@ impl McpBridge {
             {
                 let id = next_req_id();
                 match check_expect(&mut wait_client, id, r, exp, deadline) {
-                    Ok(Some((true, _))) => {
+                    Ok(Some((true, canon))) => {
                         let unsub_id = next_req_id();
                         unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                         return Ok(build_wait_payload(
@@ -1347,8 +1383,10 @@ impl McpBridge {
                             true,
                             false,
                             None,
-                            &changes,
-                            changes_truncated,
+                            canon.as_deref().or(resolved_runtime_ref.as_deref()),
+                            &mut changes,
+                            &mut changes_bytes,
+                            &mut changes_truncated,
                         ));
                     }
                     Ok(None) => {
@@ -1357,8 +1395,10 @@ impl McpBridge {
                             false,
                             true,
                             None,
-                            &changes,
-                            changes_truncated,
+                            resolved_runtime_ref.as_deref(),
+                            &mut changes,
+                            &mut changes_bytes,
+                            &mut changes_truncated,
                         ));
                     }
                     Ok(Some((false, canon))) => {
@@ -1371,8 +1411,10 @@ impl McpBridge {
                                 false,
                                 true,
                                 None,
-                                &changes,
-                                changes_truncated,
+                                resolved_runtime_ref.as_deref(),
+                                &mut changes,
+                                &mut changes_bytes,
+                                &mut changes_truncated,
                             ));
                         };
                         let poll_slice = tail_rem.min(Duration::from_millis(5));
@@ -1442,8 +1484,10 @@ impl McpBridge {
                             false,
                             true,
                             None,
-                            &changes,
-                            changes_truncated,
+                            resolved_runtime_ref.as_deref(),
+                            &mut changes,
+                            &mut changes_bytes,
+                            &mut changes_truncated,
                         ));
                     }
                     let change_data = ev.data;
@@ -1487,8 +1531,10 @@ impl McpBridge {
                                         true,
                                         false,
                                         Some(change_data),
-                                        &changes,
-                                        changes_truncated,
+                                        canon_ref.as_deref().or(resolved_runtime_ref.as_deref()),
+                                        &mut changes,
+                                        &mut changes_bytes,
+                                        &mut changes_truncated,
                                     ));
                                 }
                                 return Ok(build_wait_payload(
@@ -1496,8 +1542,10 @@ impl McpBridge {
                                     true,
                                     false,
                                     None,
-                                    &changes,
-                                    changes_truncated,
+                                    canon_ref.as_deref().or(resolved_runtime_ref.as_deref()),
+                                    &mut changes,
+                                    &mut changes_bytes,
+                                    &mut changes_truncated,
                                 ));
                             }
                             Ok(None) => {
@@ -1506,8 +1554,10 @@ impl McpBridge {
                                     false,
                                     true,
                                     None,
-                                    &changes,
-                                    changes_truncated,
+                                    resolved_runtime_ref.as_deref(),
+                                    &mut changes,
+                                    &mut changes_bytes,
+                                    &mut changes_truncated,
                                 ));
                             }
                             Ok(Some((false, canon_ref))) => {
@@ -1612,8 +1662,10 @@ impl McpBridge {
                                         false,
                                         true,
                                         None,
-                                        &changes,
-                                        changes_truncated,
+                                        resolved_runtime_ref.as_deref(),
+                                        &mut changes,
+                                        &mut changes_bytes,
+                                        &mut changes_truncated,
                                     ));
                                 }
                                 Err(err) => {
@@ -1636,8 +1688,10 @@ impl McpBridge {
                             true,
                             false,
                             Some(change_data),
-                            &changes,
-                            changes_truncated,
+                            resolved_runtime_ref.as_deref(),
+                            &mut changes,
+                            &mut changes_bytes,
+                            &mut changes_truncated,
                         ));
                     }
                 }

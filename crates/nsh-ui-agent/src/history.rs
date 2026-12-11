@@ -488,19 +488,26 @@ impl AgentHistory {
                 limit: Some(0),
                 ..Default::default()
             });
-            let comp_now = snap_now.iter().find(|c| c.r#ref == *ref_id);
-            let live_val = comp_now
-                .and_then(|c| c.state.get(key))
-                .cloned()
-                .unwrap_or(Value::Null);
+            let comp_now = snap_now
+                .iter()
+                .find(|c| c.r#ref == *ref_id && c.off_page != Some(true));
+            let Some(comp_now) = comp_now else {
+                // Control is absent or still retained `offPage` (e.g. user closed its
+                // enclosing dialog); skip rather than comparing against a stale offPage
+                // snapshot and reopening the dialog over a newer backing value.
+                skipped_no_setter.insert(idx);
+                skipped += 1;
+                continue;
+            };
+            let live_val = comp_now.state.get(key).cloned().unwrap_or(Value::Null);
             let expected_val = expected_live.get(&pair).cloned().unwrap_or(Value::Null);
             if ext_touched || live_val != expected_val {
                 skipped_due_to_conflict.insert(idx);
                 continue;
             }
-            let Some(step) = comp_now.and_then(|comp| {
-                resolve_inverse_step(&self.registry, ref_id, key, expected_prev.clone(), comp)
-            }) else {
+            let Some(step) =
+                resolve_inverse_step(&self.registry, ref_id, key, expected_prev.clone(), comp_now)
+            else {
                 skipped_no_setter.insert(idx);
                 skipped += 1;
                 continue;

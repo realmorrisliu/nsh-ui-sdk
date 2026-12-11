@@ -3045,18 +3045,33 @@ impl AgentRegistry {
             // scraping unrelated siblings that could be mutated concurrently by other threads);
             // for Ok, Stage 8 captures the target's final settled state.
             self.scrub_captured_secret_events(&secret_refs_before, invoke_change_start);
-            let still_mounted_after_invoke = {
+            let (still_mounted_after_invoke, post_invoke_ext_change, post_invoke_gen) = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                inner
+                let mounted = inner
                     .entries_by_id
                     .get(&entry.id)
-                    .is_some_and(|e| e.token == entry.token)
+                    .is_some_and(|e| e.token == entry.token);
+                let ext = inner
+                    .last_external_change_by_id
+                    .get(&entry.id)
+                    .copied()
+                    .unwrap_or(0);
+                let inv_gen = inner
+                    .invocation_gen_by_id
+                    .get(&entry.id)
+                    .copied()
+                    .unwrap_or(0);
+                (mounted, ext, inv_gen)
             };
             // Always capture synchronous target transitions BEFORE `run_settle` (including
-            // `ActionOutcome::Ok`) so an unrelated programmatic settle event on another key of
-            // the same control cannot suppress the action's synchronous target write; Stage 8
-            // reconciles any further settled normalizations without duplicating captured keys.
-            if still_mounted_after_invoke && !is_hidden(&entry) {
+            // `ActionOutcome::Ok`) ONLY if no concurrent invocation or external write
+            // superseded this step while the handler ran; Stage 8 reconciles any further
+            // settled normalizations without duplicating captured keys.
+            if still_mounted_after_invoke
+                && !is_hidden(&entry)
+                && post_invoke_gen == my_invoke_gen
+                && post_invoke_ext_change == before_ext_change
+            {
                 let was_secret = is_secret(&entry, &before_state);
                 let after_raw = read_raw_state(&entry);
                 let secret_event = was_secret || is_secret(&entry, &after_raw);
@@ -3070,6 +3085,7 @@ impl AgentRegistry {
                     secret_event,
                     invoke_change_start,
                     exec_source,
+                    false,
                 );
             }
             out
@@ -3173,6 +3189,7 @@ impl AgentRegistry {
                     secret_event,
                     invoke_change_start,
                     exec_source,
+                    true,
                 );
             }
         }
@@ -3402,16 +3419,30 @@ impl AgentRegistry {
                     let out = with_source(exec_source, || handler.invoke(&ctx, &resolved.args));
                     self.scrub_captured_secret_events(&rev_secret_refs_before, reveal_change_start);
                     // Capture synchronous revealer transitions before `run_settle` (even on
-                    // `Ok`) so an unrelated programmatic settle event on the revealer cannot
-                    // erase the reveal's synchronous state change.
-                    let rev_still_mounted = {
+                    // `Ok`) only when no concurrent invocation or external write superseded us.
+                    let (rev_still_mounted, rev_post_ext, rev_post_gen) = {
                         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        inner
+                        let mounted = inner
                             .entries_by_id
                             .get(&revealer.id)
-                            .is_some_and(|e| e.token == revealer.token)
+                            .is_some_and(|e| e.token == revealer.token);
+                        let ext = inner
+                            .last_external_change_by_id
+                            .get(&revealer.id)
+                            .copied()
+                            .unwrap_or(0);
+                        let inv_gen = inner
+                            .invocation_gen_by_id
+                            .get(&revealer.id)
+                            .copied()
+                            .unwrap_or(0);
+                        (mounted, ext, inv_gen)
                     };
-                    if rev_still_mounted && !is_hidden(&revealer) {
+                    if rev_still_mounted
+                        && !is_hidden(&revealer)
+                        && rev_post_gen == my_invoke_gen
+                        && rev_post_ext == before_ext_change
+                    {
                         let rev_was_secret = is_secret(&revealer, &rev_before_state);
                         let rev_after_raw = read_raw_state(&revealer);
                         let rev_secret = rev_was_secret || is_secret(&revealer, &rev_after_raw);
@@ -3425,6 +3456,7 @@ impl AgentRegistry {
                             rev_secret,
                             reveal_change_start,
                             exec_source,
+                            false,
                         );
                     }
                     out
@@ -3478,6 +3510,7 @@ impl AgentRegistry {
                         rev_secret,
                         reveal_change_start,
                         exec_source,
+                        true,
                     );
                 }
             }
@@ -3577,6 +3610,7 @@ impl AgentRegistry {
         secret_event: bool,
         change_start: usize,
         exec_source: ChangeSource,
+        reconcile_reported: bool,
     ) {
         let mut to_notify: Vec<(String, Value, Value)> = Vec::new();
         ACTIVE_BATCH_CHANGES.with(|slot| {
@@ -3616,7 +3650,9 @@ impl AgentRegistry {
                     .find(|c| c.r#ref == after_comp.r#ref && c.key == *key)
                     .cloned();
                 if let Some(prev_ev) = last_reported {
-                    if prev_ev.value == next_val {
+                    // Do not reconcile an already-emitted explicit key before `run_settle`
+                    // (a controlled control's backing state may catch up during settle).
+                    if !reconcile_reported || prev_ev.value == next_val {
                         continue;
                     }
                     let prev_for_ev = if secret_event {
@@ -3624,9 +3660,24 @@ impl AgentRegistry {
                     } else {
                         prev_ev.value
                     };
-                    // Publish settled normalization to observers/AgentHistory as well so
-                    // undo conflict checks track the final settled agent-written value.
-                    to_notify.push((key.clone(), next_val, prev_for_ev));
+                    if entry.auto_observe {
+                        // Publish settled normalization to observers/AgentHistory ONLY when
+                        // `auto_observe` is enabled.
+                        to_notify.push((key.clone(), next_val, prev_for_ev));
+                    } else {
+                        captured.push(ObservedChange {
+                            r#ref: after_comp.r#ref.clone(),
+                            component: after_comp.component.clone(),
+                            id: entry.id.clone(),
+                            label: after_comp.label.clone(),
+                            section: after_comp.section.clone(),
+                            key: key.clone(),
+                            value: next_val,
+                            previous: prev_for_ev,
+                            reason: "agent-action".to_string(),
+                            source: exec_source,
+                        });
+                    }
                 } else {
                     // Detect changes in EITHER raw state OR predicate-derived serialized fields (e.g. `disabled`).
                     if raw_prev == raw_next && ser_prev == ser_next {
