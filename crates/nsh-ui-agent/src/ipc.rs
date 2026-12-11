@@ -198,6 +198,8 @@ mod linux_abi {
         target_arch = "mips64r6"
     ))]
     pub const SO_PEERCRED: c_int = 18;
+    #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
+    pub const SO_PEERCRED: c_int = 21;
     #[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
     pub const SO_PEERCRED: c_int = 0x0040;
     #[cfg(not(any(
@@ -205,6 +207,8 @@ mod linux_abi {
         target_arch = "mips32r6",
         target_arch = "mips64",
         target_arch = "mips64r6",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
         target_arch = "sparc",
         target_arch = "sparc64"
     )))]

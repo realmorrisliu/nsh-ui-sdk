@@ -3714,7 +3714,7 @@ fn read_raw_state(entry: &LiveEntry) -> BTreeMap<String, Value> {
         } else {
             state.remove("pending");
         }
-    } else if state.get("pending") == Some(&Value::Bool(false)) {
+    } else if state.get("pending") != Some(&Value::Bool(true)) {
         state.remove("pending");
     }
     if let Some(ef) = &entry.error {
@@ -3726,9 +3726,7 @@ fn read_raw_state(entry: &LiveEntry) -> BTreeMap<String, Value> {
                 state.remove("error");
             }
         }
-    } else if matches!(state.get("error"), Some(Value::Null))
-        || matches!(state.get("error"), Some(Value::String(s)) if s.is_empty())
-    {
+    } else if !matches!(state.get("error"), Some(Value::String(s)) if !s.is_empty()) {
         state.remove("error");
     }
     state

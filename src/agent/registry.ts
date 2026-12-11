@@ -1691,7 +1691,7 @@ function finalizeTsxInvokeChanges(
         });
       }
     }
-    if (entryMutated) {
+    if (entryMutated && (after.entry.lastWriteToken ?? 0) < writeToken) {
       after.entry.lastWriteToken = writeToken;
     }
   }
@@ -2366,9 +2366,14 @@ export function createAgentRegistryApi(): Agent {
       args: authArgs,
       confirm: targetConfirm,
     };
-    // Immutable serialized snapshot of the exact approved arguments so caller mutations
-    // to nested objects during async `allow` or `expandRevealChain` are caught post-reveal.
-    const approvedArgsJson = JSON.stringify(authArgs);
+    // Immutable serialized snapshot of the exact approved arguments when JSON-serializable,
+    // without rejecting non-JSON in-process arguments (e.g. bigint) on unconfirmed actions.
+    let approvedArgsJson: string | undefined;
+    try {
+      approvedArgsJson = JSON.stringify(authArgs);
+    } catch {
+      approvedArgsJson = undefined;
+    }
 
     const effectiveTwoPhase = options.twoPhaseConfirm ?? twoPhaseConfirm;
     const effectiveTtl = options.confirmTokenTtlMs ?? confirmTokenTtlMs;
@@ -2724,21 +2729,29 @@ export function createAgentRegistryApi(): Agent {
     }
 
     // Ensure post-reveal / post-async live resolution still matches the approved target, action & args.
-    if (
-      approvalBound &&
-      (entry.ref !== authReq.ref ||
+    if (approvalBound) {
+      let finalArgsJson: string | undefined;
+      try {
+        finalArgsJson = JSON.stringify(finalArgs);
+      } catch {
+        finalArgsJson = undefined;
+      }
+      if (
+        entry.ref !== authReq.ref ||
         resolved.action !== authReq.action ||
-        JSON.stringify(finalArgs) !== approvedArgsJson ||
-        entry.scope.confirm !== authReq.confirm)
-    ) {
-      return {
-        ok: false,
-        ref: entry.ref,
-        action: step.action,
-        error: "confirmation-denied",
-        detail:
-          "Live control state changed after approval; fresh confirmation required",
-      };
+        approvedArgsJson === undefined ||
+        finalArgsJson !== approvedArgsJson ||
+        entry.scope.confirm !== authReq.confirm
+      ) {
+        return {
+          ok: false,
+          ref: entry.ref,
+          action: step.action,
+          error: "confirmation-denied",
+          detail:
+            "Live control state changed after approval; fresh confirmation required",
+        };
+      }
     }
 
     const beforeState = readRawState(entry);
