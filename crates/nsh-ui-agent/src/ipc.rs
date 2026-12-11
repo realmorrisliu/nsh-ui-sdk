@@ -918,6 +918,7 @@ pub fn dispatch_request(
     match req.method.as_str() {
         "ping" => {
             let ping = PingResult::current_rust()
+                .with_instance_id(registry.wire_instance_id())
                 .with_app(registry.app_name())
                 .with_windows(registry.windows());
             match serde_json::to_value(ping) {

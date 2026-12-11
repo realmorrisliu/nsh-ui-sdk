@@ -273,6 +273,7 @@ impl ActionContext {
 pub struct ComponentDescriptor {
     pub id: Option<String>,
     pub test_id: Option<String>,
+    pub test_id_fn: Option<LabelFn>,
     pub component: String,
     pub label: Option<LabelFn>,
     pub state: StateFn,
@@ -300,6 +301,7 @@ impl ComponentDescriptor {
         Self {
             id: None,
             test_id: None,
+            test_id_fn: None,
             component: component.into(),
             label: None,
             state: Arc::new(BTreeMap::new),
@@ -337,6 +339,16 @@ impl ComponentDescriptor {
         } else {
             Some(tid)
         };
+        self
+    }
+
+    /// Dynamically resolves the `testID` advertised in snapshots (e.g. only once
+    /// a native view binder has actually attached `.test_id(...)` to a rendered element).
+    pub fn test_id_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        self.test_id_fn = Some(Arc::new(f));
         self
     }
 
@@ -750,6 +762,7 @@ struct LiveEntry {
     r#ref: String,
     id: String,
     test_id: Option<String>,
+    test_id_fn: Option<LabelFn>,
     explicit_id: bool,
     component: String,
     scope: AgentScopeMeta,
@@ -809,6 +822,7 @@ type SecretUnmountHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 struct RegistryInner {
     instance_id: u64,
+    wire_instance_id: String,
     next_ref_num: u64,
     next_auto_id: u64,
     next_token: u64,
@@ -850,8 +864,12 @@ struct RegistryInner {
 
 impl RegistryInner {
     fn new() -> Self {
+        let instance_id = NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed);
+        let wire_nonce = crate::guard::try_next_confirm_nonce_hex()
+            .unwrap_or_else(|_| format!("pid{}", std::process::id()));
         Self {
-            instance_id: NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
+            instance_id,
+            wire_instance_id: format!("{wire_nonce}-{instance_id}"),
             next_ref_num: 1,
             next_auto_id: 1,
             next_token: 1,
@@ -1152,6 +1170,17 @@ impl AgentRegistry {
             .instance_id
     }
 
+    /// Returns a globally unique opaque wire identifier for this registry instance,
+    /// advertised on IPC `ping` so clients can verify they reconnected to the exact
+    /// same live registry instance without pathname/inode TOCTOU races.
+    pub fn wire_instance_id(&self) -> String {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wire_instance_id
+            .clone()
+    }
+
     /// Registers an RAII settle listener invoked after revealer expansion and after
     /// each action step inside `act()` / `act_batch()`.
     pub fn on_settle<F>(&self, hook: F) -> SettleGuard
@@ -1262,6 +1291,7 @@ impl AgentRegistry {
             r#ref: r#ref.clone(),
             id: id.clone(),
             test_id: descriptor.test_id,
+            test_id_fn: descriptor.test_id_fn,
             explicit_id,
             component: descriptor.component,
             scope: descriptor.scope,
@@ -3688,9 +3718,13 @@ impl AgentRegistry {
         };
         let mut secret_refs = secret_refs_before.clone();
         secret_refs.extend(registry_unmounted_secrets);
-        // Check secrecy across live entries (regardless of visibility) and any newly
-        // masked controls that unmounted during this batch.
+        let mut hidden_refs: HashSet<String> = HashSet::new();
+        // Check visibility and secrecy across live entries and any newly masked controls
+        // that unmounted during this batch.
         for e in live_entries {
+            if is_hidden(&e) {
+                hidden_refs.insert(e.r#ref.clone());
+            }
             let raw = read_raw_state(&e);
             if is_secret(&e, &raw) {
                 secret_refs.insert(e.r#ref.clone());
@@ -3701,6 +3735,14 @@ impl AgentRegistry {
             if let Some(col) = guard.as_mut() {
                 for r in &col.unmounted_secret_refs {
                     secret_refs.insert(r.clone());
+                }
+                if !hidden_refs.is_empty() {
+                    let mut idx = 0;
+                    col.changes.retain(|ev| {
+                        let keep = idx < change_start || !hidden_refs.contains(&ev.r#ref);
+                        idx += 1;
+                        keep
+                    });
                 }
                 if secret_refs.is_empty() {
                     return;
@@ -4209,11 +4251,18 @@ fn serialize_entry(entry: &LiveEntry) -> AgentComponent {
         _ => (None, None),
     };
 
+    let test_id = entry
+        .test_id_fn
+        .as_ref()
+        .and_then(|f| f())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| entry.test_id.clone());
+
     AgentComponent {
         r#ref: entry.r#ref.clone(),
         component: entry.component.clone(),
         label,
-        test_id: entry.test_id.clone(),
+        test_id,
         section: non_empty_opt(entry.scope.section.as_deref()),
         row: non_empty_opt(entry.scope.row.as_deref()),
         confirm: effective_confirm(entry),

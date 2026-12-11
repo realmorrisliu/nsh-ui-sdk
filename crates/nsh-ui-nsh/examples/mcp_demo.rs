@@ -131,13 +131,13 @@ fn DemoRoot() -> impl IntoElement {
 
     view()
         .child(
-            tabs.bind_list(view())
+            tabs.bind_list_with_test_id(view())
                 .child(tabs.bind_trigger(view(), "inbox", "Inbox"))
                 .child(tabs.bind_trigger(view(), "settings", "Settings")),
         )
         .child(search.bind_text_input(input().value(move || query.get())))
         .child(dialog.bind_trigger(view(), "Open Settings"))
-        .child(summary.bind_status(view()))
+        .child(summary.bind_status_with_test_id(view()))
         .child(reset.bind_trigger(view()))
 }
 

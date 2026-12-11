@@ -125,6 +125,12 @@ pub struct PingResult {
     pub protocol: String,
     pub runtime: String,
     pub pid: u32,
+    #[serde(
+        default,
+        rename = "instanceId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub instance_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -138,6 +144,7 @@ impl PingResult {
             protocol: PROTOCOL_VERSION.to_string(),
             runtime: "rust".to_string(),
             pid: std::process::id(),
+            instance_id: None,
             app: None,
             windows: Vec::new(),
             capabilities: vec![
@@ -153,6 +160,12 @@ impl PingResult {
                 "snapshotLimit".to_string(),
             ],
         }
+    }
+
+    pub fn with_instance_id(mut self, instance_id: impl Into<String>) -> Self {
+        let id = instance_id.into();
+        self.instance_id = (!id.trim().is_empty()).then_some(id);
+        self
     }
 
     pub fn with_app(mut self, app: Option<String>) -> Self {

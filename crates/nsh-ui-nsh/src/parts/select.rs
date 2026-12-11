@@ -222,6 +222,8 @@ impl SelectPartsConfig {
 
 /// Composed headless selection controller binding custom option triggers to
 /// `RovingFocus`, accessibility props, and `AgentRegistry`.
+use std::sync::atomic::{AtomicBool, Ordering};
+
 #[derive(Clone)]
 pub struct SelectParts {
     id: String,
@@ -231,6 +233,7 @@ pub struct SelectParts {
     get: StringOptGetter,
     on_select: StringSetter,
     on_before_set: Option<StringBeforeHook>,
+    test_id_attached: Arc<AtomicBool>,
 }
 
 impl SelectParts {
@@ -276,6 +279,7 @@ impl SelectParts {
 
     /// Attaches radiogroup ARIA role, stable `test_id`, and orientation to an interactive option container.
     pub fn bind_group_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
+        self.test_id_attached.store(true, Ordering::Relaxed);
         self.bind_group(view).test_id(&self.id)
     }
 
@@ -338,10 +342,18 @@ pub fn use_select_parts(config: SelectPartsConfig) -> SelectParts {
     let extra_state = config.extra_state_fn.clone();
     let closed = config.closed;
 
+    let test_id_attached = Arc::new(AtomicBool::new(false));
+    let test_id_flag = Arc::clone(&test_id_attached);
+    let test_id_val = part_id.clone();
+
     let handle = with_agent_scope(scope, || {
         let mut desc = ComponentDescriptor::new("select")
             .id(config.id)
-            .test_id(part_id.clone())
+            .test_id_fn(move || {
+                test_id_flag
+                    .load(Ordering::Relaxed)
+                    .then(|| test_id_val.clone())
+            })
             .label(config.label)
             .closed(closed)
             .auto_observe(true)
@@ -443,6 +455,7 @@ pub fn use_select_parts(config: SelectPartsConfig) -> SelectParts {
         get: get_val,
         on_select: set_ui,
         on_before_set: before_ui,
+        test_id_attached,
     };
     register_part_handle(&part_id, parts.clone());
     parts

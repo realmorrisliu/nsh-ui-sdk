@@ -1626,9 +1626,18 @@ function scrubTsxBatchSecrets(
   preSecretRefs?: ReadonlySet<string>
 ): void {
   const secretRefs = new Set<string>(preSecretRefs ?? []);
-  // Check secrecy across live entries (regardless of visibility), retained offPage
-  // entries, and any newly masked controls that unmounted during an active batch.
+  const hiddenRefs = new Set<string>();
+  // Check visibility & secrecy across live entries, retained offPage entries,
+  // and any newly masked controls that unmounted during an active batch.
   for (const entry of entriesByRef.values()) {
+    try {
+      if (isHidden(entry)) {
+        hiddenRefs.add(entry.ref);
+      }
+    } catch {
+      // Treat controls whose hidden predicate throws as hidden (fail-closed).
+      hiddenRefs.add(entry.ref);
+    }
     try {
       if (isSecret(entry)) {
         secretRefs.add(entry.ref);
@@ -1646,9 +1655,14 @@ function scrubTsxBatchSecrets(
   for (const ref of activeBatchUnmountedSecretRefs) {
     secretRefs.add(ref);
   }
-  if (secretRefs.size === 0) return;
-  for (let i = startIdx; i < batchChanges.length; i++) {
-    if (secretRefs.has(batchChanges[i].ref)) {
+  if (hiddenRefs.size === 0 && secretRefs.size === 0) return;
+  for (let i = batchChanges.length - 1; i >= startIdx; i--) {
+    const ref = batchChanges[i].ref;
+    if (hiddenRefs.has(ref)) {
+      batchChanges.splice(i, 1);
+      continue;
+    }
+    if (secretRefs.has(ref)) {
       batchChanges[i] = {
         ...batchChanges[i],
         value: REDACTED,

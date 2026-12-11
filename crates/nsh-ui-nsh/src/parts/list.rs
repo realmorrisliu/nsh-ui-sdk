@@ -131,6 +131,8 @@ impl ListPartsConfig {
 
 /// Composed headless list controller binding custom list item views to
 /// `RovingFocus`, accessibility props, and `AgentRegistry`.
+use std::sync::atomic::{AtomicBool, Ordering};
+
 #[derive(Clone)]
 pub struct ListParts {
     id: String,
@@ -140,6 +142,7 @@ pub struct ListParts {
     selected_fn: Option<StringOptGetter>,
     on_select: StringSetter,
     on_open: Option<StringSetter>,
+    test_id_attached: Arc<AtomicBool>,
 }
 
 impl ListParts {
@@ -191,6 +194,7 @@ impl ListParts {
 
     /// Attaches list ARIA role, stable `test_id`, and orientation to an interactive list container.
     pub fn bind_list_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
+        self.test_id_attached.store(true, Ordering::Relaxed);
         self.bind_list(view).test_id(&self.id)
     }
 
@@ -253,10 +257,18 @@ pub fn use_list_parts(config: ListPartsConfig) -> ListParts {
     let on_open_ui = config.on_open.clone();
     let closed = config.closed;
 
+    let test_id_attached = Arc::new(AtomicBool::new(false));
+    let test_id_flag = Arc::clone(&test_id_attached);
+    let test_id_val = part_id.clone();
+
     let handle = with_agent_scope(scope, || {
         let mut desc = ComponentDescriptor::new("list")
             .id(config.id)
-            .test_id(part_id.clone())
+            .test_id_fn(move || {
+                test_id_flag
+                    .load(Ordering::Relaxed)
+                    .then(|| test_id_val.clone())
+            })
             .label(config.label)
             .closed(closed)
             .auto_observe(true)
@@ -329,6 +341,7 @@ pub fn use_list_parts(config: ListPartsConfig) -> ListParts {
         selected_fn: sel_ui,
         on_select: select_ui,
         on_open: on_open_ui,
+        test_id_attached,
     };
     register_part_handle(&part_id, parts.clone());
     parts
