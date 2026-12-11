@@ -878,12 +878,13 @@ pub fn discover_sockets(probe_timeout: Duration) -> Vec<DiscoveredSocket> {
     discover_sockets_in(&default_socket_dir(), probe_timeout)
 }
 
-/// Ensures an [`ActResult`] fits within [`MAX_RESPONSE_LINE_BYTES`] (leaving headroom for the
-/// [`IpcResponse`] envelope) in linear O(N) time by keeping the longest prefix of `changes`
-/// that fits, setting `changes_truncated = Some(true)` when trimmed, and stripping bulky
-/// per-step `state` snapshots if `results` alone would still exceed the frame limit.
+/// Ensures an [`ActResult`] fits within the `nsh-agent/0.3` default [`MAX_LINE_BYTES`] (1 MiB)
+/// frame limit (leaving headroom for the [`IpcResponse`] envelope) in linear O(N) time by
+/// keeping the longest prefix of `changes` that fits, setting `changes_truncated = Some(true)`
+/// when trimmed, and stripping bulky per-step `state` snapshots if `results` alone would still
+/// exceed the limit (preserving compatibility with existing 1 MiB `IpcClient` / MCP bridges).
 pub fn fit_act_result_to_ipc_frame(mut act_result: ActResult) -> ActResult {
-    const MAX_ACT_PAYLOAD_BYTES: usize = MAX_RESPONSE_LINE_BYTES - 1024;
+    const MAX_ACT_PAYLOAD_BYTES: usize = MAX_LINE_BYTES - 1024;
     if serde_json::to_vec(&act_result)
         .map(|b| b.len() <= MAX_ACT_PAYLOAD_BYTES)
         .unwrap_or(true)

@@ -2358,210 +2358,239 @@ async function expandRevealChain(
         }
         resolved = freshResolved;
       }
-      const preQueueRevAction = resolved.action;
-      const preQueueRevArgs = [...resolved.args];
-      const revealOk = await withExecutionTurn(async () => {
-        // Revalidate revealer & resolve fresh args once this execution turn starts so
-        // concurrent batches never invoke an unmounted, hidden, disabled, confirm-gated,
-        // or policy-drifted revealer.
-        if (
-          entriesById.get(revealer.id) !== revealer ||
-          isHidden(revealer) ||
-          isDisabled(revealer) ||
-          revealer.scope.confirm
-        ) {
-          return false;
-        }
-        const turnActions = listActions(revealer);
-        const turnState = readRawState(revealer);
-        let turnResolved = resolveActionSynonym(
-          revealAction,
-          [link.value],
-          turnActions,
-          turnState
-        );
-        if (!turnResolved) {
-          return false;
-        }
-        const turnClosed = Boolean(
-          revealer.external?.closed ?? revealer.instance?.agent?.closed
-        );
-        const turnItems = readItems(revealer);
-        if (
-          validateClosedItem(
-            turnClosed,
-            turnItems,
-            turnResolved.action,
-            turnResolved.args
-          )
-        ) {
-          return false;
-        }
-        if (
-          turnClosed &&
-          (turnResolved.action === "setValue" || turnResolved.action === "select")
-        ) {
-          const canonical = resolveClosedItemValue(turnItems, turnResolved.args[0]);
-          if (canonical !== undefined) {
-            turnResolved = {
-              action: turnResolved.action,
-              args: [canonical, ...turnResolved.args.slice(1)],
-            };
-          }
-        }
-        const turnStateKey =
-          turnResolved.action === "setOpen"
-            ? "open"
-            : turnResolved.action === "setValue"
-              ? "value"
-              : undefined;
-        if (
-          turnStateKey !== undefined &&
-          turnStateKey in turnState &&
-          sameValue(turnState[turnStateKey], turnResolved.args[0])
-        ) {
-          return true;
-        }
-        // If `allow` authorized a specific action/args before queuing and the resolved
-        // revealer invocation changed while waiting for the turn, fail closed (reauthorize).
-        if (
-          options.allow &&
-          (turnResolved.action !== preQueueRevAction ||
-            !deepSameValue(turnResolved.args, preQueueRevArgs))
-        ) {
-          const freshReq: AgentActionRequest = {
-            ref: revealer.ref,
-            component: revealer.component,
-            label: readLabel(revealer),
-            section: revealer.scope.section,
-            action: turnResolved.action,
-            args: turnResolved.args,
-            confirm: revealer.scope.confirm,
-          };
-          const reDecision = await options.allow(freshReq);
-          if (
-            reDecision !== true ||
-            entriesById.get(revealer.id) !== revealer ||
-            isHidden(revealer) ||
-            isDisabled(revealer) ||
-            revealer.scope.confirm
-          ) {
-            return false;
-          }
-        }
-
-        let ok = true;
-        const revealWriteToken = ++nextWriteToken;
-        const revealBefore = batchChanges
-          ? snapshotVisibleRedactedStates()
-          : undefined;
-        const revealChangeStart = batchChanges ? batchChanges.length : 0;
-        const deferredQueue = batchChanges ? ([] as ObservedChange[]) : undefined;
-        if (deferredQueue) deferredObserverStack.push(deferredQueue);
-        try {
-          const prevCollector = activeBatchCollector;
-          activeBatchCollector = batchChanges;
-          const prevToken = activeInvokeWriteToken;
-          activeInvokeWriteToken = revealWriteToken;
-          revealer.lastWriteToken = revealWriteToken;
-          try {
-            withSource("agent", () => {
-              try {
-                if (revealer.external) {
-                  const fn = revealer.external.actions[turnResolved.action];
-                  if (fn(...turnResolved.args) === false) ok = false;
-                } else if (revealer.instance) {
-                  const api = revealer.instance.api as Record<
-                    string,
-                    (...a: any[]) => unknown
-                  >;
-                  if (api[turnResolved.action](...turnResolved.args) === false)
-                    ok = false;
-                }
-              } catch {
-                ok = false;
-              }
-            });
-          } finally {
-            activeInvokeWriteToken = prevToken;
-            activeBatchCollector = prevCollector;
-          }
-          let revealObservedPublicKeys: Map<string, Set<string>> | undefined;
-          if (batchChanges && revealBefore) {
-            revealObservedPublicKeys = finalizeTsxInvokeChanges(
-              revealBefore,
-              revealChangeStart,
-              batchChanges,
-              revealWriteToken,
-              !ok
-            );
-          }
-          if (!ok) return false;
-          if (batchChanges) {
-            const settleEntry = {
-              collector: batchChanges,
-              writeToken: revealWriteToken,
-            };
-            activeSettleCollectors.push(settleEntry);
-            try {
-              await settleTick();
-            } finally {
-              const idx = activeSettleCollectors.lastIndexOf(settleEntry);
-              if (idx >= 0) activeSettleCollectors.splice(idx, 1);
+      let authorizedRevAction = resolved.action;
+      let authorizedRevArgs = [...resolved.args];
+      let reauthorizedRev = false;
+      while (true) {
+        const turnOutcome = await withExecutionTurn(
+          async (): Promise<
+            | { kind: "done"; ok: boolean }
+            | { kind: "reauth"; req: AgentActionRequest }
+          > => {
+            // Revalidate revealer & resolve fresh args once this execution turn starts so
+            // concurrent batches never invoke an unmounted, hidden, disabled, confirm-gated,
+            // or policy-drifted revealer.
+            if (
+              entriesById.get(revealer.id) !== revealer ||
+              isHidden(revealer) ||
+              isDisabled(revealer) ||
+              revealer.scope.confirm
+            ) {
+              return { kind: "done", ok: false };
             }
-          } else {
-            await settleTick();
-          }
-          if (batchChanges && revealBefore) {
-            const reconciledRefs = new Set<string>([revealer.ref]);
-            reconcileSettledEntryChanges(
-              revealer,
-              revealBefore,
-              revealWriteToken,
-              revealChangeStart,
-              batchChanges,
-              revealObservedPublicKeys
+            const turnActions = listActions(revealer);
+            const turnState = readRawState(revealer);
+            let turnResolved = resolveActionSynonym(
+              revealAction,
+              [link.value],
+              turnActions,
+              turnState
             );
-            for (let i = revealChangeStart; i < batchChanges.length; i++) {
-              const sibRef = batchChanges[i].ref;
-              if (reconciledRefs.has(sibRef)) continue;
-              reconciledRefs.add(sibRef);
-              const sibEntry = entriesByRef.get(sibRef);
-              if (sibEntry) {
+            if (!turnResolved) {
+              return { kind: "done", ok: false };
+            }
+            const turnClosed = Boolean(
+              revealer.external?.closed ?? revealer.instance?.agent?.closed
+            );
+            const turnItems = readItems(revealer);
+            if (
+              validateClosedItem(
+                turnClosed,
+                turnItems,
+                turnResolved.action,
+                turnResolved.args
+              )
+            ) {
+              return { kind: "done", ok: false };
+            }
+            if (
+              turnClosed &&
+              (turnResolved.action === "setValue" ||
+                turnResolved.action === "select")
+            ) {
+              const canonical = resolveClosedItemValue(
+                turnItems,
+                turnResolved.args[0]
+              );
+              if (canonical !== undefined) {
+                turnResolved = {
+                  action: turnResolved.action,
+                  args: [canonical, ...turnResolved.args.slice(1)],
+                };
+              }
+            }
+            const turnStateKey =
+              turnResolved.action === "setOpen"
+                ? "open"
+                : turnResolved.action === "setValue"
+                  ? "value"
+                  : undefined;
+            if (
+              turnStateKey !== undefined &&
+              turnStateKey in turnState &&
+              sameValue(turnState[turnStateKey], turnResolved.args[0])
+            ) {
+              return { kind: "done", ok: true };
+            }
+            // If `allow` authorized a specific action/args and the resolved revealer
+            // invocation changed before this turn started, release the turn and reauthorize
+            // outside `withExecutionTurn` (preventing deadlock if `allow` awaits `act()`).
+            if (
+              options.allow &&
+              (turnResolved.action !== authorizedRevAction ||
+                !deepSameValue(turnResolved.args, authorizedRevArgs))
+            ) {
+              if (reauthorizedRev) {
+                return { kind: "done", ok: false };
+              }
+              return {
+                kind: "reauth",
+                req: {
+                  ref: revealer.ref,
+                  component: revealer.component,
+                  label: readLabel(revealer),
+                  section: revealer.scope.section,
+                  action: turnResolved.action,
+                  args: [...turnResolved.args],
+                  confirm: revealer.scope.confirm,
+                },
+              };
+            }
+
+            let ok = true;
+            const revealWriteToken = ++nextWriteToken;
+            const revealBefore = batchChanges
+              ? snapshotVisibleRedactedStates()
+              : undefined;
+            const revealChangeStart = batchChanges ? batchChanges.length : 0;
+            const deferredQueue = batchChanges
+              ? ([] as ObservedChange[])
+              : undefined;
+            if (deferredQueue) deferredObserverStack.push(deferredQueue);
+            try {
+              const prevCollector = activeBatchCollector;
+              activeBatchCollector = batchChanges;
+              const prevToken = activeInvokeWriteToken;
+              activeInvokeWriteToken = revealWriteToken;
+              revealer.lastWriteToken = revealWriteToken;
+              try {
+                withSource("agent", () => {
+                  try {
+                    if (revealer.external) {
+                      const fn = revealer.external.actions[turnResolved.action];
+                      if (fn(...turnResolved.args) === false) ok = false;
+                    } else if (revealer.instance) {
+                      const api = revealer.instance.api as Record<
+                        string,
+                        (...a: any[]) => unknown
+                      >;
+                      if (
+                        api[turnResolved.action](...turnResolved.args) === false
+                      )
+                        ok = false;
+                    }
+                  } catch {
+                    ok = false;
+                  }
+                });
+              } finally {
+                activeInvokeWriteToken = prevToken;
+                activeBatchCollector = prevCollector;
+              }
+              let revealObservedPublicKeys: Map<string, Set<string>> | undefined;
+              if (batchChanges && revealBefore) {
+                revealObservedPublicKeys = finalizeTsxInvokeChanges(
+                  revealBefore,
+                  revealChangeStart,
+                  batchChanges,
+                  revealWriteToken,
+                  !ok
+                );
+              }
+              if (!ok) return { kind: "done", ok: false };
+              if (batchChanges) {
+                const settleEntry = {
+                  collector: batchChanges,
+                  writeToken: revealWriteToken,
+                };
+                activeSettleCollectors.push(settleEntry);
+                try {
+                  await settleTick();
+                } finally {
+                  const idx = activeSettleCollectors.lastIndexOf(settleEntry);
+                  if (idx >= 0) activeSettleCollectors.splice(idx, 1);
+                }
+              } else {
+                await settleTick();
+              }
+              if (batchChanges && revealBefore) {
+                const reconciledRefs = new Set<string>([revealer.ref]);
                 reconcileSettledEntryChanges(
-                  sibEntry,
+                  revealer,
                   revealBefore,
                   revealWriteToken,
                   revealChangeStart,
                   batchChanges,
                   revealObservedPublicKeys
                 );
-              }
-            }
-            const revealSecrets = new Set<string>();
-            for (const [ref, snap] of revealBefore) {
-              if (snap.secret) revealSecrets.add(ref);
-            }
-            scrubTsxBatchSecrets(batchChanges, revealChangeStart, revealSecrets);
-          }
-          return true;
-        } finally {
-          if (deferredQueue) {
-            const idx = deferredObserverStack.lastIndexOf(deferredQueue);
-            if (idx >= 0) deferredObserverStack.splice(idx, 1);
-            if (deferredQueue.length > 0) {
-              const revealSecrets = new Set<string>();
-              if (revealBefore) {
+                for (let i = revealChangeStart; i < batchChanges.length; i++) {
+                  const sibRef = batchChanges[i].ref;
+                  if (reconciledRefs.has(sibRef)) continue;
+                  reconciledRefs.add(sibRef);
+                  const sibEntry = entriesByRef.get(sibRef);
+                  if (sibEntry) {
+                    reconcileSettledEntryChanges(
+                      sibEntry,
+                      revealBefore,
+                      revealWriteToken,
+                      revealChangeStart,
+                      batchChanges,
+                      revealObservedPublicKeys
+                    );
+                  }
+                }
+                const revealSecrets = new Set<string>();
                 for (const [ref, snap] of revealBefore) {
                   if (snap.secret) revealSecrets.add(ref);
                 }
+                scrubTsxBatchSecrets(
+                  batchChanges,
+                  revealChangeStart,
+                  revealSecrets
+                );
               }
-              flushDeferredTsxObservers(deferredQueue, revealSecrets);
+              return { kind: "done", ok: true };
+            } finally {
+              if (deferredQueue) {
+                const idx = deferredObserverStack.lastIndexOf(deferredQueue);
+                if (idx >= 0) deferredObserverStack.splice(idx, 1);
+                if (deferredQueue.length > 0) {
+                  const revealSecrets = new Set<string>();
+                  if (revealBefore) {
+                    for (const [ref, snap] of revealBefore) {
+                      if (snap.secret) revealSecrets.add(ref);
+                    }
+                  }
+                  flushDeferredTsxObservers(deferredQueue, revealSecrets);
+                }
+              }
             }
           }
+        );
+        if (turnOutcome.kind === "done") {
+          if (!turnOutcome.ok) return false;
+          break;
         }
-      });
-      if (!revealOk) return false;
+        // Reauthorize outside `withExecutionTurn`, then loop to reacquire the turn and
+        // revalidate mounted/visible/enabled/closed/canonical args before invoking.
+        const reDecision = await options.allow!(turnOutcome.req);
+        if (reDecision !== true) {
+          return false;
+        }
+        authorizedRevAction = turnOutcome.req.action;
+        authorizedRevArgs = [...turnOutcome.req.args];
+        reauthorizedRev = true;
+      }
     }
   }
   return true;
@@ -3454,441 +3483,431 @@ export function createAgentRegistryApi(): Agent {
     }
 
     const entry = liveEntry!;
-    return withExecutionTurn(async () => {
-      // Revalidate mounted/visible/disabled/action/args/closed/approval at the exact start
-      // of this execution turn so actions queued behind another settling batch NEVER invoke
-      // unmounted targets or stale state-dependent synonyms (like concurrent `toggle` calls).
-      if (entriesById.get(entry.id) !== entry || isHidden(entry)) {
-        return {
-          ok: false,
-          ref: entry.ref,
-          action: step.action,
-          error: "not-found",
-        };
-      }
-      if (isDisabled(entry)) {
-        return {
-          ok: false,
-          ref: entry.ref,
-          action: step.action,
-          error: "disabled",
-        };
-      }
-      const turnActions = listActions(entry);
-      const beforeState = readRawState(entry);
-      const turnResolved = resolveActionSynonym(
-        step.action,
-        rawArgs,
-        turnActions,
-        beforeState
-      );
-      if (!turnResolved) {
-        return {
-          ok: false,
-          ref: entry.ref,
-          action: step.action,
-          error: "unsupported-action",
-        };
-      }
-      const liveItems = readItems(entry);
-      const liveClosed = Boolean(
-        entry.external?.closed ?? entry.instance?.agent?.closed
-      );
-      const finalArgs = [...turnResolved.args];
-      const liveClosedErr = validateClosedItem(
-        liveClosed,
-        liveItems,
-        turnResolved.action,
-        finalArgs
-      );
-      if (liveClosedErr) {
-        return {
-          ok: false,
-          ref: entry.ref,
-          action: step.action,
-          error: liveClosedErr,
-        };
-      }
-      if (
-        liveClosed &&
-        (turnResolved.action === "setValue" || turnResolved.action === "select")
-      ) {
-        const canonical = resolveClosedItemValue(liveItems, finalArgs[0]);
-        if (canonical !== undefined) {
-          finalArgs[0] = canonical;
-        }
-      }
+    let expectedAuthAction = authReq.action;
+    let expectedAuthArgs = [...authReq.args];
+    let expectedAuthConfirm = authReq.confirm;
+    let reauthorizedStep = false;
 
-      // Ensure post-reveal / post-async / post-queue live resolution still matches approval
-      // (and fail closed if the target gained a new `confirm` requirement while queued).
-      if (approvalBound) {
-        let finalArgsJson: string | undefined;
-        if (isJsonNativeValue(finalArgs)) {
-          try {
-            finalArgsJson = canonicalJsonStringify(finalArgs);
-          } catch {
-            finalArgsJson = undefined;
+    while (true) {
+      const turnOutcome = await withExecutionTurn(
+        async (): Promise<
+          | { kind: "result"; result: AgentStepResult }
+          | { kind: "reauth"; req: AgentActionRequest }
+        > => {
+          // Revalidate mounted/visible/disabled/action/args/closed/approval at the exact start
+          // of this execution turn so actions queued behind another settling batch NEVER invoke
+          // unmounted targets or stale state-dependent synonyms (like concurrent `toggle` calls),
+          // and `beforeState` is always captured immediately before invocation.
+          if (entriesById.get(entry.id) !== entry || isHidden(entry)) {
+            return {
+              kind: "result",
+              result: {
+                ok: false,
+                ref: entry.ref,
+                action: step.action,
+                error: "not-found",
+              },
+            };
           }
-        }
-        if (
-          entry.ref !== authReq.ref ||
-          turnResolved.action !== authReq.action ||
-          approvedArgsJson === undefined ||
-          finalArgsJson !== approvedArgsJson ||
-          entry.scope.confirm !== authReq.confirm
-        ) {
-          return {
-            ok: false,
-            ref: entry.ref,
-            action: step.action,
-            error: "confirmation-denied",
-            detail:
-              "Live control state changed after approval; fresh confirmation required",
-          };
-        }
-        if (approvedValidatedArgs !== undefined) {
-          finalArgs.splice(0, finalArgs.length, ...approvedValidatedArgs);
-        }
-      } else if (entry.scope.confirm && entry.scope.confirm !== authReq.confirm) {
-        return {
-          ok: false,
-          ref: entry.ref,
-          action: step.action,
-          error: "confirmation-denied",
-          detail:
-            "Control gained or changed confirmation requirement while queued; fresh confirmation required",
-        };
-      } else if (
-        options.allow &&
-        (turnResolved.action !== authReq.action ||
-          !deepSameValue(finalArgs, authReq.args))
-      ) {
-        // Reauthorize with the host `allow` policy whenever state-dependent resolution
-        // (e.g. concurrent `toggle` flipping `setChecked(true)` -> `setChecked(false)`)
-        // changed the effective action or arguments while queued for this turn.
-        const freshReq: AgentActionRequest = {
-          ref: entry.ref,
-          component: entry.component,
-          label: readLabel(entry),
-          section: entry.scope.section,
-          action: turnResolved.action,
-          args: [...finalArgs],
-          confirm: entry.scope.confirm,
-        };
-        const reDecision = await options.allow(freshReq);
-        if (reDecision !== true) {
-          return {
-            ok: false,
-            ref: entry.ref,
-            action: step.action,
-            error: "confirmation-denied",
-          };
-        }
-        // Re-verify control liveness and non-drift after awaiting reauthorization.
-        if (entriesById.get(entry.id) !== entry || isHidden(entry)) {
-          return {
-            ok: false,
-            ref: entry.ref,
-            action: step.action,
-            error: "not-found",
-          };
-        }
-        if (isDisabled(entry)) {
-          return {
-            ok: false,
-            ref: entry.ref,
-            action: step.action,
-            error: "disabled",
-          };
-        }
-        const postReauthState = readRawState(entry);
-        const postReauthResolved = resolveActionSynonym(
-          step.action,
-          rawArgs,
-          listActions(entry),
-          postReauthState
-        );
-        if (!postReauthResolved) {
-          return {
-            ok: false,
-            ref: entry.ref,
-            action: step.action,
-            error: "confirmation-denied",
-            detail:
-              "Live control state changed during reauthorization; fresh confirmation required",
-          };
-        }
-        // Revalidate closed items & canonicalized args post-reauthorization so removed,
-        // disabled, or remapped options can never invoke with stale canonical values.
-        const postReauthItems = readItems(entry);
-        const postReauthClosed = Boolean(
-          entry.external?.closed ?? entry.instance?.agent?.closed
-        );
-        const postReauthArgs = [...postReauthResolved.args];
-        const postReauthClosedErr = validateClosedItem(
-          postReauthClosed,
-          postReauthItems,
-          postReauthResolved.action,
-          postReauthArgs
-        );
-        if (postReauthClosedErr) {
-          return {
-            ok: false,
-            ref: entry.ref,
-            action: step.action,
-            error: postReauthClosedErr,
-          };
-        }
-        if (
-          postReauthClosed &&
-          (postReauthResolved.action === "setValue" ||
-            postReauthResolved.action === "select")
-        ) {
-          const canonical = resolveClosedItemValue(
-            postReauthItems,
-            postReauthArgs[0]
+          if (isDisabled(entry)) {
+            return {
+              kind: "result",
+              result: {
+                ok: false,
+                ref: entry.ref,
+                action: step.action,
+                error: "disabled",
+              },
+            };
+          }
+          const turnActions = listActions(entry);
+          const beforeState = readRawState(entry);
+          const turnResolved = resolveActionSynonym(
+            step.action,
+            rawArgs,
+            turnActions,
+            beforeState
           );
-          if (canonical !== undefined) {
-            postReauthArgs[0] = canonical;
+          if (!turnResolved) {
+            return {
+              kind: "result",
+              result: {
+                ok: false,
+                ref: entry.ref,
+                action: step.action,
+                error: "unsupported-action",
+              },
+            };
           }
-        }
-        if (
-          postReauthResolved.action !== turnResolved.action ||
-          !deepSameValue(postReauthArgs, finalArgs) ||
-          entry.scope.confirm !== freshReq.confirm
-        ) {
-          return {
-            ok: false,
-            ref: entry.ref,
-            action: step.action,
-            error: "confirmation-denied",
-            detail:
-              "Live control state changed during reauthorization; fresh confirmation required",
-          };
-        }
-      }
-
-      const beforeVersion = entry.instance?.store.version();
-      const beforeCommit = lastCommitById.get(entry.id) ?? 0;
-      const beforeExtChange = lastExternalChangeById.get(entry.id) ?? 0;
-      const beforeVisibleStates = batchChanges
-        ? snapshotVisibleRedactedStates()
-        : undefined;
-      const invokeChangeStart = batchChanges ? batchChanges.length : 0;
-      const myWriteToken = ++nextWriteToken;
-      entry.lastWriteToken = myWriteToken;
-      const mutation = inferStateMutation(
-        turnResolved.action,
-        finalArgs,
-        beforeState,
-        entry
-      );
-
-      let ok = true;
-      let error: string | undefined;
-      const deferredQueue = batchChanges ? ([] as ObservedChange[]) : undefined;
-      if (deferredQueue) deferredObserverStack.push(deferredQueue);
-
-      try {
-        // Capture strictly during the synchronous `withSource("agent", ...)` invocation window
-        // while deferring public observer callbacks until after reconciliation so even silent
-        // subscriber writes never leak into `actBatch().changes`.
-        const prevBatchCollector = activeBatchCollector;
-        activeBatchCollector = batchChanges;
-        const prevActiveToken = activeInvokeWriteToken;
-        activeInvokeWriteToken = myWriteToken;
-        try {
-          withSource("agent", () => {
-            try {
-              if (entry.external) {
-                const fn = entry.external.actions[turnResolved.action];
-                const res = fn(...finalArgs);
-                if (res === false) {
-                  ok = false;
-                  error = "canceled";
-                }
-              } else if (entry.instance) {
-                const api = entry.instance.api as Record<
-                  string,
-                  (...a: any[]) => unknown
-                >;
-                const res = api[turnResolved.action](...finalArgs);
-                if (res === false) {
-                  ok = false;
-                  error = "canceled";
-                }
-              }
-            } catch (err) {
-              ok = false;
-              error = err instanceof Error ? err.message : String(err);
-            }
-          });
-        } finally {
-          activeInvokeWriteToken = prevActiveToken;
-          activeBatchCollector = prevBatchCollector;
-        }
-
-        // Diff synchronous invocation effects immediately (BEFORE async `settleTick` timers)
-        // and scrub both endpoints of any event on controls that were secret before or after.
-        let observedPublicKeys: Map<string, Set<string>> | undefined;
-        if (batchChanges && beforeVisibleStates) {
-          observedPublicKeys = finalizeTsxInvokeChanges(
-            beforeVisibleStates,
-            invokeChangeStart,
-            batchChanges,
-            myWriteToken,
-            !ok
+          const liveItems = readItems(entry);
+          const liveClosed = Boolean(
+            entry.external?.closed ?? entry.instance?.agent?.closed
           );
-        }
-
-        if (ok) {
-          const settleEntry = batchChanges
-            ? { collector: batchChanges, writeToken: myWriteToken }
-            : undefined;
-          if (settleEntry) {
-            activeSettleCollectors.push(settleEntry);
+          const finalArgs = [...turnResolved.args];
+          const liveClosedErr = validateClosedItem(
+            liveClosed,
+            liveItems,
+            turnResolved.action,
+            finalArgs
+          );
+          if (liveClosedErr) {
+            return {
+              kind: "result",
+              result: {
+                ok: false,
+                ref: entry.ref,
+                action: step.action,
+                error: liveClosedErr,
+              },
+            };
           }
-          try {
-            await settleTick();
-
-            // Post-action settle & key-specific verification (with bounded async patience).
-            if (mutation.verifiable && !mutation.isIdempotent) {
-              const checkTook = (): boolean => {
-                const stillMounted = entriesById.get(entry.id) === entry;
-                if (!stillMounted) return true;
-                const afterState = readRawState(entry);
-                const mutationKeyChanged = mutation.key
-                  ? !sameSlotState(
-                      beforeState[mutation.key],
-                      afterState[mutation.key]
-                    )
-                  : !sameSlotState(beforeState, afterState);
-
-                if (entry.instance) {
-                  const afterVersion = entry.instance.store.version();
-                  const stateChanged = mutation.key
-                    ? mutationKeyChanged
-                    : afterVersion !== beforeVersion || mutationKeyChanged;
-                  const isControlledKey = Boolean(
-                    mutation.key &&
-                      entry.instance.controlledKeys.includes(mutation.key) &&
-                      (entry.instance.options() as Record<string, unknown>)[
-                        mutation.key
-                      ] !== undefined
-                  );
-                  const committed =
-                    (lastCommitById.get(entry.id) ?? 0) !== beforeCommit;
-                  return isControlledKey
-                    ? stateChanged
-                    : stateChanged || committed;
-                }
-
-                const extChanged =
-                  (lastExternalChangeById.get(entry.id) ?? 0) !== beforeExtChange;
-                return mutationKeyChanged || extChanged;
-              };
-
-              let took = checkTook();
-              const MAX_ASYNC_SETTLE_POLLS = 4;
-              for (
-                let attempt = 0;
-                !took && attempt < MAX_ASYNC_SETTLE_POLLS;
-                attempt++
-              ) {
-                if (typeof setTimeout === "function") {
-                  await new Promise<void>((resolve) => setTimeout(resolve, 4));
-                } else {
-                  await Promise.resolve();
-                }
-                took = checkTook();
-              }
-
-              if (!took) {
-                ok = false;
-                error = "did-not-take";
-              }
-            }
-          } finally {
-            if (settleEntry) {
-              const idx = activeSettleCollectors.lastIndexOf(settleEntry);
-              if (idx >= 0) activeSettleCollectors.splice(idx, 1);
-            }
-          }
-
-          // Re-scrub ALL captured refs after settle + verification (e.g. if settle masked a sibling).
-          if (batchChanges && beforeVisibleStates) {
-            const preSecrets = new Set<string>();
-            for (const [ref, snap] of beforeVisibleStates) {
-              if (snap.secret) preSecrets.add(ref);
-            }
-            scrubTsxBatchSecrets(batchChanges, invokeChangeStart, preSecrets);
-          }
-
-          // Reconcile the target control AND any siblings that emitted changes during this
-          // invocation (strictly gated by `lastWriteToken === myWriteToken` so unrelated later
-          // edits are never attributed to this batch, and including `did-not-take` so settled
-          // validation errors appear in `changes`).
           if (
-            (ok || error === "did-not-take") &&
-            batchChanges &&
-            beforeVisibleStates
+            liveClosed &&
+            (turnResolved.action === "setValue" ||
+              turnResolved.action === "select")
           ) {
-            const reconciledRefs = new Set<string>([entry.ref]);
-            reconcileSettledEntryChanges(
-              entry,
-              beforeVisibleStates,
-              myWriteToken,
-              invokeChangeStart,
-              batchChanges,
-              observedPublicKeys
-            );
-            for (let i = invokeChangeStart; i < batchChanges.length; i++) {
-              const sibRef = batchChanges[i].ref;
-              if (reconciledRefs.has(sibRef)) continue;
-              reconciledRefs.add(sibRef);
-              const sibEntry = entriesByRef.get(sibRef);
-              if (sibEntry) {
+            const canonical = resolveClosedItemValue(liveItems, finalArgs[0]);
+            if (canonical !== undefined) {
+              finalArgs[0] = canonical;
+            }
+          }
+
+          // Ensure post-reveal / post-async / post-queue live resolution still matches approval
+          // (and fail closed if the target gained a new `confirm` requirement while queued).
+          if (approvalBound) {
+            let finalArgsJson: string | undefined;
+            if (isJsonNativeValue(finalArgs)) {
+              try {
+                finalArgsJson = canonicalJsonStringify(finalArgs);
+              } catch {
+                finalArgsJson = undefined;
+              }
+            }
+            if (
+              entry.ref !== authReq.ref ||
+              turnResolved.action !== authReq.action ||
+              approvedArgsJson === undefined ||
+              finalArgsJson !== approvedArgsJson ||
+              entry.scope.confirm !== authReq.confirm
+            ) {
+              return {
+                kind: "result",
+                result: {
+                  ok: false,
+                  ref: entry.ref,
+                  action: step.action,
+                  error: "confirmation-denied",
+                  detail:
+                    "Live control state changed after approval; fresh confirmation required",
+                },
+              };
+            }
+            if (approvedValidatedArgs !== undefined) {
+              finalArgs.splice(0, finalArgs.length, ...approvedValidatedArgs);
+            }
+          } else if (
+            entry.scope.confirm &&
+            entry.scope.confirm !== expectedAuthConfirm
+          ) {
+            return {
+              kind: "result",
+              result: {
+                ok: false,
+                ref: entry.ref,
+                action: step.action,
+                error: "confirmation-denied",
+                detail:
+                  "Control gained or changed confirmation requirement while queued; fresh confirmation required",
+              },
+            };
+          } else if (
+            options.allow &&
+            (turnResolved.action !== expectedAuthAction ||
+              !deepSameValue(finalArgs, expectedAuthArgs) ||
+              entry.scope.confirm !== expectedAuthConfirm)
+          ) {
+            // Release the execution turn BEFORE awaiting `options.allow(...)` so a policy
+            // callback that awaits another `agent.act()` can never deadlock; once approved,
+            // we reacquire the turn and revalidate mounted/closed/canonical args + baseline.
+            if (reauthorizedStep) {
+              return {
+                kind: "result",
+                result: {
+                  ok: false,
+                  ref: entry.ref,
+                  action: step.action,
+                  error: "confirmation-denied",
+                  detail:
+                    "Live control state changed during reauthorization; fresh confirmation required",
+                },
+              };
+            }
+            return {
+              kind: "reauth",
+              req: {
+                ref: entry.ref,
+                component: entry.component,
+                label: readLabel(entry),
+                section: entry.scope.section,
+                action: turnResolved.action,
+                args: [...finalArgs],
+                confirm: entry.scope.confirm,
+              },
+            };
+          }
+
+          const beforeVersion = entry.instance?.store.version();
+          const beforeCommit = lastCommitById.get(entry.id) ?? 0;
+          const beforeExtChange = lastExternalChangeById.get(entry.id) ?? 0;
+          const beforeVisibleStates = batchChanges
+            ? snapshotVisibleRedactedStates()
+            : undefined;
+          const invokeChangeStart = batchChanges ? batchChanges.length : 0;
+          const myWriteToken = ++nextWriteToken;
+          entry.lastWriteToken = myWriteToken;
+          const mutation = inferStateMutation(
+            turnResolved.action,
+            finalArgs,
+            beforeState,
+            entry
+          );
+
+          let ok = true;
+          let error: string | undefined;
+          const deferredQueue = batchChanges
+            ? ([] as ObservedChange[])
+            : undefined;
+          if (deferredQueue) deferredObserverStack.push(deferredQueue);
+
+          try {
+            // Capture strictly during the synchronous `withSource("agent", ...)` invocation window
+            // while deferring public observer callbacks until after reconciliation so even silent
+            // subscriber writes never leak into `actBatch().changes`.
+            const prevBatchCollector = activeBatchCollector;
+            activeBatchCollector = batchChanges;
+            const prevActiveToken = activeInvokeWriteToken;
+            activeInvokeWriteToken = myWriteToken;
+            try {
+              withSource("agent", () => {
+                try {
+                  if (entry.external) {
+                    const fn = entry.external.actions[turnResolved.action];
+                    const res = fn(...finalArgs);
+                    if (res === false) {
+                      ok = false;
+                      error = "canceled";
+                    }
+                  } else if (entry.instance) {
+                    const api = entry.instance.api as Record<
+                      string,
+                      (...a: any[]) => unknown
+                    >;
+                    const res = api[turnResolved.action](...finalArgs);
+                    if (res === false) {
+                      ok = false;
+                      error = "canceled";
+                    }
+                  }
+                } catch (err) {
+                  ok = false;
+                  error = err instanceof Error ? err.message : String(err);
+                }
+              });
+            } finally {
+              activeInvokeWriteToken = prevActiveToken;
+              activeBatchCollector = prevBatchCollector;
+            }
+
+            // Diff synchronous invocation effects immediately (BEFORE async `settleTick` timers)
+            // and scrub both endpoints of any event on controls that were secret before or after.
+            let observedPublicKeys: Map<string, Set<string>> | undefined;
+            if (batchChanges && beforeVisibleStates) {
+              observedPublicKeys = finalizeTsxInvokeChanges(
+                beforeVisibleStates,
+                invokeChangeStart,
+                batchChanges,
+                myWriteToken,
+                !ok
+              );
+            }
+
+            if (ok) {
+              const settleEntry = batchChanges
+                ? { collector: batchChanges, writeToken: myWriteToken }
+                : undefined;
+              if (settleEntry) {
+                activeSettleCollectors.push(settleEntry);
+              }
+              try {
+                await settleTick();
+
+                // Post-action settle & key-specific verification (with bounded async patience).
+                if (mutation.verifiable && !mutation.isIdempotent) {
+                  const checkTook = (): boolean => {
+                    const stillMounted = entriesById.get(entry.id) === entry;
+                    if (!stillMounted) return true;
+                    const afterState = readRawState(entry);
+                    const mutationKeyChanged = mutation.key
+                      ? !sameSlotState(
+                          beforeState[mutation.key],
+                          afterState[mutation.key]
+                        )
+                      : !sameSlotState(beforeState, afterState);
+
+                    if (entry.instance) {
+                      const afterVersion = entry.instance.store.version();
+                      const stateChanged = mutation.key
+                        ? mutationKeyChanged
+                        : afterVersion !== beforeVersion || mutationKeyChanged;
+                      const isControlledKey = Boolean(
+                        mutation.key &&
+                          entry.instance.controlledKeys.includes(mutation.key) &&
+                          (entry.instance.options() as Record<string, unknown>)[
+                            mutation.key
+                          ] !== undefined
+                      );
+                      const committed =
+                        (lastCommitById.get(entry.id) ?? 0) !== beforeCommit;
+                      return isControlledKey
+                        ? stateChanged
+                        : stateChanged || committed;
+                    }
+
+                    const extChanged =
+                      (lastExternalChangeById.get(entry.id) ?? 0) !==
+                      beforeExtChange;
+                    return mutationKeyChanged || extChanged;
+                  };
+
+                  let took = checkTook();
+                  const MAX_ASYNC_SETTLE_POLLS = 4;
+                  for (
+                    let attempt = 0;
+                    !took && attempt < MAX_ASYNC_SETTLE_POLLS;
+                    attempt++
+                  ) {
+                    if (typeof setTimeout === "function") {
+                      await new Promise<void>((resolve) =>
+                        setTimeout(resolve, 4)
+                      );
+                    } else {
+                      await Promise.resolve();
+                    }
+                    took = checkTook();
+                  }
+
+                  if (!took) {
+                    ok = false;
+                    error = "did-not-take";
+                  }
+                }
+              } finally {
+                if (settleEntry) {
+                  const idx = activeSettleCollectors.lastIndexOf(settleEntry);
+                  if (idx >= 0) activeSettleCollectors.splice(idx, 1);
+                }
+              }
+
+              // Re-scrub ALL captured refs after settle + verification (e.g. if settle masked a sibling).
+              if (batchChanges && beforeVisibleStates) {
+                const preSecrets = new Set<string>();
+                for (const [ref, snap] of beforeVisibleStates) {
+                  if (snap.secret) preSecrets.add(ref);
+                }
+                scrubTsxBatchSecrets(batchChanges, invokeChangeStart, preSecrets);
+              }
+
+              // Reconcile the target control AND any siblings that emitted changes during this
+              // invocation (strictly gated by `lastWriteToken === myWriteToken` so unrelated later
+              // edits are never attributed to this batch, and including `did-not-take` so settled
+              // validation errors appear in `changes`).
+              if (
+                (ok || error === "did-not-take") &&
+                batchChanges &&
+                beforeVisibleStates
+              ) {
+                const reconciledRefs = new Set<string>([entry.ref]);
                 reconcileSettledEntryChanges(
-                  sibEntry,
+                  entry,
                   beforeVisibleStates,
                   myWriteToken,
                   invokeChangeStart,
                   batchChanges,
                   observedPublicKeys
                 );
+                for (let i = invokeChangeStart; i < batchChanges.length; i++) {
+                  const sibRef = batchChanges[i].ref;
+                  if (reconciledRefs.has(sibRef)) continue;
+                  reconciledRefs.add(sibRef);
+                  const sibEntry = entriesByRef.get(sibRef);
+                  if (sibEntry) {
+                    reconcileSettledEntryChanges(
+                      sibEntry,
+                      beforeVisibleStates,
+                      myWriteToken,
+                      invokeChangeStart,
+                      batchChanges,
+                      observedPublicKeys
+                    );
+                  }
+                }
+              }
+            }
+          } finally {
+            if (deferredQueue) {
+              const idx = deferredObserverStack.lastIndexOf(deferredQueue);
+              if (idx >= 0) deferredObserverStack.splice(idx, 1);
+              if (deferredQueue.length > 0) {
+                const preSecrets = new Set<string>();
+                if (beforeVisibleStates) {
+                  for (const [ref, snap] of beforeVisibleStates) {
+                    if (snap.secret) preSecrets.add(ref);
+                  }
+                }
+                flushDeferredTsxObservers(deferredQueue, preSecrets);
               }
             }
           }
-        }
-      } finally {
-        if (deferredQueue) {
-          const idx = deferredObserverStack.lastIndexOf(deferredQueue);
-          if (idx >= 0) deferredObserverStack.splice(idx, 1);
-          if (deferredQueue.length > 0) {
-            const preSecrets = new Set<string>();
-            if (beforeVisibleStates) {
-              for (const [ref, snap] of beforeVisibleStates) {
-                if (snap.secret) preSecrets.add(ref);
-              }
-            }
-            flushDeferredTsxObservers(deferredQueue, preSecrets);
+
+          let state: Record<string, unknown> | undefined;
+          if (ok && entriesById.get(entry.id) === entry) {
+            state = extractRedactedState(serializeEntry(entry));
           }
+
+          return {
+            kind: "result",
+            result: {
+              ok,
+              ref: entry.ref,
+              action: step.action,
+              ...(error ? { error } : {}),
+              ...(state ? { state } : {}),
+            },
+          };
         }
+      );
+
+      if (turnOutcome.kind === "result") {
+        return turnOutcome.result;
       }
 
-      let state: Record<string, unknown> | undefined;
-      if (ok && entriesById.get(entry.id) === entry) {
-        state = extractRedactedState(serializeEntry(entry));
+      // Run reauthorization strictly outside `withExecutionTurn` so nested/concurrent
+      // `act()` calls inside `options.allow(...)` never deadlock; then loop to reacquire
+      // the turn, revalidate closed/canonical args, and capture a fresh `beforeState`.
+      const reDecision = await options.allow!(turnOutcome.req);
+      if (reDecision !== true) {
+        return {
+          ok: false,
+          ref: entry.ref,
+          action: step.action,
+          error: "confirmation-denied",
+        };
       }
-
-      return {
-        ok,
-        ref: entry.ref,
-        action: step.action,
-        ...(error ? { error } : {}),
-        ...(state ? { state } : {}),
-      };
-    });
+      expectedAuthAction = turnOutcome.req.action;
+      expectedAuthArgs = [...turnOutcome.req.args];
+      expectedAuthConfirm = turnOutcome.req.confirm;
+      reauthorizedStep = true;
+    }
   }
 
   return {
