@@ -640,8 +640,9 @@ impl McpBridge {
                     "changes": changes
                 }));
             };
-            // When waiting on an `expect` predicate, reserve a small tail window so a
-            // silent `pending_fn`/`error_fn` transition can still be verified before timeout.
+            // When waiting on an `expect` predicate in the tail window, check the predicate
+            // without returning early on false; keep waiting for events or rechecks until
+            // the actual deadline expires.
             if let (Some(r), Some(exp)) = (expect_target, expected.as_ref())
                 && rem <= PREDICATE_RESERVE
             {
@@ -655,12 +656,41 @@ impl McpBridge {
                             "changes": changes
                         }));
                     }
-                    Ok(Some(false)) | Ok(None) => {
+                    Ok(None) => {
                         return Ok(json!({
                             "matched": false,
                             "timedOut": true,
                             "changes": changes
                         }));
+                    }
+                    Ok(Some(false)) => {
+                        let Some(tail_rem) = remaining_budget(deadline) else {
+                            return Ok(json!({
+                                "matched": false,
+                                "timedOut": true,
+                                "changes": changes
+                            }));
+                        };
+                        let poll_slice = tail_rem.min(Duration::from_millis(5));
+                        match wait_client.read_event_until(Instant::now() + poll_slice) {
+                            Ok(ev) if ev.subscription_id == sub_id => {
+                                changes.push(ev.data);
+                            }
+                            Ok(_) => {}
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                ) => {}
+                            Err(err) => {
+                                let unsub_id = next_req_id();
+                                unobserve_within_budget(&mut wait_client, unsub_id, deadline);
+                                return Err(format!(
+                                    "IPC `observe` stream failed while waiting: {err}"
+                                ));
+                            }
+                        }
+                        continue;
                     }
                     Err(e) => {
                         let unsub_id = next_req_id();

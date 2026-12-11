@@ -581,10 +581,13 @@ function createSlotRenderer<
       const explicitRestTestId = (rest as { testID?: string }).testID;
       const derivedTestId =
         explicitRestTestId ??
-        (slotName !== "root" &&
-        rootTestId &&
+        (rootTestId &&
         (typeof own.value === "string" || typeof own.value === "number")
-          ? `${rootTestId}.${own.value}`
+          ? slotName === "tab" || slotName === "item" || slotName === "option"
+            ? `${rootTestId}.${own.value}`
+            : slotName === "panel"
+              ? `${rootTestId}.panel.${own.value}`
+              : undefined
           : undefined);
 
       if (target === "input") {

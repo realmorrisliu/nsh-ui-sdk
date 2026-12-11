@@ -1737,17 +1737,31 @@ export function createAgentRegistryApi(): Agent {
 
   function snapshotVisibleRedactedStates(): Map<
     string,
-    { entry: RegistryEntry; comp: AgentComponent; state: Record<string, unknown> }
+    {
+      entry: RegistryEntry;
+      comp: AgentComponent;
+      state: Record<string, unknown>;
+      raw: Record<string, unknown>;
+      secret: boolean;
+    }
   > {
     const out = new Map<
       string,
-      { entry: RegistryEntry; comp: AgentComponent; state: Record<string, unknown> }
+      {
+        entry: RegistryEntry;
+        comp: AgentComponent;
+        state: Record<string, unknown>;
+        raw: Record<string, unknown>;
+        secret: boolean;
+      }
     >();
     for (const entry of entriesByRef.values()) {
       if (isHidden(entry)) continue;
+      const raw = readRawState(entry);
+      const secret = isSecret(entry);
       const comp = serializeEntry(entry);
       const state = extractRedactedState(comp) ?? {};
-      out.set(entry.ref, { entry, comp, state });
+      out.set(entry.ref, { entry, comp, state, raw, secret });
     }
     return out;
   }
@@ -2263,6 +2277,60 @@ export function createAgentRegistryApi(): Agent {
       unsubInvoke?.();
     }
 
+    // Diff synchronous invocation effects immediately (BEFORE async `settleTick` timers)
+    // so unrelated background/pointer updates during async timers are never attributed to
+    // the agent, and apply event-level secret redaction to BOTH endpoints if secret before or after.
+    if (batchChanges && beforeVisibleStates) {
+      const afterVisibleStates = snapshotVisibleRedactedStates();
+      for (const [ref, after] of afterVisibleStates) {
+        const before = beforeVisibleStates.get(ref);
+        if (!before) continue;
+        const secretEvent = before.secret || after.secret;
+        const keys = new Set([
+          ...Object.keys(before.raw),
+          ...Object.keys(after.raw),
+          ...Object.keys(before.state),
+          ...Object.keys(after.state),
+        ]);
+        for (const key of keys) {
+          if (RESERVED_COMPONENT_FIELDS.has(key)) continue;
+          const rawPrev = key in before.raw ? before.raw[key] : (key in before.state ? before.state[key] : null);
+          const rawNext = key in after.raw ? after.raw[key] : (key in after.state ? after.state[key] : null);
+          if (sameValue(rawPrev, rawNext)) continue;
+          const prevVal = secretEvent
+            ? REDACTED
+            : key in before.state
+              ? before.state[key]
+              : rawPrev;
+          const nextVal = secretEvent
+            ? REDACTED
+            : key in after.state
+              ? after.state[key]
+              : rawNext;
+          const alreadyCaptured = batchChanges
+            .slice(invokeChangeStart)
+            .some(
+              (c) =>
+                c.ref === ref && c.key === key && sameValue(c.value, nextVal)
+            );
+          if (!alreadyCaptured) {
+            batchChanges.push({
+              ref,
+              component: after.comp.component,
+              id: after.entry.id,
+              ...(after.comp.label ? { label: after.comp.label } : {}),
+              ...(after.comp.section ? { section: after.comp.section } : {}),
+              key,
+              value: nextVal,
+              previous: prevVal,
+              reason: "agent-action",
+              source: "agent",
+            });
+          }
+        }
+      }
+    }
+
     if (ok) {
       await settleTick();
 
@@ -2312,43 +2380,6 @@ export function createAgentRegistryApi(): Agent {
         if (!took) {
           ok = false;
           error = "did-not-take";
-        }
-      }
-    }
-
-    if (batchChanges && beforeVisibleStates) {
-      const afterVisibleStates = snapshotVisibleRedactedStates();
-      for (const [ref, after] of afterVisibleStates) {
-        const before = beforeVisibleStates.get(ref);
-        if (!before) continue;
-        const keys = new Set([
-          ...Object.keys(before.state),
-          ...Object.keys(after.state),
-        ]);
-        for (const key of keys) {
-          const prevVal = key in before.state ? before.state[key] : null;
-          const nextVal = key in after.state ? after.state[key] : null;
-          if (sameValue(prevVal, nextVal)) continue;
-          const alreadyCaptured = batchChanges
-            .slice(invokeChangeStart)
-            .some(
-              (c) =>
-                c.ref === ref && c.key === key && sameValue(c.value, nextVal)
-            );
-          if (!alreadyCaptured) {
-            batchChanges.push({
-              ref,
-              component: after.comp.component,
-              id: after.entry.id,
-              ...(after.comp.label ? { label: after.comp.label } : {}),
-              ...(after.comp.section ? { section: after.comp.section } : {}),
-              key,
-              value: nextVal,
-              previous: prevVal,
-              reason: "agent-action",
-              source: "agent",
-            });
-          }
         }
       }
     }

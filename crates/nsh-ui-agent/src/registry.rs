@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,6 +35,10 @@ fn confirm_token_error_detail(err: ConfirmTokenError) -> &'static str {
 
 thread_local! {
     static ACTIVE_SOURCE: Cell<Option<ChangeSource>> = const { Cell::new(None) };
+    // Per-thread active batch change collector keyed by registry instance_id, so
+    // `ActResult.changes` captures ONLY events emitted during this thread's `act_batch`
+    // and never mixes concurrent pointer or sibling-client updates.
+    static ACTIVE_BATCH_CHANGES: RefCell<Option<(u64, Vec<ObservedChange>)>> = const { RefCell::new(None) };
 }
 
 struct SourceResetGuard(Option<ChangeSource>);
@@ -1505,6 +1509,16 @@ impl AgentRegistry {
             source,
         };
 
+        let registry_id = self.instance_id();
+        ACTIVE_BATCH_CHANGES.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if let Some((active_reg_id, buf)) = guard.as_mut()
+                && *active_reg_id == registry_id
+            {
+                buf.push(change.clone());
+            }
+        });
+
         for sub in subs {
             if matches_observe_options(&change, &sub.options) {
                 (sub.listener)(&change);
@@ -1987,18 +2001,39 @@ impl AgentRegistry {
             inner.live_order.iter().cloned().collect()
         };
 
-        let captured_changes: Arc<Mutex<Vec<ObservedChange>>> = Arc::new(Mutex::new(Vec::new()));
-        let captured_writer = Arc::clone(&captured_changes);
-        let _observe_guard = self.observe(
-            move |change| {
-                captured_writer
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(change.clone());
-            },
-            ObserveOptions::default(),
-        );
+        struct BatchCollectorGuard {
+            prev: Option<(u64, Vec<ObservedChange>)>,
+        }
+        impl BatchCollectorGuard {
+            fn enter(registry_id: u64) -> Self {
+                let prev = ACTIVE_BATCH_CHANGES
+                    .with(|slot| slot.borrow_mut().replace((registry_id, Vec::new())));
+                Self { prev }
+            }
+            fn finish(mut self) -> Vec<ObservedChange> {
+                let taken = ACTIVE_BATCH_CHANGES.with(|slot| slot.borrow_mut().take());
+                let prev = self.prev.take();
+                ACTIVE_BATCH_CHANGES.with(|slot| {
+                    *slot.borrow_mut() = prev;
+                });
+                taken.map(|(_, v)| v).unwrap_or_default()
+            }
+        }
+        impl Drop for BatchCollectorGuard {
+            fn drop(&mut self) {
+                if let Some(prev) = self.prev.take() {
+                    ACTIVE_BATCH_CHANGES.with(|slot| {
+                        *slot.borrow_mut() = Some(prev);
+                    });
+                } else {
+                    ACTIVE_BATCH_CHANGES.with(|slot| {
+                        let _ = slot.borrow_mut().take();
+                    });
+                }
+            }
+        }
 
+        let collector = BatchCollectorGuard::enter(self.instance_id());
         let exec_source = options.source.unwrap_or(ChangeSource::Agent);
         let mut results = Vec::with_capacity(steps.len());
         let mut stopped_at = None;
@@ -2006,8 +2041,8 @@ impl AgentRegistry {
         for (idx, step) in steps.iter().enumerate() {
             // Snapshot all visible live controls per step (strictly outside `self.inner` lock):
             // - `auto_observe` entries emit into the live observe stream when unchanged explicitly
-            // - ALL visible entries diff into `ActResult.changes` (deduped per key) even without
-            //   `auto_observe` or when another key on the same control emitted an explicit event.
+            // - ALL visible entries diff into `ActResult.changes` (deduped per key, applying
+            //   event-level secret redaction to BOTH endpoints if secret before or after).
             let visible_before = {
                 let entries_with_seq = {
                     let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2025,19 +2060,18 @@ impl AgentRegistry {
                     .filter(|(e, _)| !is_hidden(e))
                     .map(|(e, seq)| {
                         let raw = read_raw_state(&e);
+                        let was_secret = is_secret(&e, &raw);
                         let comp = serialize_entry(&e);
-                        (e, raw, comp, seq)
+                        (e, raw, was_secret, comp, seq)
                     })
                     .collect::<Vec<_>>()
             };
-            let step_change_start = captured_changes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .len();
+            let step_change_start = ACTIVE_BATCH_CHANGES
+                .with(|slot| slot.borrow().as_ref().map(|(_, v)| v.len()).unwrap_or(0));
 
             let result = self.execute_step(step, &options);
 
-            for (entry, before_raw, before_comp, before_seq) in visible_before {
+            for (entry, before_raw, was_secret, before_comp, before_seq) in visible_before {
                 let still_live = {
                     let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     inner
@@ -2051,39 +2085,62 @@ impl AgentRegistry {
                 if entry.auto_observe {
                     self.emit_auto_observe_diff(&entry, &before_raw, before_seq, exec_source);
                 }
+                let after_raw = read_raw_state(&entry);
+                let now_secret = is_secret(&entry, &after_raw);
+                let secret_event = was_secret || now_secret;
                 let after_comp = serialize_entry(&entry);
-                let mut keys: Vec<&String> = before_comp
-                    .state
+
+                let mut keys: Vec<&String> = before_raw
                     .keys()
+                    .chain(after_raw.keys())
+                    .chain(before_comp.state.keys())
                     .chain(after_comp.state.keys())
                     .collect();
                 keys.sort();
                 keys.dedup();
-                let mut captured = captured_changes.lock().unwrap_or_else(|e| e.into_inner());
-                for key in keys {
-                    let prev_val = before_comp.state.get(key).cloned().unwrap_or(Value::Null);
-                    let next_val = after_comp.state.get(key).cloned().unwrap_or(Value::Null);
-                    if prev_val == next_val {
-                        continue;
-                    }
-                    let already_captured = captured[step_change_start..].iter().any(|c| {
-                        c.r#ref == after_comp.r#ref && c.key == *key && c.value == next_val
-                    });
-                    if !already_captured {
-                        captured.push(ObservedChange {
-                            r#ref: after_comp.r#ref.clone(),
-                            component: after_comp.component.clone(),
-                            id: entry.id.clone(),
-                            label: after_comp.label.clone(),
-                            section: after_comp.section.clone(),
-                            key: key.clone(),
-                            value: next_val,
-                            previous: prev_val,
-                            reason: "agent-action".to_string(),
-                            source: exec_source,
+                ACTIVE_BATCH_CHANGES.with(|slot| {
+                    let mut guard = slot.borrow_mut();
+                    let Some((_, captured)) = guard.as_mut() else {
+                        return;
+                    };
+                    for key in keys {
+                        if is_reserved_component_field(key) {
+                            continue;
+                        }
+                        let raw_prev = before_raw.get(key).cloned().unwrap_or(Value::Null);
+                        let raw_next = after_raw.get(key).cloned().unwrap_or(Value::Null);
+                        if raw_prev == raw_next {
+                            continue;
+                        }
+                        let prev_val = if secret_event {
+                            Value::String(REDACTED.to_string())
+                        } else {
+                            before_comp.state.get(key).cloned().unwrap_or(raw_prev)
+                        };
+                        let next_val = if secret_event {
+                            Value::String(REDACTED.to_string())
+                        } else {
+                            after_comp.state.get(key).cloned().unwrap_or(raw_next)
+                        };
+                        let already_captured = captured[step_change_start..].iter().any(|c| {
+                            c.r#ref == after_comp.r#ref && c.key == *key && c.value == next_val
                         });
+                        if !already_captured {
+                            captured.push(ObservedChange {
+                                r#ref: after_comp.r#ref.clone(),
+                                component: after_comp.component.clone(),
+                                id: entry.id.clone(),
+                                label: after_comp.label.clone(),
+                                section: after_comp.section.clone(),
+                                key: key.clone(),
+                                value: next_val,
+                                previous: prev_val,
+                                reason: "agent-action".to_string(),
+                                source: exec_source,
+                            });
+                        }
                     }
-                }
+                });
             }
 
             let failed = !result.ok;
@@ -2094,11 +2151,7 @@ impl AgentRegistry {
             }
         }
 
-        drop(_observe_guard);
-        let changes = captured_changes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let changes = collector.finish();
 
         let appeared: Vec<String> = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());

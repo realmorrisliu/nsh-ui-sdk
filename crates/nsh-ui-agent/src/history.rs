@@ -182,14 +182,17 @@ impl AgentHistory {
             st.batches.pop_back()?
         };
 
-        // For each (ref, key), record the earliest `previous` value AND the final
-        // agent-written `value` so undo never overwrites later user/app edits.
-        let mut earliest_prev: Vec<(String, String, Value, Value)> = Vec::new();
+        // For each (ref, key), record the earliest `previous` value, the final agent-written
+        // `value`, and whether any intervening non-agent edit broke the chain (`ch.previous != prior_val`).
+        let mut earliest_prev: Vec<(String, String, Value, Value, bool)> = Vec::new();
         let mut index_by_pair: std::collections::HashMap<(String, String), usize> =
             std::collections::HashMap::new();
         for ch in &batch.changes {
             let pair = (ch.r#ref.clone(), ch.key.clone());
             if let Some(&idx) = index_by_pair.get(&pair) {
+                if ch.previous != earliest_prev[idx].3 {
+                    earliest_prev[idx].4 = true;
+                }
                 earliest_prev[idx].3 = ch.value.clone();
             } else {
                 let idx = earliest_prev.len();
@@ -199,6 +202,7 @@ impl AgentHistory {
                     ch.key.clone(),
                     ch.previous.clone(),
                     ch.value.clone(),
+                    false,
                 ));
             }
         }
@@ -218,7 +222,11 @@ impl AgentHistory {
         let mut steps = Vec::new();
         let mut skipped = 0usize;
         let mut conflicts = 0usize;
-        for (ref_id, key, prev, expected_current) in earliest_prev {
+        for (ref_id, key, prev, expected_current, broken_chain) in earliest_prev {
+            if broken_chain {
+                conflicts += 1;
+                continue;
+            }
             let Some(comp) = live_by_ref.get(ref_id.as_str()) else {
                 skipped += 1;
                 continue;

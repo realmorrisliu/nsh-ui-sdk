@@ -1,7 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -34,9 +35,36 @@ const CONNECTION_READ_POLL_TIMEOUT: Duration = Duration::from_millis(250);
 const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+#[repr(C)]
+struct PollFd {
+    fd: std::ffi::c_int,
+    events: i16,
+    revents: i16,
+}
+
 unsafe extern "C" {
     fn atexit(cb: extern "C" fn()) -> std::ffi::c_int;
     fn geteuid() -> u32;
+    fn socket(
+        domain: std::ffi::c_int,
+        ty: std::ffi::c_int,
+        protocol: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
+    fn connect(
+        sockfd: std::ffi::c_int,
+        addr: *const std::ffi::c_void,
+        addrlen: u32,
+    ) -> std::ffi::c_int;
+    fn poll(fds: *mut PollFd, nfds: usize, timeout: std::ffi::c_int) -> std::ffi::c_int;
+    fn close(fd: std::ffi::c_int) -> std::ffi::c_int;
+    fn getsockopt(
+        sockfd: std::ffi::c_int,
+        level: std::ffi::c_int,
+        optname: std::ffi::c_int,
+        optval: *mut std::ffi::c_void,
+        optlen: *mut u32,
+    ) -> std::ffi::c_int;
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
@@ -46,14 +74,222 @@ unsafe extern "C" {
         target_os = "dragonfly"
     ))]
     fn getpeereid(fildes: std::ffi::c_int, euid: *mut u32, egid: *mut u32) -> std::ffi::c_int;
+}
+
+struct OwnedRawFd(RawFd);
+impl OwnedRawFd {
+    fn into_raw(self) -> RawFd {
+        let fd = self.0;
+        std::mem::forget(self);
+        fd
+    }
+}
+impl Drop for OwnedRawFd {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an owned open socket descriptor.
+        unsafe {
+            close(self.0);
+        }
+    }
+}
+
+fn connect_unix_nonblocking_until(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+    const AF_UNIX: std::ffi::c_int = 1;
+    const SOCK_STREAM: std::ffi::c_int = 1;
+    const F_GETFL: std::ffi::c_int = 3;
+    const F_SETFL: std::ffi::c_int = 4;
+    const POLLOUT: i16 = 0x0004;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const O_NONBLOCK: std::ffi::c_int = 0x0004;
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn getsockopt(
-        sockfd: std::ffi::c_int,
-        level: std::ffi::c_int,
-        optname: std::ffi::c_int,
-        optval: *mut std::ffi::c_void,
-        optlen: *mut u32,
-    ) -> std::ffi::c_int;
+    const O_NONBLOCK: std::ffi::c_int = 0x0800;
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const SOL_SOCKET: std::ffi::c_int = 0xffff;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const SOL_SOCKET: std::ffi::c_int = 1;
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const SO_ERROR: std::ffi::c_int = 0x1007;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const SO_ERROR: std::ffi::c_int = 4;
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    #[repr(C)]
+    struct SockAddrUn {
+        sun_len: u8,
+        sun_family: u8,
+        sun_path: [u8; 104],
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[repr(C)]
+    struct SockAddrUn {
+        sun_family: u16,
+        sun_path: [u8; 108],
+    }
+
+    let path_bytes = path.as_os_str().as_bytes();
+    if path_bytes.is_empty() || path_bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Unix socket path",
+        ));
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    let (addr, addr_len) = {
+        if path_bytes.len() >= 104 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path must be shorter than SUN_LEN",
+            ));
+        }
+        let mut sun_path = [0u8; 104];
+        sun_path[..path_bytes.len()].copy_from_slice(path_bytes);
+        let len = (2 + path_bytes.len() + 1) as u8;
+        (
+            SockAddrUn {
+                sun_len: len,
+                sun_family: AF_UNIX as u8,
+                sun_path,
+            },
+            u32::from(len),
+        )
+    };
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (addr, addr_len) = {
+        if path_bytes.len() >= 108 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path must be shorter than SUN_LEN",
+            ));
+        }
+        let mut sun_path = [0u8; 108];
+        sun_path[..path_bytes.len()].copy_from_slice(path_bytes);
+        let len = (2 + path_bytes.len() + 1) as u32;
+        (
+            SockAddrUn {
+                sun_family: AF_UNIX as u16,
+                sun_path,
+            },
+            len,
+        )
+    };
+
+    // SAFETY: Standard POSIX AF_UNIX stream socket creation and non-blocking connect + poll.
+    let raw_fd = unsafe { socket(AF_UNIX, SOCK_STREAM, 0) };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = OwnedRawFd(raw_fd);
+
+    let orig_flags = unsafe { fcntl(fd.0, F_GETFL, 0) };
+    if orig_flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { fcntl(fd.0, F_SETFL, orig_flags | O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let rc = unsafe { connect(fd.0, (&addr as *const SockAddrUn).cast(), addr_len) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        let in_progress =
+            err.kind() == io::ErrorKind::WouldBlock || matches!(err.raw_os_error(), Some(36 | 115));
+        if !in_progress {
+            return Err(err);
+        }
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "IPC connect exceeded deadline",
+                ));
+            }
+            let timeout_ms = rem.as_millis().min(i32::MAX as u128).max(1) as std::ffi::c_int;
+            let mut pfd = PollFd {
+                fd: fd.0,
+                events: POLLOUT,
+                revents: 0,
+            };
+            let prc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+            if prc < 0 {
+                let perr = io::Error::last_os_error();
+                if perr.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(perr);
+            }
+            if prc == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "IPC connect exceeded deadline",
+                ));
+            }
+            let mut so_err: std::ffi::c_int = 0;
+            let mut so_len = std::mem::size_of::<std::ffi::c_int>() as u32;
+            if unsafe {
+                getsockopt(
+                    fd.0,
+                    SOL_SOCKET,
+                    SO_ERROR,
+                    (&mut so_err as *mut std::ffi::c_int).cast(),
+                    &mut so_len,
+                )
+            } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if so_err != 0 {
+                return Err(io::Error::from_raw_os_error(so_err));
+            }
+            break;
+        }
+    }
+
+    if unsafe { fcntl(fd.0, F_SETFL, orig_flags) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is now a connected blocking AF_UNIX stream socket transferred exclusively to `UnixStream`.
+    Ok(unsafe { UnixStream::from_raw_fd(fd.into_raw()) })
 }
 
 fn current_euid() -> u32 {
@@ -228,8 +464,12 @@ pub fn discover_sockets_in(dir: &Path, probe_timeout: Duration) -> Vec<Discovere
         if !meta.file_type().is_socket() {
             continue;
         }
+        let deadline = Instant::now() + probe_timeout;
         let req = IpcRequest::new(IpcId::Number(1), "ping", json!({}));
-        let Ok(resp) = send_request(&path, &req, probe_timeout) else {
+        let Ok(mut client) = IpcClient::connect_until(&path, deadline) else {
+            continue;
+        };
+        let Ok(resp) = client.send_until(&req, deadline) else {
             continue;
         };
         if !resp.ok {
@@ -1240,34 +1480,10 @@ impl IpcClient {
         })
     }
 
-    /// Connects to `socket_path` bounded by an absolute `deadline`, returning `TimedOut`
-    /// if the underlying OS connect cannot complete before `deadline` (e.g., on Linux with
-    /// a saturated accept queue).
+    /// Connects to `socket_path` using a cancellable non-blocking socket + `poll()` bounded
+    /// by an absolute `deadline`, closing the socket immediately on timeout with zero leaked threads.
     pub fn connect_until(socket_path: impl AsRef<Path>, deadline: Instant) -> io::Result<Self> {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "IPC connect exceeded deadline",
-            ));
-        }
-        let path = socket_path.as_ref().to_path_buf();
-        let (tx, rx) = mpsc::sync_channel::<io::Result<UnixStream>>(1);
-        thread::spawn(move || {
-            let _ = tx.send(UnixStream::connect(&path));
-        });
-        let stream = match rx.recv_timeout(rem) {
-            Ok(res) => res?,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "IPC connect exceeded deadline",
-                ));
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(io::Error::other("IPC connect worker disconnected"));
-            }
-        };
+        let stream = connect_unix_nonblocking_until(socket_path.as_ref(), deadline)?;
         let post_rem = deadline.saturating_duration_since(Instant::now());
         if post_rem.is_zero() {
             return Err(io::Error::new(
