@@ -40,10 +40,12 @@ fn cli_arg_parsing_and_generic_socket_discovery() {
             socket_path,
             timeout,
             app_selector,
+            discovery_dir,
         } => {
             assert_eq!(socket_path, PathBuf::from("/tmp/custom.sock"));
             assert_eq!(timeout.as_millis(), 2500);
             assert!(app_selector.is_none());
+            assert!(discovery_dir.is_none());
         }
         other => panic!("unexpected action: {other:?}"),
     }

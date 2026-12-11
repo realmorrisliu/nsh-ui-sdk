@@ -38,6 +38,10 @@ pub struct BridgeConfig {
     /// Optional `(app_name, discovery_dir)` retained when `--app` was used (without
     /// explicit `--socket`) so reconnects can rediscover a restarted app's new PID socket.
     pub app_selector: Option<(String, PathBuf)>,
+    /// Optional discovery directory retained when the bridge auto-discovered a lone live
+    /// socket (without `--socket`, `--app`, or `NSH_AGENT_SOCKET`) so reconnects can
+    /// rediscover a restarted app on a new PID socket while leaving explicit paths pinned.
+    pub discovery_dir: Option<PathBuf>,
 }
 
 impl BridgeConfig {
@@ -46,6 +50,7 @@ impl BridgeConfig {
             socket_path: socket_path.into(),
             timeout: DEFAULT_TIMEOUT,
             app_selector: None,
+            discovery_dir: None,
         }
     }
 
@@ -60,6 +65,12 @@ impl BridgeConfig {
         discovery_dir: impl Into<PathBuf>,
     ) -> Self {
         self.app_selector = Some((app.into(), discovery_dir.into()));
+        self.discovery_dir = None;
+        self
+    }
+
+    pub fn with_discovery_dir(mut self, discovery_dir: impl Into<PathBuf>) -> Self {
+        self.discovery_dir = Some(discovery_dir.into());
         self
     }
 }
@@ -260,6 +271,7 @@ pub enum CliAction {
         socket_path: PathBuf,
         timeout: Duration,
         app_selector: Option<(String, PathBuf)>,
+        discovery_dir: Option<PathBuf>,
     },
     List {
         discovery_dir: PathBuf,
@@ -345,11 +357,23 @@ where
     }
 
     let socket_path = resolve_socket_path_in(socket.as_deref(), app.as_deref(), &discovery_dir)?;
-    let app_selector = if socket.as_deref().map(str::trim).is_none_or(str::is_empty) {
+    let has_explicit_socket = socket
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_env_socket = std::env::var(ENV_SOCKET_PATH)
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    let app_selector = if !has_explicit_socket {
         app.as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|a| (a.to_string(), discovery_dir))
+            .map(|a| (a.to_string(), discovery_dir.clone()))
+    } else {
+        None
+    };
+    let auto_discovery_dir = if !has_explicit_socket && app_selector.is_none() && !has_env_socket {
+        Some(discovery_dir)
     } else {
         None
     };
@@ -357,6 +381,7 @@ where
         socket_path,
         timeout: Duration::from_millis(timeout_ms),
         app_selector,
+        discovery_dir: auto_discovery_dir,
     })
 }
 
@@ -419,71 +444,141 @@ impl McpBridge {
             None => IpcClient::connect(path, timeout),
         };
 
-        let Some((app, dir)) = self.config.app_selector.clone() else {
-            return connect_once(&self.config.socket_path, self.config.timeout, deadline);
-        };
+        if let Some((app, dir)) = self.config.app_selector.clone() {
+            // Fast path: cached path still connects AND `ping` confirms compatible identity.
+            // Cap the cached-path probe to at most half the remaining deadline (<= 200ms)
+            // so a hung cached socket still leaves budget for rediscovering a healthy replacement.
+            let cached_deadline = deadline.map(|dl| {
+                let rem = dl.saturating_duration_since(Instant::now());
+                let probe_cap = (rem / 2)
+                    .min(Duration::from_millis(200))
+                    .max(Duration::from_millis(1));
+                Instant::now() + probe_cap
+            });
+            if let Ok(mut client) = connect_once(
+                &self.config.socket_path,
+                self.config.timeout,
+                cached_deadline,
+            ) && Self::verify_connected_app(
+                &mut client,
+                &self.config.socket_path,
+                &app,
+                cached_deadline,
+            )
+            .unwrap_or(false)
+            {
+                return Ok(client);
+            }
 
-        // Fast path: cached path still connects AND `ping` confirms compatible identity.
-        // Cap the cached-path probe to at most half the remaining deadline (<= 200ms)
-        // so a hung cached socket still leaves budget for rediscovering a healthy replacement.
-        let cached_deadline = deadline.map(|dl| {
-            let rem = dl.saturating_duration_since(Instant::now());
-            let probe_cap = (rem / 2)
-                .min(Duration::from_millis(200))
-                .max(Duration::from_millis(1));
-            Instant::now() + probe_cap
-        });
-        if let Ok(mut client) = connect_once(
-            &self.config.socket_path,
-            self.config.timeout,
-            cached_deadline,
-        ) && Self::verify_connected_app(
-            &mut client,
-            &self.config.socket_path,
-            &app,
-            cached_deadline,
-        )
-        .unwrap_or(false)
-        {
-            return Ok(client);
+            // Rediscover strictly within deadline and propagate timeouts separately from no-match.
+            if let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "IPC app rediscovery exceeded deadline",
+                ));
+            }
+            let updated = match resolve_socket_path_bounded(None, Some(&app), &dir, deadline) {
+                Ok(p) => p,
+                Err(msg) => {
+                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "IPC app rediscovery exceeded deadline",
+                        ));
+                    }
+                    return Err(io::Error::new(io::ErrorKind::NotFound, msg));
+                }
+            };
+            self.config.socket_path = updated;
+
+            let mut fresh = connect_once(&self.config.socket_path, self.config.timeout, deadline)?;
+            let matches =
+                Self::verify_connected_app(&mut fresh, &self.config.socket_path, &app, deadline)?;
+            if !matches {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Socket `{}` did not identify as app `{app}`",
+                        self.config.socket_path.display()
+                    ),
+                ));
+            }
+            return Ok(fresh);
         }
 
-        // Rediscover strictly within deadline and propagate timeouts separately from no-match.
-        if let Some(dl) = deadline
-            && Instant::now() >= dl
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "IPC app rediscovery exceeded deadline",
-            ));
-        }
-        let updated = match resolve_socket_path_bounded(None, Some(&app), &dir, deadline) {
-            Ok(p) => p,
-            Err(msg) => {
-                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        if let Some(dir) = self.config.discovery_dir.clone() {
+            // Auto-discovered bridge (no explicit `--socket` / `--app`): try cached path first,
+            // and if it disappeared (e.g. app restarted on a new PID path), rediscover a lone
+            // live socket in the same discovery directory.
+            let cached_deadline = deadline.map(|dl| {
+                let rem = dl.saturating_duration_since(Instant::now());
+                let probe_cap = (rem / 2)
+                    .min(Duration::from_millis(200))
+                    .max(Duration::from_millis(1));
+                Instant::now() + probe_cap
+            });
+            if let Ok(client) = connect_once(
+                &self.config.socket_path,
+                self.config.timeout,
+                cached_deadline,
+            ) {
+                return Ok(client);
+            }
+            if let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "IPC socket rediscovery exceeded deadline",
+                ));
+            }
+            let discovered = match deadline {
+                Some(dl) => discover_sockets_in_until(&dir, dl),
+                None => list_live_sockets_in(&dir),
+            };
+            match discovered.as_slice() {
+                [only] => {
+                    self.config.socket_path = only.path.clone();
+                    return connect_once(&self.config.socket_path, self.config.timeout, deadline);
+                }
+                [] => {
+                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "IPC socket rediscovery exceeded deadline",
+                        ));
+                    }
                     return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "IPC app rediscovery exceeded deadline",
+                        io::ErrorKind::NotFound,
+                        format!("no live nsh-agent socket found in `{}`", dir.display()),
                     ));
                 }
-                return Err(io::Error::new(io::ErrorKind::NotFound, msg));
+                many => {
+                    let labels: Vec<String> = many
+                        .iter()
+                        .map(|s| {
+                            format!(
+                                "{} ({})",
+                                s.app.as_deref().unwrap_or("unknown"),
+                                s.path.display()
+                            )
+                        })
+                        .collect();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "multiple live nsh-agent sockets found in `{}`: {}; pass `--app <name>` or `--socket <path>`",
+                            dir.display(),
+                            labels.join(", ")
+                        ),
+                    ));
+                }
             }
-        };
-        self.config.socket_path = updated;
-
-        let mut fresh = connect_once(&self.config.socket_path, self.config.timeout, deadline)?;
-        let matches =
-            Self::verify_connected_app(&mut fresh, &self.config.socket_path, &app, deadline)?;
-        if !matches {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "Socket `{}` did not identify as app `{app}`",
-                    self.config.socket_path.display()
-                ),
-            ));
         }
-        Ok(fresh)
+
+        connect_once(&self.config.socket_path, self.config.timeout, deadline)
     }
 
     /// Sends one `nsh-agent/0.3` request to the Unix domain socket, transparently

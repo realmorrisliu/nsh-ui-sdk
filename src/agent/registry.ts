@@ -1442,6 +1442,15 @@ function cloneStateValue(value: unknown, depth = 0): unknown {
   ) {
     return value;
   }
+  if (value instanceof Date) {
+    return new Date(value.getTime());
+  }
+  if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
+    return cloneStateValue(
+      (value as { toJSON: () => unknown }).toJSON(),
+      depth + 1
+    );
+  }
   if (Array.isArray(value)) {
     return value.map((item) => cloneStateValue(item, depth + 1));
   }
@@ -1513,6 +1522,9 @@ function deepSameValue(a: unknown, b: unknown, depth = 0): boolean {
     typeof b !== "object"
   ) {
     return false;
+  }
+  if (a instanceof Date || b instanceof Date) {
+    return a instanceof Date && b instanceof Date && sameValue(a.getTime(), b.getTime());
   }
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {

@@ -55,10 +55,13 @@ fn main() -> ExitCode {
             socket_path,
             timeout,
             app_selector,
+            discovery_dir,
         } => {
             let mut config = BridgeConfig::new(socket_path).with_timeout(timeout);
             if let Some((app, dir)) = app_selector {
                 config = config.with_app_selector(app, dir);
+            } else if let Some(dir) = discovery_dir {
+                config = config.with_discovery_dir(dir);
             }
             let mut bridge = McpBridge::new(config);
             let stdin = io::stdin();

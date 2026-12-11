@@ -632,9 +632,13 @@ impl AgentHistory {
         let clobbered_conflicts =
             find_clobbered_conflicts(&protected_conflicts, &touched_by_undo_steps);
         for &c_idx in &clobbered_conflicts {
-            let (_, _, _, restore_opt) = &protected_conflicts[c_idx];
+            let (ref_id, key, _, restore_opt) = &protected_conflicts[c_idx];
             if let Some(restore_step) = restore_opt {
-                let _ = run_single_undo_step(restore_step);
+                let restore_res = run_single_undo_step(restore_step);
+                touched_by_undo_steps.insert((ref_id.clone(), key.clone()));
+                for ev in restore_res.changes {
+                    touched_by_undo_steps.insert((ev.r#ref, ev.key));
+                }
             }
         }
 
