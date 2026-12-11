@@ -91,7 +91,11 @@ fn normalize_app_slug(app: &str) -> String {
 fn infer_app_from_socket_filename(socket_path: &Path) -> Option<String> {
     let stem = socket_path.file_stem().and_then(|s| s.to_str())?;
     let (prefix, suffix) = stem.rsplit_once('-')?;
-    if !prefix.is_empty() && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+    if !prefix.is_empty()
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && !prefix.eq_ignore_ascii_case("nsh-agent")
+    {
         Some(prefix.to_string())
     } else {
         None
@@ -365,6 +369,14 @@ where
     let has_env_socket = std::env::var(ENV_SOCKET_PATH)
         .ok()
         .is_some_and(|s| !s.trim().is_empty());
+    // Reject explicitly blank `--app=` / `--app "   "` when no `--socket` is provided
+    // instead of silently falling through to env or auto-discovery.
+    if !has_explicit_socket
+        && let Some(raw_app) = app.as_deref()
+        && raw_app.trim().is_empty()
+    {
+        return Err("application name for `--app` cannot be empty".to_string());
+    }
     let explicit_app = app
         .as_deref()
         .map(str::trim)
@@ -374,6 +386,7 @@ where
     // When neither `--socket`, `--app`, nor `NSH_AGENT_SOCKET` is given, inspect the
     // discovered lone socket once so we retain its original app identity (binding reconnects
     // strictly to that app instead of silently switching to an unrelated app on exit).
+    // Generic `nsh-agent-<pid>.sock` sockets without advertised `ping.app` stay pinned.
     let (socket_path, app_selector, auto_discovery_dir) = if !has_explicit_socket
         && explicit_app.is_none()
         && !has_env_socket
@@ -381,10 +394,11 @@ where
         let discovered = list_live_sockets_in(&discovery_dir);
         match discovered.as_slice() {
             [only] => {
-                let bound = only
-                    .app
-                    .clone()
-                    .or_else(|| infer_app_from_socket_filename(&only.path));
+                let bound = if only.app_advertised {
+                    only.app.clone()
+                } else {
+                    infer_app_from_socket_filename(&only.path)
+                };
                 let selector = bound.map(|a| (a, discovery_dir.clone()));
                 (only.path.clone(), selector, None)
             }
@@ -970,19 +984,23 @@ impl McpBridge {
                 .and_then(Value::as_str)
                 .filter(|r| is_runtime_ref(r))
                 .map(str::to_string);
-            let mut matched = resp
+            let matched = resp
                 .result
                 .as_ref()
                 .and_then(|v| v.get("ok"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if matched
-                && let Some(expected_ref) = pinned_runtime_ref.as_deref()
+            if let Some(expected_ref) = pinned_runtime_ref.as_deref()
                 && step_canon_ref.as_deref() != Some(expected_ref)
             {
-                // Pinned literal ref unmounted and `act(expect)` fell back to a different
-                // control whose label/id matched `expected_ref`.
-                matched = false;
+                // Because exact runtime refs have highest priority in `resolve_target`, any
+                // non-matching ref (or `not-found` / fallback to a label/id collision) means
+                // the pinned control itself is absent. Evaluate absent directly so
+                // `{ "visible": false }` succeeds without falling back to unrelated controls.
+                let expects_absent = exp.as_object().is_some_and(|obj| {
+                    obj.len() == 1 && obj.get("visible") == Some(&Value::Bool(false))
+                });
+                return Ok(Some((expects_absent, None)));
             }
             if !matched
                 && let Some(step_res) = step_res

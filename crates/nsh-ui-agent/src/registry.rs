@@ -2888,7 +2888,10 @@ impl AgentRegistry {
             // scraping unrelated siblings that could be mutated concurrently by other threads);
             // for Ok, Stage 8 captures the target's final settled state.
             self.scrub_captured_secret_events(&secret_refs_before, invoke_change_start);
-            if matches!(out, ActionOutcome::Pending | ActionOutcome::Error(_)) && !is_hidden(&entry)
+            if matches!(
+                out,
+                ActionOutcome::Pending | ActionOutcome::Error(_) | ActionOutcome::Canceled
+            ) && !is_hidden(&entry)
             {
                 let was_secret = is_secret(&entry, &before_state);
                 let after_raw = read_raw_state(&entry);

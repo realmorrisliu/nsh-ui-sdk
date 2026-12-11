@@ -302,7 +302,7 @@ impl AgentHistory {
                 .map(|c| (c.r#ref.as_str(), c))
                 .collect();
 
-        let mut planned: Vec<(String, String, Value, Value, AgentStep)> = Vec::new();
+        let mut planned: Vec<(String, String, Value, Value)> = Vec::new();
         // Conflicted keys whose live user-edited values must be protected if a cascading
         // inverse setter clobbers them during undo.
         let mut protected_conflicts: Vec<(String, String, Value, Option<AgentStep>)> = Vec::new();
@@ -325,13 +325,9 @@ impl AgentHistory {
                 protected_conflicts.push((ref_id, key, current_val, restore_user_step));
                 continue;
             }
-            let Some(step) =
-                resolve_inverse_step(&self.registry, &ref_id, &key, prev.clone(), comp)
-            else {
-                skipped += 1;
-                continue;
-            };
-            planned.push((ref_id, key, prev, expected_current, step));
+            // Defer inverse-setter resolution until this key's turn so an earlier inverse
+            // step that unlocks/re-enables this control exposes its actions before execution.
+            planned.push((ref_id, key, prev, expected_current));
         }
 
         // Also protect reversible keys on ALL other visible non-planned controls so a
@@ -339,7 +335,7 @@ impl AgentHistory {
         // a sibling control edited by the user after the batch.
         let planned_pairs: HashSet<(String, String)> = planned
             .iter()
-            .map(|(r, k, _, _, _)| (r.clone(), k.clone()))
+            .map(|(r, k, _, _)| (r.clone(), k.clone()))
             .collect();
         let conflict_pairs: HashSet<(String, String)> = protected_conflicts
             .iter()
@@ -437,29 +433,47 @@ impl AgentHistory {
             .collect();
 
         // Execute planned inverse steps one by one, rechecking each target immediately
-        // before invocation so a user edit made while an earlier step settled is never overwritten.
+        // before invocation so a user edit made while an earlier step settled is never overwritten,
+        // and resolving each setter lazily against the fresh live snapshot (so controls re-enabled
+        // by earlier inverse steps are restored cleanly).
         let mut results: Vec<AgentStepResult> = Vec::with_capacity(planned.len());
         let mut result_idx_by_planned: HashMap<usize, usize> = HashMap::new();
         let mut skipped_due_to_conflict: HashSet<usize> = HashSet::new();
+        let mut skipped_no_setter: HashSet<usize> = HashSet::new();
         let mut restored_ok_indices: HashSet<usize> = HashSet::new();
         // Only keys actually touched by one of our inverse steps can be considered clobbered
         // by undo (preventing independent programmatic updates to untouched siblings from
         // being reverted).
         let mut touched_by_undo_steps: HashSet<(String, String)> = HashSet::new();
-        for (idx, (ref_id, key, expected_prev, _, step)) in planned.iter().enumerate() {
+        for (idx, (ref_id, key, expected_prev, _)) in planned.iter().enumerate() {
             let pair = (ref_id.clone(), key.clone());
             let ext_touched = external_edited_during_undo
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&pair);
-            let live_now = snapshot_all_live_values();
-            let live_val = live_now.get(&pair).cloned().unwrap_or(Value::Null);
+            let snap_now = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
+                include_off_page: Some(true),
+                limit: Some(0),
+                ..Default::default()
+            });
+            let comp_now = snap_now.iter().find(|c| c.r#ref == *ref_id);
+            let live_val = comp_now
+                .and_then(|c| c.state.get(key))
+                .cloned()
+                .unwrap_or(Value::Null);
             let expected_val = expected_live.get(&pair).cloned().unwrap_or(Value::Null);
             if ext_touched || live_val != expected_val {
                 skipped_due_to_conflict.insert(idx);
                 continue;
             }
-            let step_res = run_single_undo_step(step);
+            let Some(step) = comp_now.and_then(|comp| {
+                resolve_inverse_step(&self.registry, ref_id, key, expected_prev.clone(), comp)
+            }) else {
+                skipped_no_setter.insert(idx);
+                skipped += 1;
+                continue;
+            };
+            let step_res = run_single_undo_step(&step);
             let step_ok = step_res.ok;
             let step_changes = step_res.changes;
             if let Some(first) = step_res.results.into_iter().next() {
@@ -547,7 +561,10 @@ impl AgentHistory {
                 .unwrap_or_else(|e| e.into_inner());
             let mut unrestored = Vec::new();
             let mut settle_conflicts = 0usize;
-            for (idx, (ref_id, key, expected_prev, _, _)) in planned.iter().enumerate() {
+            for (idx, (ref_id, key, expected_prev, _)) in planned.iter().enumerate() {
+                if skipped_no_setter.contains(&idx) {
+                    continue;
+                }
                 if skipped_conflicts.contains(&idx)
                     || external_edits.contains_key(&(ref_id.clone(), key.clone()))
                 {
@@ -609,7 +626,7 @@ impl AgentHistory {
             .collect();
         if !repairable.is_empty() && repairable.len() < planned.len() {
             for &idx in &repairable {
-                let (ref_id, key, _, _, step) = &planned[idx];
+                let (ref_id, key, expected_prev, _) = &planned[idx];
                 let ext_touched = external_edited_during_undo
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -618,7 +635,27 @@ impl AgentHistory {
                     skipped_due_to_conflict.insert(idx);
                     continue;
                 }
-                let retry_res = run_single_undo_step(step);
+                let snap_now = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
+                    include_off_page: Some(true),
+                    limit: Some(0),
+                    ..Default::default()
+                });
+                let Some(step) = snap_now
+                    .iter()
+                    .find(|c| c.r#ref == *ref_id)
+                    .and_then(|comp| {
+                        resolve_inverse_step(
+                            &self.registry,
+                            ref_id,
+                            key,
+                            expected_prev.clone(),
+                            comp,
+                        )
+                    })
+                else {
+                    continue;
+                };
+                let retry_res = run_single_undo_step(&step);
                 touched_by_undo_steps.insert((ref_id.clone(), key.clone()));
                 for ev in retry_res.changes {
                     touched_by_undo_steps.insert((ev.r#ref, ev.key));
@@ -637,10 +674,28 @@ impl AgentHistory {
         let clobbered_conflicts =
             find_clobbered_conflicts(&protected_conflicts, &touched_by_undo_steps);
         for &c_idx in &clobbered_conflicts {
-            let (ref_id, key, _, restore_opt) = &protected_conflicts[c_idx];
-            if let Some(restore_step) = restore_opt {
-                let restore_res = run_single_undo_step(restore_step);
-                touched_by_undo_steps.insert((ref_id.clone(), key.clone()));
+            // Re-sync observed external edits and re-read live value before each repair so a
+            // newer edit made while an earlier repair settled is never overwritten with a stale value.
+            sync_protected_with_external(&mut protected_conflicts);
+            let (ref_id, key, preserved_val, restore_opt) = protected_conflicts[c_idx].clone();
+            let live_snap = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
+                include_off_page: Some(true),
+                limit: Some(0),
+                ..Default::default()
+            });
+            let Some(comp_now) = live_snap.iter().find(|c| c.r#ref == ref_id) else {
+                continue;
+            };
+            let current_val = comp_now.state.get(&key).cloned().unwrap_or(Value::Null);
+            if current_val == preserved_val {
+                continue;
+            }
+            let restore_step =
+                resolve_inverse_step(&self.registry, &ref_id, &key, preserved_val, comp_now)
+                    .or(restore_opt);
+            if let Some(step) = restore_step {
+                let restore_res = run_single_undo_step(&step);
+                touched_by_undo_steps.insert((ref_id, key));
                 for ev in restore_res.changes {
                     touched_by_undo_steps.insert((ev.r#ref, ev.key));
                 }
@@ -654,7 +709,7 @@ impl AgentHistory {
         conflicts += settle_conflicts + still_clobbered_conflicts.len();
         let applied = planned
             .len()
-            .saturating_sub(still_unrestored.len() + settle_conflicts);
+            .saturating_sub(skipped_no_setter.len() + still_unrestored.len() + settle_conflicts);
         let ok = results.iter().all(|r| r.ok)
             && still_unrestored.is_empty()
             && settle_conflicts == 0
