@@ -1795,17 +1795,17 @@ impl AgentRegistry {
             inner.last_external_change_by_id.insert(id.to_string(), seq);
         }
 
-        // Defer observer delivery whenever an `act` invocation is actively running, when
-        // earlier deferred events are queued ahead of settle, OR while the deferred queue
-        // is draining (so observer-triggered changes always drain strictly FIFO behind
-        // earlier queued events without ever entering `ActResult.changes`).
+        // Defer observer delivery whenever an `act` invocation or `run_settle` capture
+        // window is active, when earlier deferred events are already queued, OR while the
+        // deferred queue is draining (so settle hooks run completely and visibility/secrecy
+        // checks apply uniformly before any subscriber sees an event).
         let queued_behind_deferred = ACTIVE_BATCH_CHANGES.with(|slot| {
             let mut guard = slot.borrow_mut();
             if let Some(col) = guard.as_mut()
                 && col.registry_id == registry_id
                 && (col.draining_observer_deliveries
                     || (!from_observer
-                        && (col.capture_mode == CaptureMode::Invoke
+                        && (col.capture_mode != CaptureMode::Off
                             || !col.pending_observer_deliveries.is_empty())))
             {
                 let from_invoke = !from_observer && col.capture_mode == CaptureMode::Invoke;
@@ -3433,12 +3433,10 @@ impl AgentRegistry {
                 }
             }
         }
-        // Flush deferred pre-settle + settled notifications + any explicit/settle events
-        // queued during this step (on both success and cancel/error) in exact chronological
-        // order, scrubbed against settled visibility and secrecy.
-        self.flush_pending_observer_deliveries(&secret_refs_before);
-
-        let step_state = if ok {
+        // Capture the settled action state BEFORE flushing deferred public observers so
+        // silent subscriber rewrites cannot diverge `results[i].state` from `changes`, then
+        // recheck mount status, visibility, and redaction after the flush.
+        let mut captured_step_state = if ok {
             let mounted = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 inner
@@ -3446,15 +3444,40 @@ impl AgentRegistry {
                     .get(&entry.id)
                     .is_some_and(|e| e.token == entry.token)
             };
-            if mounted && !is_hidden(&entry) {
+            if mounted && !Self::is_hidden_fail_closed(&entry) {
                 let comp = serialize_entry(&entry);
-                if comp.state.is_empty() {
-                    None
-                } else {
-                    Some(comp.state)
-                }
+                (!comp.state.is_empty()).then_some(comp.state)
             } else {
                 None
+            }
+        } else {
+            None
+        };
+
+        // Flush deferred pre-settle + settled notifications + any explicit/settle events
+        // queued during this step (on both success and cancel/error) in exact chronological
+        // order, scrubbed against settled visibility and secrecy.
+        self.flush_pending_observer_deliveries(&secret_refs_before);
+
+        let step_state = if let Some(ref mut st) = captured_step_state {
+            let still_mounted = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner
+                    .entries_by_id
+                    .get(&entry.id)
+                    .is_some_and(|e| e.token == entry.token)
+            };
+            if !still_mounted || Self::is_hidden_fail_closed(&entry) {
+                None
+            } else {
+                if Self::is_secret_fail_closed(&entry) {
+                    for (k, v) in st.iter_mut() {
+                        if is_redacted_field(k) {
+                            *v = Value::String(REDACTED.to_string());
+                        }
+                    }
+                }
+                captured_step_state
             }
         } else {
             None

@@ -978,12 +978,18 @@ function dispatchObservedChange(change: ObservedChange) {
   // emitted synchronously from an `observe()` listener stamp a fresh token so they are
   // never attributed to the original action; uniquely attributable `source === "agent"`
   // events emitted during microtask settle adopt the settling invocation's write token).
+  // Top-level independent batches are serialized by `withExecutionTurn`, so multiple
+  // active settle collectors only occur when a handler synchronously starts a nested
+  // `actBatch()`. Choosing the collector with the highest `writeToken` always selects
+  // the innermost nested invocation regardless of settle-entry push order.
   const settleTarget =
     deliveringToObservers === 0 &&
     !activeBatchCollector &&
     activeSettleCollectors.length > 0 &&
     change.source === "agent"
-      ? activeSettleCollectors[activeSettleCollectors.length - 1]
+      ? activeSettleCollectors.reduce((innermost, candidate) =>
+          candidate.writeToken > innermost.writeToken ? candidate : innermost
+        )
       : undefined;
   const entry = entriesByRef.get(change.ref);
   if (entry) {
@@ -3900,7 +3906,7 @@ export function createAgentRegistryApi(): Agent {
                 hiddenNow = true;
               }
             }
-            if (hiddenNow) {
+            if (!liveNow || hiddenNow) {
               state = undefined;
             } else {
               let secretNow =
