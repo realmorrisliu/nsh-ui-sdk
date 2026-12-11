@@ -1780,9 +1780,20 @@ impl McpBridge {
                         let id = next_req_id();
                         match check_expect(&mut wait_client, id, r, exp, deadline) {
                             Ok(Some((true, canon_ref))) => {
-                                let event_matches_canon = canon_ref
-                                    .as_deref()
-                                    .is_some_and(|canon| change_data.r#ref == canon);
+                                let event_matches_canon = match canon_ref.as_deref() {
+                                    Some(canon) => change_data.r#ref == canon,
+                                    // For absence predicates (e.g. `expect: { "visible": false }`)
+                                    // where the target emitted a final event and unmounted before
+                                    // the check, retain the triggering event if it matches the
+                                    // pinned ref or emit-time named selector metadata.
+                                    None if target_is_literal_ref => {
+                                        resolved_runtime_ref.as_deref()
+                                            == Some(change_data.r#ref.as_str())
+                                    }
+                                    None => target_ref.as_deref().is_some_and(|raw| {
+                                        matches_change_target(&change_data, raw)
+                                    }),
+                                };
                                 let unsub_id = next_req_id();
                                 unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                                 if event_matches_canon {

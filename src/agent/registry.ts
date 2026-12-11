@@ -2896,6 +2896,7 @@ interface HostApprovalRecord {
   info: PendingApprovalInfo;
   argsJson: string;
   originalArgsJson: string;
+  row?: string;
 }
 
 // Shared across all `createAgent()` handles because they share the same target registry
@@ -3018,6 +3019,7 @@ export function createAgentRegistryApi(): Agent {
     const targetSection = liveEntry
       ? liveEntry.scope.section
       : offPageEntry!.section;
+    const targetRow = liveEntry ? liveEntry.scope.row : offPageEntry!.row;
     const targetConfirm = liveEntry
       ? liveEntry.scope.confirm
       : offPageEntry!.confirm;
@@ -3180,6 +3182,10 @@ export function createAgentRegistryApi(): Agent {
           }
           if (
             rec.info.request.ref !== authSnapshotReq.ref ||
+            rec.info.request.component !== authSnapshotReq.component ||
+            rec.info.request.label !== authSnapshotReq.label ||
+            rec.info.request.section !== authSnapshotReq.section ||
+            rec.row !== targetRow ||
             rec.info.request.action !== authSnapshotReq.action ||
             rec.argsJson !== approvedArgsJson ||
             rec.info.request.confirm !== authSnapshotReq.confirm
@@ -3190,7 +3196,7 @@ export function createAgentRegistryApi(): Agent {
               action: step.action,
               error: "confirmation-denied",
               detail:
-                "Approval request does not match requested action or arguments",
+                "Approval request does not match reviewed target, action, or arguments",
             };
           }
           if (rec.info.status === "pending") {
@@ -3235,6 +3241,10 @@ export function createAgentRegistryApi(): Agent {
             if (
               rec.info.status === "pending" &&
               rec.info.request.ref === authSnapshotReq.ref &&
+              rec.info.request.component === authSnapshotReq.component &&
+              rec.info.request.label === authSnapshotReq.label &&
+              rec.info.request.section === authSnapshotReq.section &&
+              rec.row === targetRow &&
               rec.info.request.action === authSnapshotReq.action &&
               rec.argsJson === approvedArgsJson &&
               rec.info.request.confirm === authSnapshotReq.confirm
@@ -3295,6 +3305,7 @@ export function createAgentRegistryApi(): Agent {
             },
             argsJson,
             originalArgsJson,
+            row: targetRow,
           });
           effectiveHostHook?.(approvalId, deepCloneActionRequest(cloned).cloned);
           return {
@@ -3685,6 +3696,10 @@ export function createAgentRegistryApi(): Agent {
             }
             if (
               entry.ref !== authReq.ref ||
+              entry.component !== authReq.component ||
+              readLabel(entry) !== authReq.label ||
+              entry.scope.section !== authReq.section ||
+              entry.scope.row !== targetRow ||
               turnResolved.action !== authReq.action ||
               approvedArgsJson === undefined ||
               finalArgsJson !== approvedArgsJson ||

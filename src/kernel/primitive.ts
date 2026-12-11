@@ -394,17 +394,38 @@ export function definePrimitive<
         features: featureNames,
         options: () => options,
         syncOptions(next) {
-          const prev = options as Record<string, unknown>;
-          const curr = next as Record<string, unknown>;
+          const prevOpts = options as Record<string, unknown>;
+          const prevStore = store.get() as Record<string, unknown>;
+          const currOpts = next as Record<string, unknown>;
+          const effectivePending = (
+            st: Record<string, unknown>,
+            opts: Record<string, unknown>
+          ): boolean =>
+            ("pending" in st && st.pending !== undefined
+              ? st.pending
+              : opts.pending) === true;
+          const effectiveError = (
+            st: Record<string, unknown>,
+            opts: Record<string, unknown>
+          ): string | null => {
+            const raw =
+              "error" in st && st.error !== undefined ? st.error : opts.error;
+            return typeof raw === "string" && raw.length > 0 ? raw : null;
+          };
+          const prevPending = effectivePending(prevStore, prevOpts);
+          const prevError = effectiveError(prevStore, prevOpts);
+
           options = next;
           const synced = definition.sync?.(next);
           if (synced) {
             store.set(synced);
           }
-          // Publish normalized reactive `pending` / `error` option transitions so
-          // `observe()` subscribers detect status updates without polling.
-          const prevPending = prev.pending === true;
-          const nextPending = curr.pending === true;
+
+          // Compare effective `pending` / `error` with the exact same store-over-options
+          // precedence used by `serializeEntry` so subscribers never see phantom transitions
+          // or miss store-backed transitions produced by `definition.sync`.
+          const nextStore = store.get() as Record<string, unknown>;
+          const nextPending = effectivePending(nextStore, currOpts);
           if (prevPending !== nextPending) {
             watchers.change?.(
               id,
@@ -414,14 +435,7 @@ export function definePrimitive<
               prevPending
             );
           }
-          const prevError =
-            typeof prev.error === "string" && prev.error.length > 0
-              ? prev.error
-              : null;
-          const nextError =
-            typeof curr.error === "string" && curr.error.length > 0
-              ? curr.error
-              : null;
+          const nextError = effectiveError(nextStore, currOpts);
           if (prevError !== nextError) {
             watchers.change?.(
               id,

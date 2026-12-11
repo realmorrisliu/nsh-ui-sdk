@@ -836,11 +836,19 @@ impl AgentHistory {
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, (ref_id, key, preserved_val, _))| {
+                        // Never touch a control that has become secret/masked, and never
+                        // treat `[redacted]` endpoints as a clobbered public value.
+                        if self.registry.is_control_secret(ref_id) {
+                            return None;
+                        }
                         // Only treat a protected key as clobbered if an inverse step actually
                         // wrote to it AND the current value still matches what undo wrote
                         // (if a settle-time/external write superseded undo's value, it was
                         // intentionally preserved and is NOT an undo clobber).
                         let last_undo_val = touched.get(&(ref_id.clone(), key.clone()))?;
+                        if is_redacted_value(last_undo_val) {
+                            return None;
+                        }
                         // A control legitimately unmounted or retained `offPage` by undo
                         // (e.g. closing a dialog retains its children off-page) must not
                         // trigger repair, which would auto-reveal and reopen the dialog.
@@ -849,6 +857,9 @@ impl AgentHistory {
                             return None;
                         }
                         let current = comp.state.get(key).cloned().unwrap_or(Value::Null);
+                        if is_redacted_value(&current) {
+                            return None;
+                        }
                         if &current == last_undo_val && &current != preserved_val {
                             Some(idx)
                         } else {
@@ -1034,8 +1045,11 @@ impl AgentHistory {
                 else {
                     continue;
                 };
+                if self.registry.is_control_secret(&ref_id) {
+                    continue;
+                }
                 let current_val = comp_now.state.get(&key).cloned().unwrap_or(Value::Null);
-                if current_val == preserved_val {
+                if is_redacted_value(&current_val) || current_val == preserved_val {
                     continue;
                 }
                 // If a settle callback silently updated this sibling AFTER the clobbering inverse
@@ -1362,6 +1376,11 @@ fn resolve_inverse_step(
     prev: Value,
     comp: &crate::types::AgentComponent,
 ) -> Option<AgentStep> {
+    // Never invoke an inverse or repair setter on a control that is currently secret/masked
+    // or with a redacted endpoint value.
+    if registry.is_control_secret(ref_id) || is_redacted_value(&prev) {
+        return None;
+    }
     let has = |name: &str| comp.actions.iter().any(|a| a == name);
     match key {
         "value" => {

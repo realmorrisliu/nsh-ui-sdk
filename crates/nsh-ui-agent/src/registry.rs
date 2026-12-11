@@ -917,7 +917,7 @@ struct RegistryInner {
     windows: Vec<String>,
     confirm_key: Option<[u8; 32]>,
     consumed_confirm_nonces: HashMap<String, u64>,
-    host_approvals: HashMap<String, PendingApprovalInfo>,
+    host_approvals: HashMap<String, (PendingApprovalInfo, Option<String>)>,
     next_secret_unmount_id: u64,
     secret_unmount_listeners: Vec<(u64, SecretUnmountHook)>,
     /// Count of active `act_batch` executions across all threads; while > 0, secret
@@ -2240,8 +2240,8 @@ impl AgentRegistry {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .host_approvals
-            .retain(|_, info| info.expires_at_secs >= now_secs);
-        let Some(entry) = inner.host_approvals.get_mut(approval_id) else {
+            .retain(|_, (info, _)| info.expires_at_secs >= now_secs);
+        let Some((entry, _)) = inner.host_approvals.get_mut(approval_id) else {
             return false;
         };
         if entry.status != ApprovalStatus::Pending {
@@ -2261,8 +2261,8 @@ impl AgentRegistry {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .host_approvals
-            .retain(|_, info| info.expires_at_secs >= now_secs);
-        let Some(entry) = inner.host_approvals.get_mut(approval_id) else {
+            .retain(|_, (info, _)| info.expires_at_secs >= now_secs);
+        let Some((entry, _)) = inner.host_approvals.get_mut(approval_id) else {
             return false;
         };
         if entry.status != ApprovalStatus::Pending {
@@ -2281,12 +2281,12 @@ impl AgentRegistry {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .host_approvals
-            .retain(|_, info| info.expires_at_secs >= now_secs);
+            .retain(|_, (info, _)| info.expires_at_secs >= now_secs);
         inner
             .host_approvals
             .values()
-            .filter(|info| info.status == ApprovalStatus::Pending)
-            .cloned()
+            .filter(|(info, _)| info.status == ApprovalStatus::Pending)
+            .map(|(info, _)| info.clone())
             .collect()
     }
 
@@ -2899,6 +2899,7 @@ impl AgentRegistry {
             target_component,
             target_label,
             target_section,
+            target_row,
             target_confirm,
             target_disabled,
             available_actions,
@@ -2918,6 +2919,7 @@ impl AgentRegistry {
                 entry.component.clone(),
                 read_label(entry),
                 non_empty_opt(entry.scope.section.as_deref()),
+                non_empty_opt(entry.scope.row.as_deref()),
                 effective_confirm(entry),
                 disabled,
                 actions,
@@ -2932,6 +2934,7 @@ impl AgentRegistry {
                 off.component.clone(),
                 off.label.clone(),
                 off.section.clone(),
+                off.row.clone(),
                 off.confirm.clone(),
                 off.disabled,
                 off.snapshot.actions.clone(),
@@ -2995,6 +2998,7 @@ impl AgentRegistry {
 
         let approval_bound = match self.authorize_step_request(
             &target_ref,
+            target_row.as_deref(),
             step,
             &auth_req,
             options,
@@ -3118,7 +3122,14 @@ impl AgentRegistry {
         //   live control DOES, or `toggle` resolved differently on live state), re-evaluate
         //   authorization against the live control before invoking it.
         let live_confirm = effective_confirm(&entry);
+        let live_label = read_label(&entry);
+        let live_section = non_empty_opt(entry.scope.section.as_deref());
+        let live_row = non_empty_opt(entry.scope.row.as_deref());
         let drifted_from_auth = entry.r#ref != auth_req.r#ref
+            || entry.component != auth_req.component
+            || live_label != auth_req.label
+            || live_section != auth_req.section
+            || live_row != target_row
             || resolved.action != auth_req.action
             || final_args != auth_req.args
             || live_confirm != auth_req.confirm;
@@ -3136,14 +3147,15 @@ impl AgentRegistry {
             let live_auth_req = AgentActionRequest {
                 r#ref: entry.r#ref.clone(),
                 component: entry.component.clone(),
-                label: read_label(&entry),
-                section: non_empty_opt(entry.scope.section.as_deref()),
+                label: live_label,
+                section: live_section,
                 action: resolved.action.clone(),
                 args: final_args.clone(),
                 confirm: live_confirm,
             };
             if let Err(res) = self.authorize_step_request(
                 &entry.r#ref,
+                live_row.as_deref(),
                 step,
                 &live_auth_req,
                 options,
@@ -3552,6 +3564,7 @@ impl AgentRegistry {
     fn authorize_step_request(
         &self,
         target_ref: &str,
+        target_row: Option<&str>,
         step: &AgentStep,
         auth_req: &AgentActionRequest,
         options: &ActOptions<'_>,
@@ -3627,29 +3640,33 @@ impl AgentRegistry {
                             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                             inner
                                 .host_approvals
-                                .retain(|_, info| info.expires_at_secs >= now_secs);
+                                .retain(|_, (info, _)| info.expires_at_secs >= now_secs);
                             match inner.host_approvals.get(approval_id) {
                                 None => Err((
                                     AgentErrorCode::ConfirmationDenied,
                                     "Approval request not found, expired, or already used"
                                         .to_string(),
                                 )),
-                                Some(entry)
+                                Some((entry, approved_row))
                                     if entry.request.r#ref != auth_req.r#ref
+                                        || entry.request.component != auth_req.component
+                                        || entry.request.label != auth_req.label
+                                        || entry.request.section != auth_req.section
+                                        || approved_row.as_deref() != target_row
                                         || entry.request.action != auth_req.action
                                         || entry.request.args != auth_req.args
                                         || entry.request.confirm != auth_req.confirm =>
                                 {
                                     Err((
                                         AgentErrorCode::ConfirmationDenied,
-                                        "Approval request does not match requested action or arguments"
+                                        "Approval request does not match reviewed target, action, or arguments"
                                             .to_string(),
                                     ))
                                 }
-                                Some(entry) if entry.status == ApprovalStatus::Pending => {
+                                Some((entry, _)) if entry.status == ApprovalStatus::Pending => {
                                     Err((AgentErrorCode::PendingApproval, prompt.clone()))
                                 }
-                                Some(entry) if entry.status == ApprovalStatus::Denied => {
+                                Some((entry, _)) if entry.status == ApprovalStatus::Denied => {
                                     inner.host_approvals.remove(approval_id);
                                     Err((
                                         AgentErrorCode::ConfirmationDenied,
@@ -3691,16 +3708,22 @@ impl AgentRegistry {
                             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                             inner
                                 .host_approvals
-                                .retain(|_, info| info.expires_at_secs >= now_secs);
+                                .retain(|_, (info, _)| info.expires_at_secs >= now_secs);
                             // Coalesce identical pending requests so retries without `approvalId`
                             // do not flood the host approval queue or UI.
-                            if let Some(existing) = inner.host_approvals.values().find(|info| {
-                                info.status == ApprovalStatus::Pending
-                                    && info.request.r#ref == auth_req.r#ref
-                                    && info.request.action == auth_req.action
-                                    && info.request.args == auth_req.args
-                                    && info.request.confirm == auth_req.confirm
-                            }) {
+                            if let Some((existing, _)) =
+                                inner.host_approvals.values().find(|(info, row)| {
+                                    info.status == ApprovalStatus::Pending
+                                        && info.request.r#ref == auth_req.r#ref
+                                        && info.request.component == auth_req.component
+                                        && info.request.label == auth_req.label
+                                        && info.request.section == auth_req.section
+                                        && row.as_deref() == target_row
+                                        && info.request.action == auth_req.action
+                                        && info.request.args == auth_req.args
+                                        && info.request.confirm == auth_req.confirm
+                                })
+                            {
                                 (existing.id.clone(), true)
                             } else {
                                 // Only active (`Pending` / `Approved`) entries consume prompt capacity;
@@ -3708,7 +3731,7 @@ impl AgentRegistry {
                                 let active_count = inner
                                     .host_approvals
                                     .values()
-                                    .filter(|info| info.status != ApprovalStatus::Denied)
+                                    .filter(|(info, _)| info.status != ApprovalStatus::Denied)
                                     .count();
                                 if active_count >= MAX_PENDING_HOST_APPROVALS {
                                     return Err(AgentStepResult::failure(
@@ -3719,9 +3742,9 @@ impl AgentRegistry {
                                     .with_detail("Too many pending host approval requests"));
                                 }
                                 if inner.host_approvals.len() >= MAX_PENDING_HOST_APPROVALS * 2 {
-                                    inner
-                                        .host_approvals
-                                        .retain(|_, info| info.status != ApprovalStatus::Denied);
+                                    inner.host_approvals.retain(|_, (info, _)| {
+                                        info.status != ApprovalStatus::Denied
+                                    });
                                 }
                                 let approval_id = match try_generate_approval_id() {
                                     Ok(id) => id,
@@ -3736,12 +3759,15 @@ impl AgentRegistry {
                                 };
                                 inner.host_approvals.insert(
                                     approval_id.clone(),
-                                    PendingApprovalInfo {
-                                        id: approval_id.clone(),
-                                        request: auth_req.clone(),
-                                        expires_at_secs,
-                                        status: ApprovalStatus::Pending,
-                                    },
+                                    (
+                                        PendingApprovalInfo {
+                                            id: approval_id.clone(),
+                                            request: auth_req.clone(),
+                                            expires_at_secs,
+                                            status: ApprovalStatus::Pending,
+                                        },
+                                        target_row.map(str::to_string),
+                                    ),
                                 );
                                 (approval_id, false)
                             }
