@@ -740,11 +740,6 @@ fn read_bounded_line_into<R: BufRead>(
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<LineRead> {
-    let mut buf = Vec::new();
-    read_bounded_line_into(reader, &mut buf, max_bytes)
-}
-
 fn write_json_line<W: Write>(
     writer: &Arc<Mutex<W>>,
     value: &impl serde::Serialize,
@@ -1226,6 +1221,8 @@ pub struct IpcClient {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     buffered_events: VecDeque<IpcEvent>,
+    partial_line: Vec<u8>,
+    partial_overflow: bool,
 }
 
 impl IpcClient {
@@ -1238,12 +1235,85 @@ impl IpcClient {
             reader: BufReader::new(stream),
             writer,
             buffered_events: VecDeque::new(),
+            partial_line: Vec::new(),
+            partial_overflow: false,
         })
     }
 
     /// Updates the socket read timeout (useful for bounded event-wait loops).
     pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.reader.get_ref().set_read_timeout(timeout)
+    }
+
+    /// Reads one newline-delimited frame while preserving partial bytes in `self.partial_line`
+    /// across `WouldBlock`/`TimedOut` retries and enforcing an optional absolute `deadline`
+    /// before every underlying blocking socket read.
+    fn read_line_framed(&mut self, deadline: Option<Instant>) -> io::Result<LineRead> {
+        loop {
+            if let Some(dl) = deadline {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "IPC read exceeded deadline",
+                    ));
+                }
+                self.reader.get_ref().set_read_timeout(Some(rem))?;
+            }
+            let available = self.reader.fill_buf()?;
+            if available.is_empty() {
+                if self.partial_line.is_empty() && !self.partial_overflow {
+                    return Ok(LineRead::Eof);
+                }
+                let overflow = self.partial_overflow;
+                self.partial_overflow = false;
+                let raw = std::mem::take(&mut self.partial_line);
+                if overflow {
+                    return Ok(LineRead::TooLong);
+                }
+                let line = String::from_utf8(raw).map_err(|err| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("Invalid UTF-8: {err}"))
+                })?;
+                return Ok(LineRead::Line(line));
+            }
+
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                let slice = &available[..pos];
+                if !self.partial_overflow {
+                    if self.partial_line.len() + slice.len() > MAX_LINE_BYTES {
+                        self.partial_overflow = true;
+                        self.partial_line.clear();
+                    } else {
+                        self.partial_line.extend_from_slice(slice);
+                    }
+                }
+                self.reader.consume(pos + 1);
+                let overflow = self.partial_overflow;
+                self.partial_overflow = false;
+                let mut raw = std::mem::take(&mut self.partial_line);
+                if overflow {
+                    return Ok(LineRead::TooLong);
+                }
+                if raw.last() == Some(&b'\r') {
+                    raw.pop();
+                }
+                let line = String::from_utf8(raw).map_err(|err| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("Invalid UTF-8: {err}"))
+                })?;
+                return Ok(LineRead::Line(line));
+            }
+
+            let avail_len = available.len();
+            if !self.partial_overflow {
+                if self.partial_line.len() + avail_len > MAX_LINE_BYTES {
+                    self.partial_overflow = true;
+                    self.partial_line.clear();
+                } else {
+                    self.partial_line.extend_from_slice(available);
+                }
+            }
+            self.reader.consume(avail_len);
+        }
     }
 
     /// Sends `req` and reads lines until the matching [`IpcResponse`] arrives.
@@ -1253,7 +1323,7 @@ impl IpcClient {
     }
 
     /// Sends `req` and waits for the matching [`IpcResponse`], enforcing an absolute
-    /// `deadline` across both socket writes and every buffered streaming frame read.
+    /// `deadline` across socket writes and every individual read chunk/frame.
     pub fn send_until(&mut self, req: &IpcRequest, deadline: Instant) -> io::Result<IpcResponse> {
         self.send_inner(req, Some(deadline))
     }
@@ -1280,17 +1350,7 @@ impl IpcClient {
         self.writer.flush()?;
 
         loop {
-            if let Some(dl) = deadline {
-                let rem = dl.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "IPC request exceeded deadline while waiting for response",
-                    ));
-                }
-                self.reader.get_ref().set_read_timeout(Some(rem))?;
-            }
-            match read_bounded_line(&mut self.reader, MAX_LINE_BYTES)? {
+            match self.read_line_framed(deadline)? {
                 LineRead::Eof => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -1323,6 +1383,14 @@ impl IpcClient {
                             ),
                         ));
                     }
+                    if let Some(dl) = deadline
+                        && Instant::now() > dl
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "IPC response arrived after deadline",
+                        ));
+                    }
                     return Ok(resp);
                 }
             }
@@ -1331,10 +1399,20 @@ impl IpcClient {
 
     /// Reads the next streaming [`IpcEvent`] frame (draining buffered events first).
     pub fn read_event(&mut self) -> io::Result<IpcEvent> {
+        self.read_event_inner(None)
+    }
+
+    /// Reads the next streaming [`IpcEvent`] frame bounded by an absolute `deadline`,
+    /// preserving any partial frame bytes if the read times out mid-frame.
+    pub fn read_event_until(&mut self, deadline: Instant) -> io::Result<IpcEvent> {
+        self.read_event_inner(Some(deadline))
+    }
+
+    fn read_event_inner(&mut self, deadline: Option<Instant>) -> io::Result<IpcEvent> {
         if let Some(ev) = self.buffered_events.pop_front() {
             return Ok(ev);
         }
-        match read_bounded_line(&mut self.reader, MAX_LINE_BYTES)? {
+        match self.read_line_framed(deadline)? {
             LineRead::Eof => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "IPC stream ended while waiting for event",

@@ -259,6 +259,7 @@ impl AgentHistory {
                 ActOptions {
                     allow: Some(&allow_all),
                     continue_on_error: true,
+                    source: Some(ChangeSource::Programmatic),
                     ..Default::default()
                 },
             )
@@ -472,5 +473,12 @@ mod tests {
         });
         assert_eq!(history.len(), 1);
         assert_eq!(history.batches()[0].changes.len(), 3);
+
+        // 6. Undoing propagates ChangeSource::Programmatic so a second attached AgentHistory
+        // does NOT record the undo as a new agent edit.
+        let observer_history = AgentHistory::attach(&registry, 10);
+        let u_nested = history.undo_last_batch().expect("undo nested batch");
+        assert!(u_nested.ok);
+        assert!(observer_history.is_empty());
     }
 }

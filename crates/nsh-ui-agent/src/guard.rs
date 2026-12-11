@@ -295,7 +295,13 @@ fn fill_csprng(out: &mut [u8]) -> Result<(), &'static str> {
     }
 }
 
-fn try_next_confirm_nonce_hex() -> Result<String, &'static str> {
+pub(crate) fn try_generate_confirm_key() -> Result<[u8; 32], &'static str> {
+    let mut key = [0u8; 32];
+    fill_csprng(&mut key)?;
+    Ok(key)
+}
+
+pub(crate) fn try_next_confirm_nonce_hex() -> Result<String, &'static str> {
     static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
     let seq = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut raw = [0u8; 16];
@@ -310,6 +316,29 @@ fn try_next_confirm_nonce_hex() -> Result<String, &'static str> {
 
 pub(crate) fn try_generate_approval_id() -> Result<String, &'static str> {
     Ok(format!("apr_{}", try_next_confirm_nonce_hex()?))
+}
+
+pub(crate) fn try_mint_confirm_token_with_key(
+    request: &AgentActionRequest,
+    ttl: Duration,
+    key: &[u8],
+) -> Result<String, &'static str> {
+    let nonce = try_next_confirm_nonce_hex()?;
+    Ok(mint_confirm_token_with_nonce(
+        request,
+        current_unix_secs(),
+        ttl,
+        key,
+        &nonce,
+    ))
+}
+
+pub(crate) fn verify_confirm_token_claims_with_key(
+    token: &str,
+    request: &AgentActionRequest,
+    key: &[u8],
+) -> Result<VerifiedConfirmToken, ConfirmTokenError> {
+    verify_confirm_token_at_claims(token, request, current_unix_secs(), key)
 }
 
 fn encode_hex(bytes: &[u8]) -> String {

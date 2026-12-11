@@ -485,6 +485,50 @@ fn mcp_wait_matches_async_change_handles_already_satisfied_and_cleans_up_on_time
         serde_json::from_str(resp5["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(body5["matched"], true);
 
+    // 6. Event-only wait resolves ref-shaped instance ID ("c42") via canonical lookup.
+    let _g_c42 = registry.register(
+        ComponentDescriptor::new("status")
+            .id("c42")
+            .label("Ref Shaped Id"),
+    );
+    let reg_c42 = registry.clone();
+    let bg_c42 = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        reg_c42.emit_change(
+            "c42",
+            "value",
+            json!("ok"),
+            json!("init"),
+            "update",
+            ChangeSource::Programmatic,
+        );
+    });
+    let c42_req = json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+            "name": "nsh_wait",
+            "arguments": {
+                "ref": "c42",
+                "timeoutMs": 1500
+            }
+        }
+    })
+    .to_string()
+        + "\n";
+    let mut out6 = Vec::new();
+    bridge
+        .run_stdio(&mut Cursor::new(c42_req.as_bytes()), &mut out6)
+        .unwrap();
+    bg_c42.join().unwrap();
+    let resp6: Value = serde_json::from_str(String::from_utf8(out6).unwrap().trim()).unwrap();
+    assert_eq!(resp6["result"]["isError"], false);
+    let body6: Value =
+        serde_json::from_str(resp6["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body6["matched"], true);
+    assert_eq!(body6["change"]["id"], "c42");
+
     server.shutdown();
 }
 

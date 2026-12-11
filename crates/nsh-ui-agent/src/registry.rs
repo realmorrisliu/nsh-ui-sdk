@@ -11,8 +11,8 @@ use serde_json::Value;
 use crate::guard::{
     AgentActionRequest, AllowDecision, ConfirmTokenError, DEFAULT_CONFIRM_TOKEN_TTL,
     authorize_action, is_redacted_field, redact_value, resolve_action_synonym,
-    resolve_closed_item_value, try_generate_approval_id, try_mint_confirm_token,
-    validate_closed_item, verify_confirm_token_claims,
+    resolve_closed_item_value, try_generate_approval_id, try_generate_confirm_key,
+    try_mint_confirm_token_with_key, validate_closed_item, verify_confirm_token_claims_with_key,
 };
 use crate::types::{
     AgentComponent, AgentErrorCode, AgentItem, AgentQueryOptions, AgentQueryResult,
@@ -642,6 +642,9 @@ pub struct ActOptions<'a> {
     pub allow_decision: Option<&'a dyn Fn(&AgentActionRequest) -> AllowDecision>,
     pub settle: Option<&'a dyn Fn()>,
     pub continue_on_error: bool,
+    /// Optional causal source override (defaults to [`ChangeSource::Agent`]; used e.g. by
+    /// [`AgentHistory::undo_last_batch`] to attribute undo actions to [`ChangeSource::Programmatic`]).
+    pub source: Option<ChangeSource>,
 }
 
 #[derive(Clone)]
@@ -745,6 +748,7 @@ struct RegistryInner {
     closed_probe_hook: Option<ClosedProbeHook>,
     app_name: Option<String>,
     windows: Vec<String>,
+    confirm_key: Option<[u8; 32]>,
     consumed_confirm_nonces: HashMap<String, u64>,
     host_approvals: HashMap<String, PendingApprovalInfo>,
 }
@@ -777,6 +781,7 @@ impl RegistryInner {
             closed_probe_hook: None,
             app_name: None,
             windows: Vec::new(),
+            confirm_key: None,
             consumed_confirm_nonces: HashMap::new(),
             host_approvals: HashMap::new(),
         }
@@ -1702,12 +1707,35 @@ impl AgentRegistry {
             .collect()
     }
 
+    fn registry_confirm_key(&self) -> Result<[u8; 32], &'static str> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(key) = inner.confirm_key {
+            return Ok(key);
+        }
+        let key = try_generate_confirm_key()?;
+        inner.confirm_key = Some(key);
+        Ok(key)
+    }
+
+    fn mint_registry_confirm_token(
+        &self,
+        auth_req: &AgentActionRequest,
+        ttl: Duration,
+    ) -> Result<String, &'static str> {
+        let key = self.registry_confirm_key()?;
+        try_mint_confirm_token_with_key(auth_req, ttl, &key)
+    }
+
     fn verify_and_consume_confirm_token(
         &self,
         token: &str,
         auth_req: &AgentActionRequest,
     ) -> Result<(), ConfirmTokenError> {
-        let claims = verify_confirm_token_claims(token, auth_req)?;
+        let key = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.confirm_key.ok_or(ConfirmTokenError::Mismatch)?
+        };
+        let claims = verify_confirm_token_claims_with_key(token, auth_req, &key)?;
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1936,6 +1964,7 @@ impl AgentRegistry {
                 allow_decision: None,
                 settle: None,
                 continue_on_error: false,
+                source: None,
             },
         )
     }
@@ -1970,39 +1999,45 @@ impl AgentRegistry {
             ObserveOptions::default(),
         );
 
+        let exec_source = options.source.unwrap_or(ChangeSource::Agent);
         let mut results = Vec::with_capacity(steps.len());
         let mut stopped_at = None;
 
         for (idx, step) in steps.iter().enumerate() {
-            // Snapshot live `auto_observe` controls per step (evaluating visibility & state
-            // strictly outside `self.inner` lock) so cascading changes on a control modified
-            // earlier in the same batch are still captured accurately.
-            let auto_before = {
-                let auto_entries = {
+            // Snapshot all visible live controls per step (strictly outside `self.inner` lock):
+            // - `auto_observe` entries emit into the live observe stream when unchanged explicitly
+            // - ALL visible entries diff into `ActResult.changes` (deduped per key) even without
+            //   `auto_observe` or when another key on the same control emitted an explicit event.
+            let visible_before = {
+                let entries_with_seq = {
                     let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     inner
                         .snapshot_live_entries()
                         .into_iter()
-                        .filter(|e| e.auto_observe)
                         .map(|e| {
                             let seq = inner.last_change_by_id.get(&e.id).copied().unwrap_or(0);
                             (e, seq)
                         })
                         .collect::<Vec<_>>()
                 };
-                auto_entries
+                entries_with_seq
                     .into_iter()
                     .filter(|(e, _)| !is_hidden(e))
                     .map(|(e, seq)| {
-                        let st = read_raw_state(&e);
-                        (e, st, seq)
+                        let raw = read_raw_state(&e);
+                        let comp = serialize_entry(&e);
+                        (e, raw, comp, seq)
                     })
                     .collect::<Vec<_>>()
             };
+            let step_change_start = captured_changes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
 
             let result = self.execute_step(step, &options);
 
-            for (entry, before_state, before_seq) in auto_before {
+            for (entry, before_raw, before_comp, before_seq) in visible_before {
                 let still_live = {
                     let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     inner
@@ -2010,8 +2045,44 @@ impl AgentRegistry {
                         .get(&entry.id)
                         .is_some_and(|cur| cur.token == entry.token)
                 };
-                if still_live && !is_hidden(&entry) {
-                    self.emit_auto_observe_diff(&entry, &before_state, before_seq);
+                if !still_live || is_hidden(&entry) {
+                    continue;
+                }
+                if entry.auto_observe {
+                    self.emit_auto_observe_diff(&entry, &before_raw, before_seq, exec_source);
+                }
+                let after_comp = serialize_entry(&entry);
+                let mut keys: Vec<&String> = before_comp
+                    .state
+                    .keys()
+                    .chain(after_comp.state.keys())
+                    .collect();
+                keys.sort();
+                keys.dedup();
+                let mut captured = captured_changes.lock().unwrap_or_else(|e| e.into_inner());
+                for key in keys {
+                    let prev_val = before_comp.state.get(key).cloned().unwrap_or(Value::Null);
+                    let next_val = after_comp.state.get(key).cloned().unwrap_or(Value::Null);
+                    if prev_val == next_val {
+                        continue;
+                    }
+                    let already_captured = captured[step_change_start..].iter().any(|c| {
+                        c.r#ref == after_comp.r#ref && c.key == *key && c.value == next_val
+                    });
+                    if !already_captured {
+                        captured.push(ObservedChange {
+                            r#ref: after_comp.r#ref.clone(),
+                            component: after_comp.component.clone(),
+                            id: entry.id.clone(),
+                            label: after_comp.label.clone(),
+                            section: after_comp.section.clone(),
+                            key: key.clone(),
+                            value: next_val,
+                            previous: prev_val,
+                            reason: "agent-action".to_string(),
+                            source: exec_source,
+                        });
+                    }
                 }
             }
 
@@ -2273,7 +2344,7 @@ impl AgentRegistry {
                         }
                         approval_bound = true;
                     } else {
-                        let token = match try_mint_confirm_token(&auth_req, confirm_ttl) {
+                        let token = match self.mint_registry_confirm_token(&auth_req, confirm_ttl) {
                             Ok(t) => t,
                             Err(err) => {
                                 return AgentStepResult::failure(
@@ -2421,7 +2492,7 @@ impl AgentRegistry {
                     );
                 }
             } else if two_phase_enabled {
-                let token = match try_mint_confirm_token(&auth_req, confirm_ttl) {
+                let token = match self.mint_registry_confirm_token(&auth_req, confirm_ttl) {
                     Ok(t) => t,
                     Err(err) => {
                         return AgentStepResult::failure(
@@ -2594,12 +2665,13 @@ impl AgentRegistry {
             );
         };
 
+        let exec_source = options.source.unwrap_or(ChangeSource::Agent);
         let ctx = ActionContext {
             registry: self.clone(),
             r#ref: entry.r#ref.clone(),
             id: entry.id.clone(),
         };
-        let outcome = with_source(ChangeSource::Agent, || handler.invoke(&ctx, &final_args));
+        let outcome = with_source(exec_source, || handler.invoke(&ctx, &final_args));
 
         let mut ok = true;
         let mut is_pending = false;
@@ -2657,7 +2729,7 @@ impl AgentRegistry {
             }
 
             if ok && !is_pending && still_mounted {
-                self.emit_auto_observe_diff(&entry, &before_state, before_change);
+                self.emit_auto_observe_diff(&entry, &before_state, before_change, exec_source);
             }
         }
 
@@ -2767,13 +2839,13 @@ impl AgentRegistry {
                     r#ref: revealer.r#ref.clone(),
                     id: revealer.id.clone(),
                 };
-                let outcome =
-                    with_source(ChangeSource::Agent, || handler.invoke(&ctx, &resolved.args));
+                let exec_source = options.source.unwrap_or(ChangeSource::Agent);
+                let outcome = with_source(exec_source, || handler.invoke(&ctx, &resolved.args));
                 if !matches!(outcome, ActionOutcome::Ok) {
                     return false;
                 }
                 self.run_settle(options);
-                self.emit_auto_observe_diff(&revealer, &current_state, before_change);
+                self.emit_auto_observe_diff(&revealer, &current_state, before_change, exec_source);
             }
         }
         true
@@ -2784,6 +2856,7 @@ impl AgentRegistry {
         entry: &LiveEntry,
         before_state: &BTreeMap<String, Value>,
         before_change: u64,
+        source: ChangeSource,
     ) {
         if !entry.auto_observe {
             return;
@@ -2807,14 +2880,7 @@ impl AgentRegistry {
             let prev = before_state.get(&key).cloned().unwrap_or(Value::Null);
             let next = after_state.get(&key).cloned().unwrap_or(Value::Null);
             if prev != next {
-                self.emit_change(
-                    &entry.id,
-                    key,
-                    next,
-                    prev,
-                    "agent-action",
-                    ChangeSource::Agent,
-                );
+                self.emit_change(&entry.id, key, next, prev, "agent-action", source);
             }
         }
     }

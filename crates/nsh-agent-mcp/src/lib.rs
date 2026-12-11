@@ -428,67 +428,63 @@ impl McpBridge {
             id
         };
 
-        // Resolve non-ref targets (`"Section > Label"`, label, or id) via the server's
-        // canonical precedence & ambiguity rules before subscribing/matching events.
+        // Resolve target (`cN`, `"Section > Label"`, label, or ref-shaped id like `"c42"`)
+        // through the server's canonical precedence & ambiguity rules before subscribing.
         let mut resolved_runtime_ref: Option<String> = None;
         if let Some(ref r) = target_ref {
-            if is_runtime_ref(r) {
-                resolved_runtime_ref = Some(r.clone());
-            } else {
-                match wait_client.send_until(
-                    &IpcRequest::new(
-                        next_req_id(),
-                        "act",
-                        json!({
-                            "steps": [{
-                                "ref": r,
-                                "action": "expect",
-                                "args": [{ "visible": true }]
-                            }]
-                        }),
-                    ),
-                    deadline,
-                ) {
-                    Ok(resp) if resp.ok => {
-                        if let Some(step_res) = resp
-                            .result
-                            .as_ref()
-                            .and_then(|v| v.get("results"))
-                            .and_then(Value::as_array)
-                            .and_then(|arr| arr.first())
+            match wait_client.send_until(
+                &IpcRequest::new(
+                    next_req_id(),
+                    "act",
+                    json!({
+                        "steps": [{
+                            "ref": r,
+                            "action": "expect",
+                            "args": [{ "visible": true }]
+                        }]
+                    }),
+                ),
+                deadline,
+            ) {
+                Ok(resp) if resp.ok => {
+                    if let Some(step_res) = resp
+                        .result
+                        .as_ref()
+                        .and_then(|v| v.get("results"))
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                    {
+                        let err_code = step_res.get("error").and_then(Value::as_str);
+                        if err_code == Some("ambiguous") {
+                            let detail = step_res
+                                .get("detail")
+                                .and_then(Value::as_str)
+                                .unwrap_or("multiple controls matched target");
+                            return Err(format!("Ambiguous `nsh_wait` target `{r}`: {detail}"));
+                        }
+                        if err_code != Some("not-found")
+                            && let Some(canon_ref) = step_res.get("ref").and_then(Value::as_str)
+                            && is_runtime_ref(canon_ref)
                         {
-                            let err_code = step_res.get("error").and_then(Value::as_str);
-                            if err_code == Some("ambiguous") {
-                                let detail = step_res
-                                    .get("detail")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("multiple controls matched target");
-                                return Err(format!("Ambiguous `nsh_wait` target `{r}`: {detail}"));
-                            }
-                            if err_code != Some("not-found")
-                                && let Some(canon_ref) = step_res.get("ref").and_then(Value::as_str)
-                                && is_runtime_ref(canon_ref)
-                            {
-                                resolved_runtime_ref = Some(canon_ref.to_string());
-                            }
+                            resolved_runtime_ref = Some(canon_ref.to_string());
                         }
                     }
-                    Ok(_) => {}
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        return Ok(json!({
-                            "matched": false,
-                            "timedOut": true,
-                            "changes": []
-                        }));
-                    }
-                    Err(err) => {
-                        return Err(format!("IPC target resolution failed: {err}"));
-                    }
+                }
+                Ok(_) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Ok(json!({
+                        "matched": false,
+                        "timedOut": true,
+                        "changes": []
+                    }));
+                }
+                Err(err) => {
+                    return Err(format!("IPC target resolution failed: {err}"));
                 }
             }
         }
@@ -630,8 +626,8 @@ impl McpBridge {
                     "changes": changes
                 }));
             };
-            let _ = wait_client.set_read_timeout(Some(rem.min(Duration::from_millis(100))));
-            match wait_client.read_event() {
+            let slice_deadline = Instant::now() + rem.min(Duration::from_millis(100));
+            match wait_client.read_event_until(slice_deadline) {
                 Ok(ev) => {
                     if ev.subscription_id != sub_id {
                         continue;

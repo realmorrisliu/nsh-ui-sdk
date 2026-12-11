@@ -1724,4 +1724,73 @@ fn host_approval_rejects_post_reveal_live_action_drift_and_per_step_auto_observe
         .map(|c| c.value.clone())
         .collect();
     assert_eq!(flag_events, vec![json!(true), json!(false)]);
+
+    // Cross-registry confirmToken isolation: token minted by registry A cannot validate on registry B.
+    let reg_a = AgentRegistry::new();
+    let reg_b = AgentRegistry::new();
+    reg_a.set_two_phase_confirm(true, std::time::Duration::from_secs(60));
+    reg_b.set_two_phase_confirm(true, std::time::Duration::from_secs(60));
+    let b_presses = Arc::new(Mutex::new(0usize));
+    let bp = Arc::clone(&b_presses);
+    let _ga = reg_a.register(
+        ComponentDescriptor::new("button")
+            .id("danger")
+            .label("Danger")
+            .confirm("Confirm?")
+            .action("press", |_| ActionOutcome::Ok),
+    );
+    let _gb = reg_b.register(
+        ComponentDescriptor::new("button")
+            .id("danger")
+            .label("Danger")
+            .confirm("Confirm?")
+            .action("press", move |_| {
+                *bp.lock().unwrap() += 1;
+                ActionOutcome::Ok
+            }),
+    );
+    let ch_a = reg_a.act(&[AgentStep::new("c1", "press")], None);
+    let tok_a = ch_a[0].confirm_token.clone().unwrap();
+    let cross = reg_b.act(
+        &[AgentStep::new("c1", "press").with_confirm_token(tok_a)],
+        None,
+    );
+    assert!(!cross[0].ok);
+    assert_eq!(cross[0].error, Some(AgentErrorCode::ConfirmationDenied));
+    assert_eq!(*b_presses.lock().unwrap(), 0);
+
+    // Non-auto_observe sibling state change is still captured in ActResult.changes.
+    let sib_val = Arc::new(Mutex::new("v0".to_string()));
+    let sv_r = Arc::clone(&sib_val);
+    let sv_w = Arc::clone(&sib_val);
+    let _g_no_auto = reg_a.register(
+        ComponentDescriptor::new("status")
+            .id("non.auto")
+            .label("Non Auto")
+            .state_fn(move || {
+                let mut m = BTreeMap::new();
+                m.insert("value".to_string(), json!(sv_r.lock().unwrap().clone()));
+                m
+            }),
+    );
+    let _g_drv = reg_a.register(
+        ComponentDescriptor::new("button")
+            .id("non.auto.drv")
+            .label("Drive Non Auto")
+            .action("press", move |_| {
+                *sv_w.lock().unwrap() = "v1".to_string();
+                ActionOutcome::Ok
+            }),
+    );
+    let b_no_auto = reg_a.act_batch(
+        &[AgentStep::new("non.auto.drv", "press")],
+        ActOptions::default(),
+    );
+    assert!(b_no_auto.ok);
+    assert!(
+        b_no_auto
+            .changes
+            .iter()
+            .any(|c| c.id == "non.auto" && c.key == "value" && c.value == json!("v1"))
+    );
 }

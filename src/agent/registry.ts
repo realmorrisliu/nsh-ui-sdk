@@ -1725,9 +1725,27 @@ export function createAgentRegistryApi(): Agent {
     return { ok: true };
   }
 
+  function snapshotVisibleRedactedStates(): Map<
+    string,
+    { entry: RegistryEntry; comp: AgentComponent; state: Record<string, unknown> }
+  > {
+    const out = new Map<
+      string,
+      { entry: RegistryEntry; comp: AgentComponent; state: Record<string, unknown> }
+    >();
+    for (const entry of entriesByRef.values()) {
+      if (isHidden(entry)) continue;
+      const comp = serializeEntry(entry);
+      const state = extractRedactedState(comp) ?? {};
+      out.set(entry.ref, { entry, comp, state });
+    }
+    return out;
+  }
+
   async function executeStep(
     step: AgentStep,
-    options: AgentActOptions
+    options: AgentActOptions,
+    batchChanges?: ObservedChange[]
   ): Promise<AgentStepResult> {
     const rowFilter = step.row?.trim() ? step.row.trim() : undefined;
     const liveMatch = resolveLiveTarget(step.ref, rowFilter);
@@ -2180,6 +2198,10 @@ export function createAgentRegistryApi(): Agent {
     const beforeVersion = entry.instance?.store.version();
     const beforeCommit = lastCommitById.get(entry.id) ?? 0;
     const beforeExtChange = lastExternalChangeById.get(entry.id) ?? 0;
+    const beforeVisibleStates = batchChanges
+      ? snapshotVisibleRedactedStates()
+      : undefined;
+    const invokeChangeStart = batchChanges ? batchChanges.length : 0;
     const mutation = inferStateMutation(
       resolved.action,
       finalArgs,
@@ -2269,6 +2291,43 @@ export function createAgentRegistryApi(): Agent {
       }
     }
 
+    if (batchChanges && beforeVisibleStates) {
+      const afterVisibleStates = snapshotVisibleRedactedStates();
+      for (const [ref, after] of afterVisibleStates) {
+        const before = beforeVisibleStates.get(ref);
+        if (!before) continue;
+        const keys = new Set([
+          ...Object.keys(before.state),
+          ...Object.keys(after.state),
+        ]);
+        for (const key of keys) {
+          const prevVal = key in before.state ? before.state[key] : null;
+          const nextVal = key in after.state ? after.state[key] : null;
+          if (sameValue(prevVal, nextVal)) continue;
+          const alreadyCaptured = batchChanges
+            .slice(invokeChangeStart)
+            .some(
+              (c) =>
+                c.ref === ref && c.key === key && sameValue(c.value, nextVal)
+            );
+          if (!alreadyCaptured) {
+            batchChanges.push({
+              ref,
+              component: after.comp.component,
+              id: after.entry.id,
+              ...(after.comp.label ? { label: after.comp.label } : {}),
+              ...(after.comp.section ? { section: after.comp.section } : {}),
+              key,
+              value: nextVal,
+              previous: prevVal,
+              reason: "agent-action",
+              source: "agent",
+            });
+          }
+        }
+      }
+    }
+
     let state: Record<string, unknown> | undefined;
     if (ok && entriesById.get(entry.id) === entry) {
       state = extractRedactedState(serializeEntry(entry));
@@ -2281,23 +2340,6 @@ export function createAgentRegistryApi(): Agent {
       ...(error ? { error } : {}),
       ...(state ? { state } : {}),
     };
-  }
-
-  function snapshotVisibleRedactedStates(): Map<
-    string,
-    { entry: RegistryEntry; comp: AgentComponent; state: Record<string, unknown> }
-  > {
-    const out = new Map<
-      string,
-      { entry: RegistryEntry; comp: AgentComponent; state: Record<string, unknown> }
-    >();
-    for (const entry of entriesByRef.values()) {
-      if (isHidden(entry)) continue;
-      const comp = serializeEntry(entry);
-      const state = extractRedactedState(comp) ?? {};
-      out.set(entry.ref, { entry, comp, state });
-    }
-    return out;
   }
 
   return {
@@ -2423,47 +2465,7 @@ export function createAgentRegistryApi(): Agent {
       });
       try {
         for (let idx = 0; idx < steps.length; idx++) {
-          const beforeStates = snapshotVisibleRedactedStates();
-          const stepStartChangeIdx = changes.length;
-          const res = await executeStep(steps[idx], options);
-          // Capture visible redacted state changes (including controlled props / pending / error)
-          // that transitioned without emitting an explicit observer event.
-          const afterStates = snapshotVisibleRedactedStates();
-          for (const [ref, after] of afterStates) {
-            const before = beforeStates.get(ref);
-            if (!before) continue;
-            const keys = new Set([
-              ...Object.keys(before.state),
-              ...Object.keys(after.state),
-            ]);
-            for (const key of keys) {
-              const prevVal = key in before.state ? before.state[key] : null;
-              const nextVal = key in after.state ? after.state[key] : null;
-              if (sameValue(prevVal, nextVal)) continue;
-              const alreadyCaptured = changes
-                .slice(stepStartChangeIdx)
-                .some(
-                  (c) =>
-                    c.ref === ref &&
-                    c.key === key &&
-                    sameValue(c.value, nextVal)
-                );
-              if (!alreadyCaptured) {
-                changes.push({
-                  ref,
-                  component: after.comp.component,
-                  id: after.entry.id,
-                  ...(after.comp.label ? { label: after.comp.label } : {}),
-                  ...(after.comp.section ? { section: after.comp.section } : {}),
-                  key,
-                  value: nextVal,
-                  previous: prevVal,
-                  reason: "agent-action",
-                  source: "agent",
-                });
-              }
-            }
-          }
+          const res = await executeStep(steps[idx], options, changes);
           results.push(res);
           if (!res.ok && !options.continueOnError) {
             stoppedAt = idx;
