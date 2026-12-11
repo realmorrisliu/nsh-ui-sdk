@@ -412,7 +412,8 @@ impl AgentHistory {
         // before invocation so a user edit made while an earlier step settled is never overwritten.
         let mut results: Vec<AgentStepResult> = Vec::with_capacity(planned.len());
         let mut skipped_due_to_conflict: HashSet<usize> = HashSet::new();
-        for (idx, (ref_id, key, _, _, step)) in planned.iter().enumerate() {
+        let mut restored_ok_indices: HashSet<usize> = HashSet::new();
+        for (idx, (ref_id, key, expected_prev, _, step)) in planned.iter().enumerate() {
             let pair = (ref_id.clone(), key.clone());
             let ext_touched = external_edited_during_undo
                 .lock()
@@ -426,14 +427,19 @@ impl AgentHistory {
                 continue;
             }
             let step_res = run_single_undo_step(step);
+            let step_ok = step_res.ok;
             if let Some(first) = step_res.results.into_iter().next() {
                 results.push(first);
             }
             expected_live = snapshot_all_live_values();
+            if step_ok && expected_live.get(&pair).unwrap_or(&Value::Null) == expected_prev {
+                restored_ok_indices.insert(idx);
+            }
         }
 
         // Refresh `protected_conflicts` with any newer external user edits observed mid-undo
-        // so subsequent inverse steps that clobbered a mid-undo user edit are detected & restored!
+        // (including planned keys edited by a user mid-undo!) so subsequent inverse steps
+        // that clobbered a mid-undo user edit are detected & restored.
         let sync_protected_with_external =
             |protected: &mut Vec<(String, String, Value, Option<AgentStep>)>| {
                 let ext_map = external_edited_during_undo
@@ -460,7 +466,7 @@ impl AgentHistory {
                     {
                         slot.2 = user_val;
                         slot.3 = restore_step;
-                    } else if !planned_pairs.contains(&(ref_id.clone(), key.clone())) {
+                    } else {
                         protected.push((ref_id, key, user_val, restore_step));
                     }
                 }
@@ -511,11 +517,10 @@ impl AgentHistory {
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, (ref_id, key, preserved_val, _))| {
-                        let current = after_by_ref
-                            .get(ref_id.as_str())
-                            .and_then(|c| c.state.get(key))
-                            .cloned()
-                            .unwrap_or(Value::Null);
+                        // A control legitimately unmounted by undo (e.g. closing a dialog
+                        // unmounts its children) is absent, not clobbered.
+                        let comp = after_by_ref.get(ref_id.as_str())?;
+                        let current = comp.state.get(key).cloned().unwrap_or(Value::Null);
                         if &current != preserved_val {
                             Some(idx)
                         } else {
@@ -528,8 +533,14 @@ impl AgentHistory {
         sync_protected_with_external(&mut protected_conflicts);
         let (clobbered, _) = find_unrestored(&skipped_due_to_conflict);
         let clobbered_conflicts = find_clobbered_conflicts(&protected_conflicts);
-        if !clobbered.is_empty() && clobbered.len() < planned.len() {
-            for &idx in &clobbered {
+        // Only repair planned keys that previously succeeded in restoring and were
+        // subsequently clobbered by a later inverse step (never re-running failed/canceled setters).
+        let repairable: Vec<usize> = clobbered
+            .into_iter()
+            .filter(|idx| restored_ok_indices.contains(idx))
+            .collect();
+        if !repairable.is_empty() && repairable.len() < planned.len() {
+            for &idx in &repairable {
                 let (ref_id, key, _, _, step) = &planned[idx];
                 let ext_touched = external_edited_during_undo
                     .lock()

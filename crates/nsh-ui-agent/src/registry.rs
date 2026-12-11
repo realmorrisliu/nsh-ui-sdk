@@ -37,6 +37,7 @@ struct ActiveBatchCollector {
     registry_id: u64,
     capturing: bool,
     changes: Vec<ObservedChange>,
+    unmounted_secret_refs: HashSet<String>,
 }
 
 thread_local! {
@@ -1456,6 +1457,26 @@ impl AgentRegistry {
         };
 
         // Evaluate callbacks strictly outside the lock.
+        // Only read live state for secret-unmount scrubbing while an `act_batch` is actively
+        // running on this thread (avoiding reading disposed reactive signals during Owner teardown).
+        let registry_id = self.instance_id();
+        let in_active_batch = ACTIVE_BATCH_CHANGES.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|c| c.registry_id == registry_id)
+        });
+        if in_active_batch {
+            let unmount_raw = read_raw_state(&entry);
+            if is_secret(&entry, &unmount_raw) {
+                ACTIVE_BATCH_CHANGES.with(|slot| {
+                    if let Some(col) = slot.borrow_mut().as_mut()
+                        && col.registry_id == registry_id
+                    {
+                        col.unmounted_secret_refs.insert(entry.r#ref.clone());
+                    }
+                });
+            }
+        }
         let hidden = is_hidden(&entry);
         let entry_label = read_label(&entry);
         let reveal_chain = snapshot_reveal_chain(&entry.scope, &live_snapshot, &off_page_snapshot);
@@ -2128,6 +2149,7 @@ impl AgentRegistry {
                         registry_id,
                         capturing: false,
                         changes: Vec::new(),
+                        unmounted_secret_refs: HashSet::new(),
                     })
                 });
                 Self {
@@ -3073,20 +3095,23 @@ impl AgentRegistry {
             inner.snapshot_live_entries()
         };
         let mut secret_refs = secret_refs_before.clone();
-        // Check secrecy regardless of current visibility so a control that becomes BOTH
-        // masked AND hidden mid-step still has already-captured batch events scrubbed.
+        // Check secrecy across live entries (regardless of visibility) and any newly
+        // masked controls that unmounted during this batch.
         for e in live_entries {
             let raw = read_raw_state(&e);
             if is_secret(&e, &raw) {
                 secret_refs.insert(e.r#ref.clone());
             }
         }
-        if secret_refs.is_empty() {
-            return;
-        }
         ACTIVE_BATCH_CHANGES.with(|slot| {
             let mut guard = slot.borrow_mut();
             if let Some(col) = guard.as_mut() {
+                for r in &col.unmounted_secret_refs {
+                    secret_refs.insert(r.clone());
+                }
+                if secret_refs.is_empty() {
+                    return;
+                }
                 for ev in &mut col.changes[change_start..] {
                     if secret_refs.contains(&ev.r#ref) {
                         ev.value = Value::String(REDACTED.to_string());

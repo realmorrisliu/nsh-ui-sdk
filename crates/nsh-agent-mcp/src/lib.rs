@@ -749,10 +749,12 @@ impl McpBridge {
         }
 
         let mut obs_params = serde_json::Map::new();
-        // Pin the `observe` subscription to an ephemeral ref ONLY when the caller passed a
-        // literal runtime ref; for named selectors (label / "Section > Label" / id), keep
-        // the subscription open so remounted controls under a new ref are still observed.
-        let target_is_literal_ref = target_ref.as_deref().is_some_and(is_runtime_ref);
+        // Pin the `observe` subscription and `expect` selector to an ephemeral ref ONLY when
+        // canonical resolution confirmed the supplied selector was itself the runtime ref;
+        // ref-shaped instance IDs/labels (e.g. id="c42" on ref="c1") stay remount-aware.
+        let target_is_literal_ref = target_ref
+            .as_deref()
+            .is_some_and(|r| is_runtime_ref(r) && resolved_runtime_ref.as_deref() == Some(r));
         if target_is_literal_ref && let Some(ref r) = resolved_runtime_ref {
             obs_params.insert("ref".to_string(), Value::String(r.clone()));
         }

@@ -729,6 +729,9 @@ function handleEntryUnmount(entry: RegistryEntry) {
   lastCommitById.delete(entry.id);
   lastExternalChangeById.delete(entry.id);
 
+  if (activeTsxBatchCount > 0 && isSecret(entry)) {
+    activeBatchUnmountedSecretRefs.add(entry.ref);
+  }
   const label = readLabel(entry);
   const revealChain = snapshotRevealChain(entry.scope);
   const immediateRevealer =
@@ -1436,18 +1439,29 @@ function snapshotVisibleRedactedStates(): Map<string, VisibleInvokeSnapshot> {
   return out;
 }
 
+let activeTsxBatchCount = 0;
+const activeBatchUnmountedSecretRefs = new Set<string>();
+
 function scrubTsxBatchSecrets(
   batchChanges: ObservedChange[],
   startIdx: number,
   preSecretRefs?: ReadonlySet<string>
 ): void {
   const secretRefs = new Set<string>(preSecretRefs ?? []);
-  // Check secrecy regardless of current visibility so a control that becomes BOTH
-  // masked AND hidden mid-step still has already-captured batch events scrubbed.
+  // Check secrecy across live entries (regardless of visibility), retained offPage
+  // entries, and any newly masked controls that unmounted during an active batch.
   for (const entry of entriesByRef.values()) {
     if (isSecret(entry)) {
       secretRefs.add(entry.ref);
     }
+  }
+  for (const off of offPageByRef.values()) {
+    if (off.secret) {
+      secretRefs.add(off.ref);
+    }
+  }
+  for (const ref of activeBatchUnmountedSecretRefs) {
+    secretRefs.add(ref);
   }
   if (secretRefs.size === 0) return;
   for (let i = startIdx; i < batchChanges.length; i++) {
@@ -2823,15 +2837,23 @@ export function createAgentRegistryApi(): Agent {
       const changes: ObservedChange[] = [];
       let stoppedAt: number | undefined;
 
-      for (let idx = 0; idx < steps.length; idx++) {
-        const res = await executeStep(steps[idx], options, changes);
-        results.push(res);
-        if (!res.ok && !options.continueOnError) {
-          stoppedAt = idx;
-          break;
+      activeTsxBatchCount++;
+      try {
+        for (let idx = 0; idx < steps.length; idx++) {
+          const res = await executeStep(steps[idx], options, changes);
+          results.push(res);
+          if (!res.ok && !options.continueOnError) {
+            stoppedAt = idx;
+            break;
+          }
+        }
+        scrubTsxBatchSecrets(changes, 0);
+      } finally {
+        activeTsxBatchCount = Math.max(0, activeTsxBatchCount - 1);
+        if (activeTsxBatchCount === 0) {
+          activeBatchUnmountedSecretRefs.clear();
         }
       }
-      scrubTsxBatchSecrets(changes, 0);
 
       const appeared: string[] = [];
       for (const ref of entriesByRef.keys()) {
