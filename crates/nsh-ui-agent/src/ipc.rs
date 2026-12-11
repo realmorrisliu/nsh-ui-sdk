@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -586,8 +586,50 @@ pub type AllowPolicy = Arc<dyn Fn(&AgentActionRequest) -> bool + Send + Sync>;
 /// `$XDG_RUNTIME_DIR` if set, otherwise a `0o700` per-UID subdirectory under
 /// `$TMPDIR` / `std::env::temp_dir()`.
 pub fn default_socket_dir() -> PathBuf {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const MAX_SUN_PATH: usize = 103;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    const MAX_SUN_PATH: usize = 107;
+    // Reserve space for `/nsh-agent-4294967295.sock` (26 bytes) so `default_socket_path()`
+    // always fits within the OS `sockaddr_un.sun_path` limit.
+    const MAX_DIR_LEN: usize = MAX_SUN_PATH - 26;
+
+    let try_private_dir = |candidate: PathBuf, euid: u32| -> Option<PathBuf> {
+        if candidate.as_os_str().len() > MAX_DIR_LEN {
+            return None;
+        }
+        let mut builder = DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        if builder.create(&candidate).is_ok()
+            && let Ok(meta) = fs::symlink_metadata(&candidate)
+            && meta.file_type().is_dir()
+            && meta.uid() == euid
+        {
+            let _ = fs::set_permissions(&candidate, Permissions::from_mode(0o700));
+            return Some(candidate);
+        }
+        None
+    };
+
     if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(runtime_dir);
+        let p = PathBuf::from(runtime_dir);
+        if p.as_os_str().len() <= MAX_DIR_LEN {
+            return p;
+        }
     }
 
     let base = std::env::var_os("TMPDIR")
@@ -595,18 +637,17 @@ pub fn default_socket_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let euid = current_euid();
-    let user_dir = base.join(format!("nsh-agent-uid-{euid}"));
-    let mut builder = DirBuilder::new();
-    builder.recursive(true).mode(0o700);
-    if builder.create(&user_dir).is_ok()
-        && let Ok(meta) = fs::symlink_metadata(&user_dir)
-        && meta.file_type().is_dir()
-        && meta.uid() == euid
-    {
-        let _ = fs::set_permissions(&user_dir, Permissions::from_mode(0o700));
-        return user_dir;
+    if let Some(dir) = try_private_dir(base.join(format!("nsh-agent-uid-{euid}")), euid) {
+        return dir;
     }
-    base
+    if let Some(dir) = try_private_dir(PathBuf::from(format!("/tmp/nsh-uid-{euid}")), euid) {
+        return dir;
+    }
+    if base.as_os_str().len() <= MAX_DIR_LEN {
+        base
+    } else {
+        PathBuf::from("/tmp")
+    }
 }
 
 /// Returns the default Unix socket path per `nsh-agent/0.3` §3.1:
@@ -1425,14 +1466,25 @@ impl<W: Write + Send + 'static> IpcSession<W> {
     }
 
     /// Removes any `observe` subscriptions that overflowed the bounded event buffer
-    /// or failed while writing to the peer socket, dropping their [`ObserveGuard`]s.
+    /// or failed while writing to the peer socket, dropping their [`ObserveGuard`]s and
+    /// notifying the peer when a subscription was dropped due to overflow.
     pub fn prune_dead_subscriptions(&mut self) {
         let dead = {
             let mut lock = self.dead_subs.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *lock)
         };
+        let broken = self.writer_broken.load(Ordering::SeqCst);
         for sub_id in dead {
-            self.subscriptions.remove(&sub_id);
+            if self.subscriptions.remove(&sub_id).is_some() && !broken {
+                let notice = json!({
+                    "event": "observe-dropped",
+                    "subscriptionId": sub_id,
+                    "reason": "overflow"
+                });
+                if write_json_line(&self.writer, &notice).is_err() {
+                    self.writer_broken.store(true, Ordering::SeqCst);
+                }
+            }
         }
         if self.writer_broken.load(Ordering::SeqCst) {
             self.subscriptions.clear();
@@ -1771,6 +1823,7 @@ pub struct IpcClient {
     buffered_events: VecDeque<(IpcEvent, usize)>,
     buffered_event_bytes: usize,
     buffered_events_dropped: bool,
+    dropped_subscriptions: HashSet<String>,
     partial_line: Vec<u8>,
     partial_overflow: bool,
 }
@@ -1793,6 +1846,7 @@ impl IpcClient {
             buffered_events: VecDeque::new(),
             buffered_event_bytes: 0,
             buffered_events_dropped: false,
+            dropped_subscriptions: HashSet::new(),
             partial_line: Vec::new(),
             partial_overflow: false,
         })
@@ -1825,6 +1879,7 @@ impl IpcClient {
             buffered_events: VecDeque::new(),
             buffered_event_bytes: 0,
             buffered_events_dropped: false,
+            dropped_subscriptions: HashSet::new(),
             partial_line: Vec::new(),
             partial_overflow: false,
         })
@@ -1834,6 +1889,12 @@ impl IpcClient {
     /// dropped due to buffer count or byte limits while awaiting a response.
     pub fn take_dropped_events_flag(&mut self) -> bool {
         std::mem::take(&mut self.buffered_events_dropped)
+    }
+
+    /// Returns `true` if the server reported that subscription `sub_id` was dropped due to
+    /// server-side event overflow.
+    pub fn is_subscription_dropped(&self, sub_id: &str) -> bool {
+        self.dropped_subscriptions.contains(sub_id)
     }
 
     /// Drains all currently buffered out-of-band observe events in FIFO order without
@@ -1991,6 +2052,14 @@ impl IpcClient {
                     let val: Value = serde_json::from_str(&line)
                         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
                     if val.get("event").is_some() {
+                        if val.get("event").and_then(Value::as_str) == Some("observe-dropped") {
+                            if let Some(sub_id) = val.get("subscriptionId").and_then(Value::as_str)
+                            {
+                                self.dropped_subscriptions.insert(sub_id.to_string());
+                            }
+                            self.buffered_events_dropped = true;
+                            continue;
+                        }
                         let ev: IpcEvent = serde_json::from_value(val)
                             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
                         let ev_bytes = line.len();
@@ -2070,6 +2139,16 @@ impl IpcClient {
             LineRead::Line(line) => {
                 let val: Value = serde_json::from_str(&line)
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                if val.get("event").and_then(Value::as_str) == Some("observe-dropped") {
+                    if let Some(sub_id) = val.get("subscriptionId").and_then(Value::as_str) {
+                        self.dropped_subscriptions.insert(sub_id.to_string());
+                    }
+                    self.buffered_events_dropped = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "IPC observe subscription was dropped by server due to event overflow",
+                    ));
+                }
                 if val.get("event").is_none() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,

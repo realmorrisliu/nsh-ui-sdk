@@ -418,43 +418,55 @@ where
     // discovered lone socket once so we retain its original app identity (binding reconnects
     // strictly to that app instead of silently switching to an unrelated app on exit).
     // Generic `nsh-agent-<pid>.sock` sockets without advertised `ping.app` stay pinned.
+    let startup_deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let (socket_path, app_selector, auto_discovery_dir) = if !has_explicit_socket
         && explicit_app.is_none()
         && !has_env_socket
     {
-        let discovered = list_live_sockets_in(&discovery_dir);
-        match discovered.as_slice() {
-            [only] => {
-                let bound = if only.app_advertised {
-                    only.app.clone()
-                } else {
-                    infer_app_from_socket_filename(&only.path)
-                };
-                let selector = bound.map(|a| (a, discovery_dir.clone()));
-                (only.path.clone(), selector, None)
-            }
-            [] => (default_socket_path(), None, Some(discovery_dir)),
-            many => {
-                let labels: Vec<String> = many
-                    .iter()
-                    .map(|s| {
-                        format!(
-                            "{} ({})",
-                            s.app.as_deref().unwrap_or("unknown"),
-                            s.path.display()
-                        )
-                    })
-                    .collect();
-                return Err(format!(
-                    "multiple live nsh-agent sockets found in `{}`: {}; pass `--app <name>` or `--socket <path>` (or run `--list`)",
-                    discovery_dir.display(),
-                    labels.join(", ")
-                ));
+        let (discovered, complete) =
+            discover_sockets_in_until_checked(&discovery_dir, startup_deadline);
+        if !complete && discovered.len() <= 1 {
+            // Startup scan hit `--timeout-ms` before finishing; defer discovery to the
+            // first IPC tool call so `initialize` is never blocked by unresponsive sockets.
+            (default_socket_path(), None, Some(discovery_dir))
+        } else {
+            match discovered.as_slice() {
+                [only] => {
+                    let bound = if only.app_advertised {
+                        only.app.clone()
+                    } else {
+                        infer_app_from_socket_filename(&only.path)
+                    };
+                    let selector = bound.map(|a| (a, discovery_dir.clone()));
+                    (only.path.clone(), selector, None)
+                }
+                [] => (default_socket_path(), None, Some(discovery_dir)),
+                many => {
+                    let labels: Vec<String> = many
+                        .iter()
+                        .map(|s| {
+                            format!(
+                                "{} ({})",
+                                s.app.as_deref().unwrap_or("unknown"),
+                                s.path.display()
+                            )
+                        })
+                        .collect();
+                    return Err(format!(
+                        "multiple live nsh-agent sockets found in `{}`: {}; pass `--app <name>` or `--socket <path>` (or run `--list`)",
+                        discovery_dir.display(),
+                        labels.join(", ")
+                    ));
+                }
             }
         }
     } else {
-        let path =
-            resolve_socket_path_in(socket.as_deref(), explicit_app.as_deref(), &discovery_dir)?;
+        let path = resolve_socket_path_bounded(
+            socket.as_deref(),
+            explicit_app.as_deref(),
+            &discovery_dir,
+            Some(startup_deadline),
+        )?;
         let selector = if !has_explicit_socket {
             explicit_app.map(|a| (a, discovery_dir))
         } else {
@@ -1340,6 +1352,12 @@ impl McpBridge {
         const PREDICATE_POLL_INTERVAL: Duration = Duration::from_millis(50);
         let mut next_predicate_poll = Instant::now() + PREDICATE_POLL_INTERVAL;
         loop {
+            if wait_client.is_subscription_dropped(&sub_id) {
+                return Err(
+                    "IPC observe subscription was dropped by server due to event overflow"
+                        .to_string(),
+                );
+            }
             if wait_client.take_dropped_events_flag() {
                 changes_truncated = true;
             }

@@ -3177,9 +3177,6 @@ impl AgentRegistry {
             // Re-scrub captured batch events after settle in case a settle callback
             // marked a control secret/masked after a synchronous event was emitted.
             self.scrub_captured_secret_events(&secret_refs_before, invoke_change_start);
-            // Flush deferred pre-settle notifications + any settle events queued behind them
-            // in exact chronological order, scrubbed against settled visibility & secrecy.
-            self.flush_pending_observer_deliveries(&secret_refs_before);
 
             let (still_mounted, after_commit, after_change, after_ext_change, cur_invoke_gen) = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -3224,6 +3221,8 @@ impl AgentRegistry {
                 }
             }
 
+            // Reconcile settled target state BEFORE invoking public observers so any
+            // state writes performed by observers are never attributed to this agent action.
             if still_mounted
                 && !is_hidden(&entry)
                 && cur_invoke_gen == my_invoke_gen
@@ -3233,11 +3232,8 @@ impl AgentRegistry {
                 let after_raw = read_raw_state(&entry);
                 let secret_event = was_secret || is_secret(&entry, &after_raw);
                 let _cap = CaptureScopeGuard::enter(self.instance_id());
-                // Capture settled target updates into `ActResult.changes` (and publish
-                // auto-observe transitions via `append_diff_into_batch` without duplicating
-                // already-captured keys or faking domain `last_change_by_id` bumps).
                 let after_comp = serialize_entry(&entry);
-                let _ = self.append_diff_into_batch(
+                let settled_obs = self.append_diff_into_batch(
                     &entry,
                     &before_state,
                     &before_comp,
@@ -3247,9 +3243,20 @@ impl AgentRegistry {
                     invoke_change_start,
                     exec_source,
                     true,
-                    true,
+                    false,
                 );
+                if !settled_obs.is_empty() {
+                    self.queue_deferred_observer_deliveries(
+                        &entry,
+                        settled_obs,
+                        "agent-action",
+                        exec_source,
+                    );
+                }
             }
+            // Flush deferred pre-settle + settled notifications + any settle events queued
+            // behind them in exact chronological order, scrubbed against settled secrecy.
+            self.flush_pending_observer_deliveries(&secret_refs_before);
         }
 
         let step_state = if ok {
@@ -3543,7 +3550,6 @@ impl AgentRegistry {
                 }
                 // Re-scrub reveal-phase captured events after settle in case settle masked a control.
                 self.scrub_captured_secret_events(&rev_secret_refs_before, reveal_change_start);
-                self.flush_pending_observer_deliveries(&rev_secret_refs_before);
                 let (revealer_still_mounted, after_ext_change, cur_invoke_gen) = {
                     let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     let mounted = inner
@@ -3572,7 +3578,7 @@ impl AgentRegistry {
                     let rev_secret = rev_was_secret || is_secret(&revealer, &rev_after_raw);
                     let _cap = CaptureScopeGuard::enter(self.instance_id());
                     let rev_after_comp = serialize_entry(&revealer);
-                    let _ = self.append_diff_into_batch(
+                    let rev_settled_obs = self.append_diff_into_batch(
                         &revealer,
                         &rev_before_state,
                         &rev_before_comp,
@@ -3582,9 +3588,18 @@ impl AgentRegistry {
                         reveal_change_start,
                         exec_source,
                         true,
-                        true,
+                        false,
                     );
+                    if !rev_settled_obs.is_empty() {
+                        self.queue_deferred_observer_deliveries(
+                            &revealer,
+                            rev_settled_obs,
+                            "agent-action",
+                            exec_source,
+                        );
+                    }
                 }
+                self.flush_pending_observer_deliveries(&rev_secret_refs_before);
             }
         }
         true
@@ -4729,6 +4744,20 @@ fn infer_state_mutation(
             verifiable: true,
             key: Some("value".to_string()),
             is_idempotent: before_state.get("value") == final_args.first(),
+        };
+    }
+
+    if resolved_action == "clearSelection"
+        && (before_state.contains_key("value")
+            || entry.controlled_keys.iter().any(|ck| ck == "value"))
+    {
+        let already_empty = before_state
+            .get("value")
+            .is_none_or(|v| v.is_null() || v == "");
+        return MutationCheck {
+            verifiable: true,
+            key: Some("value".to_string()),
+            is_idempotent: already_empty,
         };
     }
 

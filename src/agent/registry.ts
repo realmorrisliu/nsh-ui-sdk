@@ -2276,6 +2276,19 @@ function inferStateMutation(
     };
   }
 
+  if (
+    resolvedAction === "clearSelection" &&
+    ("value" in beforeState ||
+      Boolean(entry.instance?.controlledKeys.includes("value")))
+  ) {
+    const cur = beforeState.value;
+    return {
+      verifiable: true,
+      key: "value",
+      isIdempotent: cur === null || cur === undefined || cur === "",
+    };
+  }
+
   if ((resolvedAction === "open" || resolvedAction === "show") && "open" in beforeState) {
     return {
       verifiable: true,
