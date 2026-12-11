@@ -1241,7 +1241,10 @@ impl McpBridge {
                                   truncated: &mut bool| {
             drain_buffered_matching(client, canon_ref, list, bytes, truncated);
             if matched && change.is_none() {
-                change = list.last().cloned();
+                change = match canon_ref {
+                    Some(c) => list.iter().rev().find(|ev| ev.r#ref == c).cloned(),
+                    None => list.last().cloned(),
+                };
             }
             if let Some(ch) = change.as_ref() {
                 let ch_len = serde_json::to_vec(ch)

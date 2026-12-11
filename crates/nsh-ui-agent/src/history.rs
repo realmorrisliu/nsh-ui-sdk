@@ -331,6 +331,11 @@ impl AgentHistory {
                 protected_conflicts.push((ref_id, key, current_val, restore_user_step));
                 continue;
             }
+            if prev == expected_current {
+                // Intact net-zero transition (e.g. A -> B -> A): value is already back at its
+                // pre-batch state, so skip scheduling a redundant setter call.
+                continue;
+            }
             // Defer inverse-setter resolution until this key's turn so an earlier inverse
             // step that unlocks/re-enables this control exposes its actions before execution.
             planned.push((ref_id, key, prev, expected_current));

@@ -2929,6 +2929,14 @@ impl AgentRegistry {
         let entry = live_entry.unwrap();
         let live_items = read_items(&entry);
         let mut final_args = resolved.args.clone();
+        if let Some(err) = validate_closed_item(
+            entry.closed,
+            live_items.as_deref(),
+            &resolved.action,
+            &final_args,
+        ) {
+            return AgentStepResult::failure(&entry.r#ref, &step.action, err);
+        }
         if entry.closed
             && (resolved.action == "setValue" || resolved.action == "select")
             && let Some(canonical) =
@@ -3076,6 +3084,8 @@ impl AgentRegistry {
                 let after_raw = read_raw_state(&entry);
                 let secret_event = was_secret || is_secret(&entry, &after_raw);
                 let after_comp = serialize_entry(&entry);
+                let reconcile_on_fail =
+                    matches!(out, ActionOutcome::Canceled | ActionOutcome::Error(_));
                 self.append_diff_into_batch(
                     &entry,
                     &before_state,
@@ -3085,7 +3095,7 @@ impl AgentRegistry {
                     secret_event,
                     invoke_change_start,
                     exec_source,
-                    false,
+                    reconcile_on_fail,
                 );
             }
             out
@@ -3447,6 +3457,7 @@ impl AgentRegistry {
                         let rev_after_raw = read_raw_state(&revealer);
                         let rev_secret = rev_was_secret || is_secret(&revealer, &rev_after_raw);
                         let rev_after_comp = serialize_entry(&revealer);
+                        let rev_reconcile_on_fail = !matches!(out, ActionOutcome::Ok);
                         self.append_diff_into_batch(
                             &revealer,
                             &rev_before_state,
@@ -3456,7 +3467,7 @@ impl AgentRegistry {
                             rev_secret,
                             reveal_change_start,
                             exec_source,
-                            false,
+                            rev_reconcile_on_fail,
                         );
                     }
                     out

@@ -1578,6 +1578,16 @@ function cloneStateValue(
   return out;
 }
 
+function extractDiffState(comp: AgentComponent): Record<string, unknown> {
+  const state = cloneStateValue(
+    extractRedactedState(comp) ?? {}
+  ) as Record<string, unknown>;
+  if (comp.text !== undefined) {
+    state.text = cloneStateValue(comp.text);
+  }
+  return state;
+}
+
 function snapshotVisibleRedactedStates(): Map<string, VisibleInvokeSnapshot> {
   const out = new Map<string, VisibleInvokeSnapshot>();
   for (const entry of entriesByRef.values()) {
@@ -1585,9 +1595,7 @@ function snapshotVisibleRedactedStates(): Map<string, VisibleInvokeSnapshot> {
       if (isHidden(entry)) continue;
       const secret = isSecret(entry);
       const comp = serializeEntry(entry);
-      const state = cloneStateValue(
-        extractRedactedState(comp) ?? {}
-      ) as Record<string, unknown>;
+      const state = extractDiffState(comp);
       // Only clone public serialized keys from raw state (never touching private store fields
       // that aren't exposed in snapshots, and only needed when `secret` redacts `state`).
       const raw: Record<string, unknown> = {};
@@ -1791,7 +1799,8 @@ function finalizeTsxInvokeChanges(
   beforeVisibleStates: Map<string, VisibleInvokeSnapshot>,
   invokeChangeStart: number,
   batchChanges: ObservedChange[],
-  writeToken: number
+  writeToken: number,
+  reconcileReported = false
 ): void {
   const afterVisibleStates = snapshotVisibleRedactedStates();
   const preSecretRefs = new Set<string>();
@@ -1815,7 +1824,7 @@ function finalizeTsxInvokeChanges(
     ]);
     let entryMutated = false;
     for (const key of keys) {
-      if (RESERVED_COMPONENT_FIELDS.has(key)) continue;
+      if (RESERVED_COMPONENT_FIELDS.has(key) && key !== "text") continue;
       const rawPrev =
         key in before.raw
           ? before.raw[key]
@@ -1846,10 +1855,29 @@ function finalizeTsxInvokeChanges(
         }
       }
       if (lastReported) {
-        // Defer reconciliation of explicitly emitted keys until after `settleTick()` so
-        // controlled primitives applying updates in a microtask don't emit a bogus
-        // pre-settle reversal (`false -> true -> false -> true`).
-        continue;
+        // Defer reconciliation of explicitly emitted keys until after `settleTick()` on
+        // successful calls, but reconcile immediately on failure (`reconcileReported = true`)
+        // so rolled-back failed/canceled handlers report accurate final state.
+        if (!reconcileReported || deepSameValue(lastReported.value, nextVal)) {
+          continue;
+        }
+        entryMutated = true;
+        batchChanges.push({
+          ref,
+          component: after.comp.component,
+          id: after.entry.id,
+          ...(after.comp.label ? { label: after.comp.label } : {}),
+          ...(after.comp.section ? { section: after.comp.section } : {}),
+          key,
+          value: nextVal,
+          previous: secretEvent
+            ? REDACTED
+            : lastReported.value === undefined
+              ? null
+              : cloneStateValue(lastReported.value),
+          reason: "agent-action",
+          source: "agent",
+        });
       } else {
         const rawChangedForSecret =
           secretEvent && !deepSameValue(rawPrev ?? null, rawNext ?? null);
@@ -1890,100 +1918,108 @@ function reconcileSettledEntryChanges(
     return;
   }
   const beforeTarget = beforeVisibleStates.get(entry.ref);
-  if (!beforeTarget || isHidden(entry)) {
+  if (!beforeTarget) {
     return;
   }
-  const afterRaw = readRawState(entry);
-  const afterSecret = isSecret(entry);
-  const afterComp = serializeEntry(entry);
-  const afterState = extractRedactedState(afterComp) ?? {};
-  const secretEvent = beforeTarget.secret || afterSecret;
-  if (secretEvent) {
-    for (let i = invokeChangeStart; i < batchChanges.length; i++) {
-      if (batchChanges[i].ref === entry.ref) {
-        batchChanges[i] = {
-          ...batchChanges[i],
-          value: REDACTED,
-          previous: REDACTED,
-        };
+  try {
+    if (isHidden(entry)) {
+      return;
+    }
+    const afterRaw = readRawState(entry);
+    const afterSecret = isSecret(entry);
+    const afterComp = serializeEntry(entry);
+    const afterState = extractDiffState(afterComp);
+    const secretEvent = beforeTarget.secret || afterSecret;
+    if (secretEvent) {
+      for (let i = invokeChangeStart; i < batchChanges.length; i++) {
+        if (batchChanges[i].ref === entry.ref) {
+          batchChanges[i] = {
+            ...batchChanges[i],
+            value: REDACTED,
+            previous: REDACTED,
+          };
+        }
       }
     }
-  }
-  const keys = new Set([
-    ...Object.keys(beforeTarget.state),
-    ...Object.keys(afterState),
-  ]);
-  for (const key of keys) {
-    if (RESERVED_COMPONENT_FIELDS.has(key)) continue;
-    const rawPrev =
-      key in beforeTarget.raw
-        ? beforeTarget.raw[key]
-        : key in beforeTarget.state
+    const keys = new Set([
+      ...Object.keys(beforeTarget.state),
+      ...Object.keys(afterState),
+    ]);
+    for (const key of keys) {
+      if (RESERVED_COMPONENT_FIELDS.has(key) && key !== "text") continue;
+      const rawPrev =
+        key in beforeTarget.raw
+          ? beforeTarget.raw[key]
+          : key in beforeTarget.state
+            ? beforeTarget.state[key]
+            : null;
+      const rawNext =
+        key in afterRaw
+          ? afterRaw[key]
+          : key in afterState
+            ? afterState[key]
+            : null;
+      const serPrev =
+        key in beforeTarget.state && beforeTarget.state[key] !== undefined
           ? beforeTarget.state[key]
           : null;
-    const rawNext =
-      key in afterRaw
-        ? afterRaw[key]
-        : key in afterState
-          ? afterState[key]
+      const serNext =
+        key in afterState && afterState[key] !== undefined
+          ? cloneStateValue(afterState[key])
           : null;
-    const serPrev =
-      key in beforeTarget.state && beforeTarget.state[key] !== undefined
-        ? beforeTarget.state[key]
-        : null;
-    const serNext =
-      key in afterState && afterState[key] !== undefined
-        ? cloneStateValue(afterState[key])
-        : null;
-    const nextVal = secretEvent ? REDACTED : serNext;
-    let lastReported: ObservedChange | undefined;
-    for (let i = batchChanges.length - 1; i >= invokeChangeStart; i--) {
-      const c = batchChanges[i];
-      if (c.ref === entry.ref && c.key === key) {
-        lastReported = c;
-        break;
+      const nextVal = secretEvent ? REDACTED : serNext;
+      let lastReported: ObservedChange | undefined;
+      for (let i = batchChanges.length - 1; i >= invokeChangeStart; i--) {
+        const c = batchChanges[i];
+        if (c.ref === entry.ref && c.key === key) {
+          lastReported = c;
+          break;
+        }
+      }
+      if (lastReported) {
+        if (deepSameValue(lastReported.value, nextVal)) {
+          continue;
+        }
+        batchChanges.push({
+          ref: entry.ref,
+          component: afterComp.component,
+          id: entry.id,
+          ...(afterComp.label ? { label: afterComp.label } : {}),
+          ...(afterComp.section ? { section: afterComp.section } : {}),
+          key,
+          value: nextVal,
+          previous: secretEvent
+            ? REDACTED
+            : lastReported.value === undefined
+              ? null
+              : cloneStateValue(lastReported.value),
+          reason: "agent-action",
+          source: "agent",
+        });
+      } else {
+        const rawChangedForSecret =
+          secretEvent && !deepSameValue(rawPrev ?? null, rawNext ?? null);
+        if (deepSameValue(serPrev, serNext) && !rawChangedForSecret) {
+          continue;
+        }
+        const prevVal = secretEvent ? REDACTED : cloneStateValue(serPrev);
+        batchChanges.push({
+          ref: entry.ref,
+          component: afterComp.component,
+          id: entry.id,
+          ...(afterComp.label ? { label: afterComp.label } : {}),
+          ...(afterComp.section ? { section: afterComp.section } : {}),
+          key,
+          value: nextVal,
+          previous: prevVal,
+          reason: "agent-action",
+          source: "agent",
+        });
       }
     }
-    if (lastReported) {
-      if (deepSameValue(lastReported.value, nextVal)) {
-        continue;
-      }
-      batchChanges.push({
-        ref: entry.ref,
-        component: afterComp.component,
-        id: entry.id,
-        ...(afterComp.label ? { label: afterComp.label } : {}),
-        ...(afterComp.section ? { section: afterComp.section } : {}),
-        key,
-        value: nextVal,
-        previous: secretEvent
-          ? REDACTED
-          : lastReported.value === undefined
-            ? null
-            : cloneStateValue(lastReported.value),
-        reason: "agent-action",
-        source: "agent",
-      });
-    } else {
-      const rawChangedForSecret =
-        secretEvent && !deepSameValue(rawPrev ?? null, rawNext ?? null);
-      if (deepSameValue(serPrev, serNext) && !rawChangedForSecret) {
-        continue;
-      }
-      const prevVal = secretEvent ? REDACTED : cloneStateValue(serPrev);
-      batchChanges.push({
-        ref: entry.ref,
-        component: afterComp.component,
-        id: entry.id,
-        ...(afterComp.label ? { label: afterComp.label } : {}),
-        ...(afterComp.section ? { section: afterComp.section } : {}),
-        key,
-        value: nextVal,
-        previous: prevVal,
-        reason: "agent-action",
-        source: "agent",
-      });
-    }
+  } catch {
+    // Isolate per-control state/item provider failures during post-settle reconciliation
+    // so an unrelated throwing sibling cannot reject a completed action batch.
   }
 }
 
@@ -2162,7 +2198,8 @@ async function expandRevealChain(
           revealBefore,
           revealChangeStart,
           batchChanges,
-          revealWriteToken
+          revealWriteToken,
+          !ok
         );
       }
       if (!ok) return false;
@@ -3062,6 +3099,20 @@ export function createAgentRegistryApi(): Agent {
       entry.external?.closed ?? entry.instance?.agent?.closed
     );
     const finalArgs = [...resolved.args];
+    const liveClosedErr = validateClosedItem(
+      liveClosed,
+      liveItems,
+      resolved.action,
+      finalArgs
+    );
+    if (liveClosedErr) {
+      return {
+        ok: false,
+        ref: entry.ref,
+        action: step.action,
+        error: liveClosedErr,
+      };
+    }
     if (
       liveClosed &&
       (resolved.action === "setValue" || resolved.action === "select")
@@ -3170,7 +3221,8 @@ export function createAgentRegistryApi(): Agent {
         beforeVisibleStates,
         invokeChangeStart,
         batchChanges,
-        myWriteToken
+        myWriteToken,
+        !ok
       );
     }
 
