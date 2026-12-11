@@ -441,6 +441,9 @@ impl AgentHistory {
         let mut skipped_due_to_conflict: HashSet<usize> = HashSet::new();
         let mut skipped_no_setter: HashSet<usize> = HashSet::new();
         let mut restored_ok_indices: HashSet<usize> = HashSet::new();
+        // Tracks already-restored planned indices that were subsequently mutated by a LATER
+        // inverse step's invocation (excluding independent settle edits).
+        let mut clobbered_after_restore: HashSet<usize> = HashSet::new();
         // Only keys actually touched by one of our inverse steps can be considered clobbered
         // by undo (preventing independent programmatic updates to untouched siblings from
         // being reverted).
@@ -480,6 +483,8 @@ impl AgentHistory {
                 result_idx_by_planned.insert(idx, results.len());
                 results.push(first);
             }
+            let mut step_touched: HashSet<(String, String)> = HashSet::new();
+            step_touched.insert(pair.clone());
             touched_by_undo_steps.insert(pair.clone());
             // Advance `expected_live` ONLY for keys attributable to this inverse step
             // (its own target + any sibling changes emitted or mutated synchronously inside
@@ -498,6 +503,7 @@ impl AgentHistory {
                 .collect();
             for ev in step_changes {
                 let ev_pair = (ev.r#ref, ev.key);
+                step_touched.insert(ev_pair.clone());
                 touched_by_undo_steps.insert(ev_pair.clone());
                 if ext_keys.contains(&ev_pair) {
                     continue;
@@ -508,9 +514,22 @@ impl AgentHistory {
                     expected_live.remove(&ev_pair);
                 }
             }
-            for k_pair in sync_touched {
+            for (k_pair, sync_val) in sync_touched {
                 if !ext_keys.contains(&k_pair) {
-                    touched_by_undo_steps.insert(k_pair);
+                    step_touched.insert(k_pair.clone());
+                    touched_by_undo_steps.insert(k_pair.clone());
+                    // Advance baseline using the value captured right after the inverse
+                    // setter returned (before settle), so silent cascades onto queued undo
+                    // targets aren't misclassified as external conflicts.
+                    expected_live.insert(k_pair, sync_val);
+                }
+            }
+            for &prev_idx in &restored_ok_indices {
+                if prev_idx != idx {
+                    let prev_pair = (planned[prev_idx].0.clone(), planned[prev_idx].1.clone());
+                    if step_touched.contains(&prev_pair) {
+                        clobbered_after_restore.insert(prev_idx);
+                    }
                 }
             }
             if step_ok && after_step.get(&pair).unwrap_or(&Value::Null) == expected_prev {
@@ -582,7 +601,14 @@ impl AgentHistory {
                     .cloned()
                     .unwrap_or(Value::Null);
                 if &current != expected_prev {
-                    unrestored.push(idx);
+                    if restored_ok_indices.contains(&idx) && !clobbered_after_restore.contains(&idx)
+                    {
+                        // Already restored, then changed silently outside any later inverse
+                        // invocation (e.g. an independent settle hook edit) -> preserve it.
+                        settle_conflicts += 1;
+                    } else {
+                        unrestored.push(idx);
+                    }
                 }
             }
             (unrestored, settle_conflicts)
@@ -623,11 +649,14 @@ impl AgentHistory {
 
         sync_protected_with_external(&mut protected_conflicts);
         let (clobbered, _) = find_unrestored(&skipped_due_to_conflict);
-        // Only repair planned keys that previously succeeded in restoring and were
-        // subsequently clobbered by a later inverse step (never re-running failed/canceled setters).
+        // Only repair planned keys that previously succeeded in restoring AND were
+        // subsequently clobbered by a later inverse invocation (never overwriting independent
+        // settle edits or re-running failed/canceled setters).
         let repairable: Vec<usize> = clobbered
             .into_iter()
-            .filter(|idx| restored_ok_indices.contains(idx))
+            .filter(|idx| {
+                restored_ok_indices.contains(idx) && clobbered_after_restore.contains(idx)
+            })
             .collect();
         if !repairable.is_empty() && repairable.len() < planned.len() {
             for &idx in &repairable {
@@ -671,7 +700,7 @@ impl AgentHistory {
                     .keys()
                     .cloned()
                     .collect();
-                for k_pair in sync_touched {
+                for (k_pair, _) in sync_touched {
                     if !ext_keys.contains(&k_pair) {
                         touched_by_undo_steps.insert(k_pair);
                     }
@@ -721,7 +750,7 @@ impl AgentHistory {
                     .keys()
                     .cloned()
                     .collect();
-                for k_pair in sync_touched {
+                for (k_pair, _) in sync_touched {
                     if !ext_keys.contains(&k_pair) {
                         touched_by_undo_steps.insert(k_pair);
                     }

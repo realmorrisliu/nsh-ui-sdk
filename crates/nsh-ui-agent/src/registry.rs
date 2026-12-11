@@ -46,7 +46,7 @@ struct ActiveBatchCollector {
     changes: Vec<ObservedChange>,
     unmounted_secret_refs: HashSet<String>,
     track_sync_cascades: bool,
-    sync_touched: HashSet<(String, String)>,
+    sync_touched: HashMap<(String, String), Value>,
 }
 
 thread_local! {
@@ -2240,7 +2240,7 @@ impl AgentRegistry {
         &self,
         steps: &[AgentStep],
         options: ActOptions<'_>,
-    ) -> (ActResult, HashSet<(String, String)>) {
+    ) -> (ActResult, HashMap<(String, String), Value>) {
         self.act_batch_inner(steps, options, true)
     }
 
@@ -2249,7 +2249,7 @@ impl AgentRegistry {
         steps: &[AgentStep],
         options: ActOptions<'_>,
         track_sync_cascades: bool,
-    ) -> (ActResult, HashSet<(String, String)>) {
+    ) -> (ActResult, HashMap<(String, String), Value>) {
         let initial_refs: HashSet<String> = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.live_order.iter().cloned().collect()
@@ -2268,7 +2268,7 @@ impl AgentRegistry {
                         changes: Vec::new(),
                         unmounted_secret_refs: HashSet::new(),
                         track_sync_cascades,
-                        sync_touched: HashSet::new(),
+                        sync_touched: HashMap::new(),
                     })
                 });
                 Self {
@@ -2276,7 +2276,7 @@ impl AgentRegistry {
                     finished: false,
                 }
             }
-            fn finish(mut self) -> (Vec<ObservedChange>, HashSet<(String, String)>) {
+            fn finish(mut self) -> (Vec<ObservedChange>, HashMap<(String, String), Value>) {
                 self.finished = true;
                 let prev = self.prev.take();
                 let taken = ACTIVE_BATCH_CHANGES.with(|slot| {
@@ -2928,7 +2928,7 @@ impl AgentRegistry {
                 let mut touched = Vec::new();
                 for (pair, after_v) in after_map {
                     if before_map.get(&pair) != Some(&after_v) {
-                        touched.push(pair);
+                        touched.push((pair, after_v));
                     }
                 }
                 if !touched.is_empty() {
@@ -2937,7 +2937,9 @@ impl AgentRegistry {
                         if let Some(col) = slot.borrow_mut().as_mut()
                             && col.registry_id == reg_id
                         {
-                            col.sync_touched.extend(touched);
+                            for (pair, val) in touched {
+                                col.sync_touched.insert(pair, val);
+                            }
                         }
                     });
                 }

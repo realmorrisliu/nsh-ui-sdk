@@ -533,18 +533,28 @@ impl McpBridge {
                     "IPC app rediscovery exceeded deadline",
                 ));
             }
-            let updated = match resolve_socket_path_bounded(None, Some(&app), &dir, deadline) {
-                Ok(p) => p,
-                Err(msg) => {
-                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "IPC app rediscovery exceeded deadline",
-                        ));
+            // Reserve part of the remaining deadline for connecting & verifying the chosen
+            // socket so probing unrelated hung sockets during discovery cannot starve connect.
+            let discovery_deadline = deadline.map(|dl| {
+                let rem = dl.saturating_duration_since(Instant::now());
+                let connect_reserve = (rem / 4).min(Duration::from_millis(250));
+                Instant::now() + rem.saturating_sub(connect_reserve)
+            });
+            let updated =
+                match resolve_socket_path_bounded(None, Some(&app), &dir, discovery_deadline) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        if deadline.is_some_and(|dl| Instant::now() >= dl)
+                            || discovery_deadline.is_some_and(|dl| Instant::now() >= dl)
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "IPC app rediscovery exceeded deadline",
+                            ));
+                        }
+                        return Err(io::Error::new(io::ErrorKind::NotFound, msg));
                     }
-                    return Err(io::Error::new(io::ErrorKind::NotFound, msg));
-                }
-            };
+                };
             self.config.socket_path = updated;
 
             let mut fresh = connect_once(&self.config.socket_path, self.config.timeout, deadline)?;
@@ -979,11 +989,21 @@ impl McpBridge {
                 .and_then(|v| v.get("results"))
                 .and_then(Value::as_array)
                 .and_then(|arr| arr.first());
-            let step_canon_ref = step_res
-                .and_then(|s| s.get("ref"))
-                .and_then(Value::as_str)
-                .filter(|r| is_runtime_ref(r))
-                .map(str::to_string);
+            let err_code = step_res
+                .and_then(|s| s.get("error"))
+                .and_then(Value::as_str);
+            // Only treat the returned `ref` as a canonical resolved target when resolution
+            // actually resolved to a single control (never on echoed unresolved `not-found`
+            // or `ambiguous` fallback errors).
+            let step_canon_ref = if matches!(err_code, Some("not-found") | Some("ambiguous")) {
+                None
+            } else {
+                step_res
+                    .and_then(|s| s.get("ref"))
+                    .and_then(Value::as_str)
+                    .filter(|r| is_runtime_ref(r))
+                    .map(str::to_string)
+            };
             let matched = resp
                 .result
                 .as_ref()
@@ -994,7 +1014,7 @@ impl McpBridge {
                 && step_canon_ref.as_deref() != Some(expected_ref)
             {
                 // Because exact runtime refs have highest priority in `resolve_target`, any
-                // non-matching ref (or `not-found` / fallback to a label/id collision) means
+                // non-matching ref (or `not-found` / `ambiguous` / label-id fallback) means
                 // the pinned control itself is absent. Evaluate absent directly so
                 // `{ "visible": false }` succeeds without falling back to unrelated controls.
                 let expects_absent = exp.as_object().is_some_and(|obj| {
@@ -1004,7 +1024,7 @@ impl McpBridge {
             }
             if !matched
                 && let Some(step_res) = step_res
-                && let Some(err_code) = step_res.get("error").and_then(Value::as_str)
+                && let Some(err_code) = err_code
                 && !matches!(err_code, "not-found" | "expectation-failed")
             {
                 let detail = step_res
