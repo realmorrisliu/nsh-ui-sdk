@@ -276,6 +276,7 @@ function createSlotRenderer<
 >(
   ctx: Context<PrimitiveInstance | undefined>,
   slotAncestorsCtx: Context<SlotAncestorRecord>,
+  rootTestIdCtx: Context<() => string | undefined>,
   slotName: S,
   fallbackSlotDef: SlotDefinition<any, any, any, any>,
   target: SlotTarget,
@@ -283,6 +284,7 @@ function createSlotRenderer<
 ) {
   return function SlotComponent(props: Record<string, unknown>): JSX.Element {
     const instance = ctx();
+    const getRootTestId = rootTestIdCtx();
     if (!instance) {
       throw new Error(
         `nsh-ui-sdk: <${pascalCase(slotName)}> must be rendered inside its Root component.`
@@ -579,11 +581,13 @@ function createSlotRenderer<
           const trimmed = explicitRestTestId.trim();
           return trimmed || undefined;
         }
+        const reactiveRootTestId = getRootTestId();
         const rootOpts = instance.options() as Record<string, unknown>;
         const rootTestId =
-          typeof rootOpts.testID === "string" && rootOpts.testID.trim()
+          reactiveRootTestId ??
+          (typeof rootOpts.testID === "string" && rootOpts.testID.trim()
             ? rootOpts.testID.trim()
-            : undefined;
+            : undefined);
         if (slotName === "root") {
           return rootTestId;
         }
@@ -1115,6 +1119,7 @@ export function createParts<
 >(primitive: P, targets: Map = {} as Map): PartsOf<P, Map> {
   const ctx = context<PrimitiveInstance | undefined>(undefined);
   const slotAncestorsCtx = context<SlotAncestorRecord>({});
+  const rootTestIdCtx = context<() => string | undefined>(() => undefined);
   const optionKeys = Object.keys(primitive.definition.options ?? {});
   const targetMap = targets as Record<string, SlotTarget | undefined>;
   const rootTarget: SlotTarget = targetMap.root ?? "view";
@@ -1124,6 +1129,7 @@ export function createParts<
   const RootSlot = createSlotRenderer(
     ctx,
     slotAncestorsCtx,
+    rootTestIdCtx,
     "root",
     rootSlotDef,
     rootTarget,
@@ -1169,9 +1175,15 @@ export function createParts<
       primitiveOptions as OptionsOf<P>,
       featureOnly.features as readonly Feature<any, any, any, any>[] | undefined
     );
+    const readReactiveRootTestId = (): string | undefined => {
+      const raw = props.testID;
+      return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+    };
     return (
       <ctx.Provider value={handle.instance}>
-        <RootSlot {...hostProps} />
+        <rootTestIdCtx.Provider value={readReactiveRootTestId}>
+          <RootSlot {...hostProps} />
+        </rootTestIdCtx.Provider>
       </ctx.Provider>
     );
   }
@@ -1185,6 +1197,7 @@ export function createParts<
     out[partName] = createSlotRenderer(
       ctx,
       slotAncestorsCtx,
+      rootTestIdCtx,
       slotKey,
       primitive.slots[slotKey],
       target,

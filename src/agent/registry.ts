@@ -824,6 +824,7 @@ let activeInvokeWriteToken: number | undefined;
 let activeBatchCollector: ObservedChange[] | undefined;
 const deferredObserverQueue: ObservedChange[] = [];
 let deferredObserverDepth = 0;
+let drainingDeferredObservers = false;
 const deferredObserverPreSecrets = new Set<string>();
 let deliveringToObservers = 0;
 const activeSettleCollectors: Array<{
@@ -930,34 +931,41 @@ function flushDeferredTsxObservers(
   queue: ObservedChange[],
   preSecretRefs?: ReadonlySet<string>
 ): void {
-  if (queue.length === 0) return;
-  const pending = queue.splice(0, queue.length);
-  for (let ev of pending) {
-    const live = entriesByRef.get(ev.ref);
-    let hiddenNow = activeBatchUnmountedHiddenRefs.has(ev.ref);
-    if (!hiddenNow && live) {
-      try {
-        hiddenNow = isHidden(live);
-      } catch {
-        hiddenNow = true;
+  if (drainingDeferredObservers || queue.length === 0) return;
+  drainingDeferredObservers = true;
+  try {
+    // Drain FIFO so observer-triggered writes emitted while earlier queued events are
+    // still pending are delivered strictly AFTER those earlier events (never out-of-order).
+    while (queue.length > 0) {
+      let ev = queue.shift()!;
+      const live = entriesByRef.get(ev.ref);
+      let hiddenNow = activeBatchUnmountedHiddenRefs.has(ev.ref);
+      if (!hiddenNow && live) {
+        try {
+          hiddenNow = isHidden(live);
+        } catch {
+          hiddenNow = true;
+        }
       }
-    }
-    if (hiddenNow) continue;
-    let secretNow =
-      Boolean(preSecretRefs?.has(ev.ref)) ||
-      activeBatchUnmountedSecretRefs.has(ev.ref) ||
-      Boolean(offPageByRef.get(ev.ref)?.secret);
-    if (!secretNow && live) {
-      try {
-        secretNow = isSecret(live);
-      } catch {
-        secretNow = true;
+      if (hiddenNow) continue;
+      let secretNow =
+        Boolean(preSecretRefs?.has(ev.ref)) ||
+        activeBatchUnmountedSecretRefs.has(ev.ref) ||
+        Boolean(offPageByRef.get(ev.ref)?.secret);
+      if (!secretNow && live) {
+        try {
+          secretNow = isSecret(live);
+        } catch {
+          secretNow = true;
+        }
       }
+      if (secretNow) {
+        ev = { ...ev, value: REDACTED, previous: REDACTED };
+      }
+      deliverObservedChangeToSubscribers(ev, true);
     }
-    if (secretNow) {
-      ev = { ...ev, value: REDACTED, previous: REDACTED };
-    }
-    deliverObservedChangeToSubscribers(ev, true);
+  } finally {
+    drainingDeferredObservers = false;
   }
 }
 
@@ -997,10 +1005,10 @@ function dispatchObservedChange(change: ObservedChange) {
   if (targetCollector) {
     targetCollector.push(cloneObservedChange(change));
   }
-  // Defer observer delivery while any `actBatch` execution turn is active so even silent
-  // subscriber writes never leak into post-invoke or post-settle snapshot diffs, and
-  // nested turns preserve exact global chronological delivery order.
-  if (deferToQueue) {
+  // Defer observer delivery while any `actBatch` execution turn is active OR while the
+  // deferred observer queue is draining so silent subscriber writes never leak into batch
+  // diffs AND observer-triggered changes always drain strictly after earlier queued events.
+  if (deferToQueue || drainingDeferredObservers) {
     deferredObserverQueue.push(cloneObservedChange(change));
     return;
   }

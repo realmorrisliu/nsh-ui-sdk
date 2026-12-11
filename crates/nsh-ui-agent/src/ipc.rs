@@ -883,37 +883,95 @@ pub fn discover_sockets(probe_timeout: Duration) -> Vec<DiscoveredSocket> {
 /// the 1 MiB [`MAX_LINE_BYTES`] response frame even under `continueOnError: true`.
 pub const MAX_IPC_ACT_STEPS: usize = 512;
 
-/// Validates an inbound IPC `act` request BEFORE executing any step so batches that could
-/// not be reported 1-to-1 within the 1 MiB IPC frame are rejected upfront (never partially
-/// executed with truncated step outcomes).
-pub fn validate_ipc_act_params(params: &ActParams) -> Result<(), String> {
+/// Validates an inbound IPC `act` request BEFORE executing any step by budgeting the exact
+/// JSON-serialized response envelope (including `req_id`) plus worst-case mandatory step
+/// outcome bytes (JSON-escaped `ref`, `action`, `error`, `confirmToken`, `approvalId`) so
+/// every accepted batch is mathematically guaranteed to fit 1-to-1 within `MAX_LINE_BYTES`.
+pub fn validate_ipc_act_params(req_id: &IpcId, params: &ActParams) -> Result<(), String> {
     if params.steps.len() > MAX_IPC_ACT_STEPS {
         return Err(format!(
             "act batch has {} steps, exceeding maximum IPC batch size of {MAX_IPC_ACT_STEPS}",
             params.steps.len()
         ));
     }
-    const MAX_STEP_IDENT_BYTES: usize = 1024;
+    let id_json_len = serde_json::to_vec(req_id)
+        .map(|b| b.len())
+        .unwrap_or(MAX_LINE_BYTES);
+    // Reserve envelope wrapper (`{"id":...,"ok":true,"result":{...}}\n` + `ActResult` fields).
+    let mut worst_bytes = id_json_len.saturating_add(256);
+    // Worst-case mandatory per-step JSON bytes beyond `ref` & `action` once optional `state`
+    // and `detail` are stripped and custom `Other(msg)` errors are bounded to <= 256 JSON bytes:
+    // keys (~120 B) + bounded `error` (<= 256 B) + `confirmToken` (<= 140 B) + `approvalId` (<= 64 B) <= 640 B.
+    const STEP_MANDATORY_OVERHEAD_BYTES: usize = 640;
     for (idx, step) in params.steps.iter().enumerate() {
-        if step.r#ref.len().saturating_add(step.action.len()) > MAX_STEP_IDENT_BYTES {
+        let ref_json_len = serde_json::to_vec(&step.r#ref)
+            .map(|b| b.len())
+            .unwrap_or(MAX_LINE_BYTES);
+        let action_json_len = serde_json::to_vec(&step.action)
+            .map(|b| b.len())
+            .unwrap_or(MAX_LINE_BYTES);
+        if ref_json_len.saturating_add(action_json_len) > 1024 {
             return Err(format!(
-                "act step {idx} target ref + action exceeds maximum of {MAX_STEP_IDENT_BYTES} bytes"
+                "act step {idx} JSON-serialized ref + action exceeds maximum of 1024 bytes"
+            ));
+        }
+        worst_bytes = worst_bytes
+            .saturating_add(ref_json_len)
+            .saturating_add(action_json_len)
+            .saturating_add(STEP_MANDATORY_OVERHEAD_BYTES);
+        if worst_bytes > MAX_LINE_BYTES {
+            return Err(format!(
+                "act batch worst-case serialized reply exceeds {MAX_LINE_BYTES}-byte IPC frame limit"
             ));
         }
     }
     Ok(())
 }
 
-/// Ensures an [`ActResult`] fits within the `nsh-agent/0.3` default [`MAX_LINE_BYTES`] (1 MiB)
-/// frame limit (leaving headroom for the [`IpcResponse`] envelope) in linear O(N) time by:
-/// 1. Keeping the longest prefix of `changes` that fits (setting `changes_truncated = Some(true)`).
-/// 2. Stripping bulky per-step `state` snapshots if `results` alone exceed the cap.
-/// 3. Stripping per-step `detail` text, bounding custom error strings, and trimming `appeared`
-///    if still oversized, preserving 1-to-1 step outcomes for every executed step.
-pub fn fit_act_result_to_ipc_frame(mut act_result: ActResult) -> ActResult {
-    const MAX_ACT_PAYLOAD_BYTES: usize = MAX_LINE_BYTES - 1024;
+/// Truncates a string so its JSON-serialized representation fits within `max_json_bytes`.
+fn truncate_str_to_json_bytes(s: &mut String, max_json_bytes: usize) {
+    if serde_json::to_vec(s).is_ok_and(|b| b.len() <= max_json_bytes) {
+        return;
+    }
+    // Binary search on UTF-8 char boundaries for the longest prefix whose JSON encoding fits.
+    let mut lo = 0usize;
+    let mut hi = s.len();
+    while lo < hi {
+        let mut mid = lo + (hi - lo).div_ceil(2);
+        while mid < hi && !s.is_char_boundary(mid) {
+            mid += 1;
+        }
+        if mid == hi {
+            // Step down to previous char boundary so `lo < hi` strictly shrinks.
+            mid = lo + (hi - lo) / 2;
+            while mid > lo && !s.is_char_boundary(mid) {
+                mid -= 1;
+            }
+            if mid == lo {
+                break;
+            }
+        }
+        if serde_json::to_vec(&s[..mid]).is_ok_and(|b| b.len() <= max_json_bytes) {
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(1);
+            while hi > lo && !s.is_char_boundary(hi) {
+                hi -= 1;
+            }
+        }
+    }
+    s.truncate(lo);
+}
+
+/// Ensures an [`ActResult`] (together with its [`IpcResponse`] envelope for `req_id`) fits
+/// within the `nsh-agent/0.3` default [`MAX_LINE_BYTES`] (1 MiB) frame limit in linear O(N)
+/// time while preserving 1-to-1 step outcomes for every executed step.
+pub fn fit_act_result_to_ipc_frame_for_id(req_id: &IpcId, mut act_result: ActResult) -> ActResult {
+    let id_json_len = serde_json::to_vec(req_id).map(|b| b.len()).unwrap_or(64);
+    // `{"id":...,"ok":true,"result":}\n` is 32 bytes; reserve 128 bytes of envelope headroom.
+    let max_act_payload_bytes = MAX_LINE_BYTES.saturating_sub(id_json_len.saturating_add(128));
     if serde_json::to_vec(&act_result)
-        .map(|b| b.len() <= MAX_ACT_PAYLOAD_BYTES)
+        .map(|b| b.len() <= max_act_payload_bytes)
         .unwrap_or(true)
     {
         return act_result;
@@ -924,43 +982,37 @@ pub fn fit_act_result_to_ipc_frame(mut act_result: ActResult) -> ActResult {
     }
     let mut base_len = serde_json::to_vec(&act_result)
         .map(|b| b.len())
-        .unwrap_or(MAX_ACT_PAYLOAD_BYTES);
+        .unwrap_or(max_act_payload_bytes);
     // If `results[].state` alone exceeds the frame cap, omit per-step state payloads so
     // the client still receives every step's exact `ok` / `error` / `confirmToken` outcome.
-    if base_len > MAX_ACT_PAYLOAD_BYTES {
+    if base_len > max_act_payload_bytes {
         for step in &mut act_result.results {
             step.state = None;
         }
         base_len = serde_json::to_vec(&act_result)
             .map(|b| b.len())
-            .unwrap_or(MAX_ACT_PAYLOAD_BYTES);
+            .unwrap_or(max_act_payload_bytes);
     }
-    // If STILL oversized (e.g. bulky `detail` strings, huge custom `Other(...)` error
-    // messages, or large `appeared` lists), strip optional diagnostics while keeping 1-to-1
-    // step outcomes (`ok`, `ref`, `action`, `error`, `confirmToken`, `approvalId`) intact.
-    if base_len > MAX_ACT_PAYLOAD_BYTES {
+    // If STILL oversized (e.g. bulky `detail` strings, huge/heavily-escaped `Other(...)`
+    // error messages, or large `appeared` lists), strip optional diagnostics and cap
+    // JSON-serialized custom error strings to <= 256 bytes while keeping 1-to-1 step outcomes.
+    if base_len > max_act_payload_bytes {
         for step in &mut act_result.results {
             step.detail = None;
-            if let Some(crate::types::AgentErrorCode::Other(ref mut msg)) = step.error
-                && msg.len() > 256
-            {
-                let mut end = 256;
-                while !msg.is_char_boundary(end) {
-                    end -= 1;
-                }
-                msg.truncate(end);
+            if let Some(crate::types::AgentErrorCode::Other(ref mut msg)) = step.error {
+                truncate_str_to_json_bytes(msg, 256);
             }
         }
         act_result.appeared.clear();
         base_len = serde_json::to_vec(&act_result)
             .map(|b| b.len())
-            .unwrap_or(MAX_ACT_PAYLOAD_BYTES);
+            .unwrap_or(max_act_payload_bytes);
     }
-    if all_changes.is_empty() || base_len >= MAX_ACT_PAYLOAD_BYTES {
+    if all_changes.is_empty() || base_len >= max_act_payload_bytes {
         return act_result;
     }
     // Reserve overhead for `"changes":[...],` wrapper (16 bytes).
-    let mut budget = MAX_ACT_PAYLOAD_BYTES.saturating_sub(base_len.saturating_add(16));
+    let mut budget = max_act_payload_bytes.saturating_sub(base_len.saturating_add(16));
     let mut kept = Vec::new();
     for ch in all_changes {
         let item_len = serde_json::to_vec(&ch)
@@ -974,6 +1026,12 @@ pub fn fit_act_result_to_ipc_frame(mut act_result: ActResult) -> ActResult {
     }
     act_result.changes = kept;
     act_result
+}
+
+/// Ensures an [`ActResult`] fits within the `nsh-agent/0.3` default [`MAX_LINE_BYTES`] (1 MiB)
+/// frame limit (using a default envelope reservation).
+pub fn fit_act_result_to_ipc_frame(act_result: ActResult) -> ActResult {
+    fit_act_result_to_ipc_frame_for_id(&IpcId::Number(0), act_result)
 }
 
 /// Dispatches a non-streaming `nsh-agent/0.3` [`IpcRequest`] (`ping`, `snapshot`, `query`, `act`)
@@ -1041,17 +1099,20 @@ pub fn dispatch_request(
                     );
                 }
             };
-            if let Err(msg) = validate_ipc_act_params(&params) {
+            if let Err(msg) = validate_ipc_act_params(&req.id, &params) {
                 return IpcResponse::err(req.id.clone(), "invalid-request", msg);
             }
-            let act_result = fit_act_result_to_ipc_frame(registry.act_batch(
-                &params.steps,
-                ActOptions {
-                    allow,
-                    continue_on_error: params.continue_on_error,
-                    ..Default::default()
-                },
-            ));
+            let act_result = fit_act_result_to_ipc_frame_for_id(
+                &req.id,
+                registry.act_batch(
+                    &params.steps,
+                    ActOptions {
+                        allow,
+                        continue_on_error: params.continue_on_error,
+                        ..Default::default()
+                    },
+                ),
+            );
             match serde_json::to_value(act_result) {
                 Ok(val) => IpcResponse::ok(req.id.clone(), val),
                 Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),

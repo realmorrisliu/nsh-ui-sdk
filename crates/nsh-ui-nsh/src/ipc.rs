@@ -14,7 +14,7 @@ use std::time::Duration;
 use nsh_core::prelude::{cleanup, spawn};
 use nsh_ui_agent::ipc::{
     ActParams, AllowPolicy, IpcRequest, IpcResponse, IpcServer, default_socket_path,
-    dispatch_request, fit_act_result_to_ipc_frame, validate_ipc_act_params,
+    dispatch_request, fit_act_result_to_ipc_frame_for_id, validate_ipc_act_params,
 };
 use nsh_ui_agent::{ActOptions, AgentActionRequest, AgentRegistry, AllowDecision};
 
@@ -113,19 +113,22 @@ pub fn dispatch_ipc_request(
     {
         return match serde_json::from_value::<ActParams>(req.params.clone()) {
             Ok(params) => {
-                if let Err(msg) = validate_ipc_act_params(&params) {
+                if let Err(msg) = validate_ipc_act_params(&req.id, &params) {
                     return IpcResponse::err(req.id.clone(), "invalid-request", msg);
                 }
                 let decider_ref =
                     decision.as_ref() as &dyn Fn(&AgentActionRequest) -> AllowDecision;
-                let act_res = fit_act_result_to_ipc_frame(registry.act_batch(
-                    &params.steps,
-                    ActOptions {
-                        allow_decision: Some(decider_ref),
-                        continue_on_error: params.continue_on_error,
-                        ..Default::default()
-                    },
-                ));
+                let act_res = fit_act_result_to_ipc_frame_for_id(
+                    &req.id,
+                    registry.act_batch(
+                        &params.steps,
+                        ActOptions {
+                            allow_decision: Some(decider_ref),
+                            continue_on_error: params.continue_on_error,
+                            ..Default::default()
+                        },
+                    ),
+                );
                 match serde_json::to_value(act_res) {
                     Ok(val) => IpcResponse::ok(req.id.clone(), val),
                     Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),
