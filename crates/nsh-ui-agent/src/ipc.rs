@@ -110,6 +110,107 @@ impl Drop for OwnedRawFd {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod linux_abi {
+    use std::ffi::c_int;
+
+    #[cfg(any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6"
+    ))]
+    pub const SOCK_STREAM: c_int = 2;
+    #[cfg(not(any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6"
+    )))]
+    pub const SOCK_STREAM: c_int = 1;
+
+    #[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+    pub const SOCK_CLOEXEC: c_int = 0x400000;
+    #[cfg(not(any(target_arch = "sparc", target_arch = "sparc64")))]
+    pub const SOCK_CLOEXEC: c_int = 0x80000;
+
+    #[cfg(any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6"
+    ))]
+    pub const O_NONBLOCK: c_int = 0x0080;
+    #[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+    pub const O_NONBLOCK: c_int = 0x4000;
+    #[cfg(not(any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    )))]
+    pub const O_NONBLOCK: c_int = 0x0800;
+
+    #[cfg(any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    ))]
+    pub const SOL_SOCKET: c_int = 0xffff;
+    #[cfg(not(any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    )))]
+    pub const SOL_SOCKET: c_int = 1;
+
+    #[cfg(any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    ))]
+    pub const SO_ERROR: c_int = 0x1007;
+    #[cfg(not(any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    )))]
+    pub const SO_ERROR: c_int = 4;
+
+    #[cfg(any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6"
+    ))]
+    pub const SO_PEERCRED: c_int = 18;
+    #[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+    pub const SO_PEERCRED: c_int = 0x0040;
+    #[cfg(not(any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    )))]
+    pub const SO_PEERCRED: c_int = 17;
+}
+
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
@@ -122,6 +223,9 @@ impl Drop for OwnedRawFd {
 ))]
 fn connect_unix_nonblocking_until(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     const AF_UNIX: std::ffi::c_int = 1;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const SOCK_STREAM: std::ffi::c_int = linux_abi::SOCK_STREAM;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     const SOCK_STREAM: std::ffi::c_int = 1;
     const F_SETFD: std::ffi::c_int = 2;
     const FD_CLOEXEC: std::ffi::c_int = 1;
@@ -138,7 +242,7 @@ fn connect_unix_nonblocking_until(path: &Path, deadline: Instant) -> io::Result<
     ))]
     const O_NONBLOCK: std::ffi::c_int = 0x0004;
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    const O_NONBLOCK: std::ffi::c_int = 0x0800;
+    const O_NONBLOCK: std::ffi::c_int = linux_abi::O_NONBLOCK;
 
     #[cfg(any(
         target_os = "macos",
@@ -150,7 +254,7 @@ fn connect_unix_nonblocking_until(path: &Path, deadline: Instant) -> io::Result<
     ))]
     const SOL_SOCKET: std::ffi::c_int = 0xffff;
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    const SOL_SOCKET: std::ffi::c_int = 1;
+    const SOL_SOCKET: std::ffi::c_int = linux_abi::SOL_SOCKET;
 
     #[cfg(any(
         target_os = "macos",
@@ -162,7 +266,7 @@ fn connect_unix_nonblocking_until(path: &Path, deadline: Instant) -> io::Result<
     ))]
     const SO_ERROR: std::ffi::c_int = 0x1007;
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    const SO_ERROR: std::ffi::c_int = 4;
+    const SO_ERROR: std::ffi::c_int = linux_abi::SO_ERROR;
 
     #[cfg(any(
         target_os = "macos",
@@ -244,10 +348,7 @@ fn connect_unix_nonblocking_until(path: &Path, deadline: Instant) -> io::Result<
 
     // SAFETY: Standard POSIX AF_UNIX stream socket creation with FD_CLOEXEC and non-blocking connect.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    let raw_fd = {
-        const SOCK_CLOEXEC: std::ffi::c_int = 0x80000;
-        unsafe { socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) }
-    };
+    let raw_fd = unsafe { socket(AF_UNIX, SOCK_STREAM | linux_abi::SOCK_CLOEXEC, 0) };
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let raw_fd = unsafe { socket(AF_UNIX, SOCK_STREAM, 0) };
     if raw_fd < 0 {
@@ -430,8 +531,8 @@ fn verify_same_uid(stream: &UnixStream) -> bool {
             uid: u32,
             gid: u32,
         }
-        const SOL_SOCKET: std::ffi::c_int = 1;
-        const SO_PEERCRED: std::ffi::c_int = 17;
+        const SOL_SOCKET: std::ffi::c_int = linux_abi::SOL_SOCKET;
+        const SO_PEERCRED: std::ffi::c_int = linux_abi::SO_PEERCRED;
         let mut cred = UCred {
             pid: 0,
             uid: u32::MAX,

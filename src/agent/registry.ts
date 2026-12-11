@@ -1444,33 +1444,42 @@ interface VisibleInvokeSnapshot {
   secret: boolean;
 }
 
-function cloneStateValue(value: unknown, depth = 0): unknown {
-  if (
-    value === null ||
-    typeof value !== "object" ||
-    depth >= 16
-  ) {
+function cloneStateValue(
+  value: unknown,
+  seen: Map<object, unknown> = new Map()
+): unknown {
+  if (value === null || typeof value !== "object") {
     return value;
   }
   if (value instanceof Date) {
     return new Date(value.getTime());
   }
+  if (seen.has(value)) {
+    return seen.get(value);
+  }
   if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
     try {
-      return cloneStateValue(
-        (value as { toJSON: () => unknown }).toJSON(),
-        depth + 1
-      );
+      const jsonVal = (value as { toJSON: () => unknown }).toJSON();
+      if (jsonVal === value) {
+        return undefined;
+      }
+      return cloneStateValue(jsonVal, seen);
     } catch {
       return undefined;
     }
   }
   if (Array.isArray(value)) {
-    return value.map((item) => cloneStateValue(item, depth + 1));
+    const arr: unknown[] = [];
+    seen.set(value, arr);
+    for (let i = 0; i < value.length; i++) {
+      arr.push(cloneStateValue(value[i], seen));
+    }
+    return arr;
   }
   const out: Record<string, unknown> = {};
+  seen.set(value, out);
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    out[k] = cloneStateValue(v, depth + 1);
+    out[k] = cloneStateValue(v, seen);
   }
   return out;
 }
@@ -1536,9 +1545,12 @@ function scrubTsxBatchSecrets(
   }
 }
 
-function deepSameValue(a: unknown, b: unknown, depth = 0): boolean {
+function deepSameValue(
+  a: unknown,
+  b: unknown,
+  seen: Map<object, Set<object>> = new Map()
+): boolean {
   if (sameValue(a, b)) return true;
-  if (depth >= 16) return false;
   if (
     a === null ||
     b === null ||
@@ -1548,14 +1560,23 @@ function deepSameValue(a: unknown, b: unknown, depth = 0): boolean {
     return false;
   }
   if (a instanceof Date || b instanceof Date) {
-    return a instanceof Date && b instanceof Date && sameValue(a.getTime(), b.getTime());
+    return (
+      a instanceof Date && b instanceof Date && sameValue(a.getTime(), b.getTime())
+    );
   }
+  let paired = seen.get(a);
+  if (paired?.has(b)) return true;
+  if (!paired) {
+    paired = new Set();
+    seen.set(a, paired);
+  }
+  paired.add(b);
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
       return false;
     }
     for (let i = 0; i < a.length; i++) {
-      if (!deepSameValue(a[i], b[i], depth + 1)) return false;
+      if (!deepSameValue(a[i], b[i], seen)) return false;
     }
     return true;
   }
@@ -1566,7 +1587,7 @@ function deepSameValue(a: unknown, b: unknown, depth = 0): boolean {
   if (aKeys.length !== bKeys.length) return false;
   for (const k of aKeys) {
     if (!Object.prototype.hasOwnProperty.call(bRec, k)) return false;
-    if (!deepSameValue(aRec[k], bRec[k], depth + 1)) return false;
+    if (!deepSameValue(aRec[k], bRec[k], seen)) return false;
   }
   return true;
 }

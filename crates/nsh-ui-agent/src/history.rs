@@ -524,20 +524,21 @@ impl AgentHistory {
                             );
                         }
                     } else if k_pair != &pair {
-                        // If a later queued planned key was silently edited before THIS
-                        // inverse step clobbered it as a side effect, promote its pre-clobber
-                        // live value into `protected_conflicts` and mark that planned step
-                        // conflicted so the newer edit is preserved and repaired.
-                        if let Some((later_idx, _)) = planned
+                        // If ANY other planned key (either already restored earlier in this
+                        // undo OR still queued) was silently edited before THIS inverse step
+                        // clobbered it as a side effect, promote its pre-clobber live value
+                        // into `protected_conflicts` and mark that planned step conflicted
+                        // so the newer edit is preserved and repaired.
+                        if let Some((other_idx, _)) = planned
                             .iter()
                             .enumerate()
-                            .skip(idx + 1)
+                            .filter(|(other_idx, _)| *other_idx != idx)
                             .find(|(_, (r, k, _, _))| r == &k_pair.0 && k == &k_pair.1)
                         {
                             let expected_before =
                                 expected_live.get(k_pair).cloned().unwrap_or(Value::Null);
                             if live_before != expected_before {
-                                skipped_due_to_conflict.insert(later_idx);
+                                skipped_due_to_conflict.insert(other_idx);
                                 promoted_silent_planned.insert(k_pair.clone());
                                 let restore_step = resolve_inverse_step(
                                     &self.registry,

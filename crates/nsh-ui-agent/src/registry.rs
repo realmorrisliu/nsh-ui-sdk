@@ -3273,6 +3273,10 @@ impl AgentRegistry {
                     id: revealer.id.clone(),
                 };
                 let exec_source = options.source.unwrap_or(ChangeSource::Agent);
+                // Capture the revealer's raw & serialized baselines AFTER host authorization
+                // immediately before invocation so policy-callback edits are never attributed
+                // to the reveal action.
+                let rev_before_state = read_raw_state(&revealer);
                 let rev_before_comp = serialize_entry(&revealer);
                 let rev_secret_refs_before = self.snapshot_secret_refs();
                 let reveal_change_start = ACTIVE_BATCH_CHANGES
@@ -3318,11 +3322,11 @@ impl AgentRegistry {
                     && cur_invoke_gen == my_invoke_gen
                     && after_ext_change == before_ext_change
                 {
-                    let rev_was_secret = is_secret(&revealer, &current_state);
+                    let rev_was_secret = is_secret(&revealer, &rev_before_state);
                     let _cap = CaptureScopeGuard::enter(self.instance_id());
                     self.emit_auto_observe_diff(
                         &revealer,
-                        &current_state,
+                        &rev_before_state,
                         before_change,
                         exec_source,
                         rev_was_secret,
@@ -3332,7 +3336,7 @@ impl AgentRegistry {
                     let rev_after_comp = serialize_entry(&revealer);
                     self.append_diff_into_batch(
                         &revealer,
-                        &current_state,
+                        &rev_before_state,
                         &rev_before_comp,
                         &rev_after_raw,
                         &rev_after_comp,
