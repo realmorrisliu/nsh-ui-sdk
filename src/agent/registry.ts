@@ -852,6 +852,26 @@ async function withExecutionTurn<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+function cloneObservedChange(change: ObservedChange): ObservedChange {
+  let clonedVal: unknown;
+  let clonedPrev: unknown;
+  try {
+    clonedVal = cloneStateValue(change.value);
+  } catch {
+    clonedVal = change.value;
+  }
+  try {
+    clonedPrev = cloneStateValue(change.previous);
+  } catch {
+    clonedPrev = change.previous;
+  }
+  return {
+    ...change,
+    value: clonedVal,
+    previous: clonedPrev,
+  };
+}
+
 function deliverObservedChangeToSubscribers(
   change: ObservedChange,
   isolateErrors = false
@@ -883,15 +903,18 @@ function deliverObservedChangeToSubscribers(
           continue;
         }
       }
+      // Give each subscriber an independent cloned payload during deferred delivery so
+      // in-place mutations by one subscriber cannot alter `actBatch().changes` or other listeners.
+      const payload = isolateErrors ? cloneObservedChange(change) : change;
       if (isolateErrors) {
         try {
-          sub.listener(change);
+          sub.listener(payload);
         } catch {
           // Isolate throwing subscribers during deferred batch flush so a completed
           // mutation never fails or blocks subsequent subscribers.
         }
       } else {
-        sub.listener(change);
+        sub.listener(payload);
       }
     }
   } finally {
@@ -972,34 +995,15 @@ function dispatchObservedChange(change: ObservedChange) {
     deliveringToObservers === 0 && deferredObserverStack.length > 0
       ? deferredObserverStack[deferredObserverStack.length - 1]
       : undefined;
-  let snapshotForBatch: ObservedChange | undefined;
-  if (targetCollector || activeDeferred) {
-    let clonedVal: unknown;
-    let clonedPrev: unknown;
-    try {
-      clonedVal = cloneStateValue(change.value);
-    } catch {
-      clonedVal = change.value;
-    }
-    try {
-      clonedPrev = cloneStateValue(change.previous);
-    } catch {
-      clonedPrev = change.previous;
-    }
-    snapshotForBatch = {
-      ...change,
-      value: clonedVal,
-      previous: clonedPrev,
-    };
-  }
-  if (targetCollector && snapshotForBatch) {
-    targetCollector.push(snapshotForBatch);
+  if (targetCollector) {
+    targetCollector.push(cloneObservedChange(change));
   }
   // Defer observer delivery while an `actBatch` invocation is capturing/reconciling so
   // even silent subscriber writes (mutating backing state without calling `emitExternalChange`)
-  // never leak into post-invoke or post-settle snapshot diffs.
-  if (activeDeferred && snapshotForBatch) {
-    activeDeferred.push(snapshotForBatch);
+  // never leak into post-invoke or post-settle snapshot diffs, keeping an independent clone
+  // separate from `targetCollector`.
+  if (activeDeferred) {
+    activeDeferred.push(cloneObservedChange(change));
     return;
   }
   deliverObservedChangeToSubscribers(change, false);
@@ -3604,10 +3608,53 @@ export function createAgentRegistryApi(): Agent {
           listActions(entry),
           postReauthState
         );
+        if (!postReauthResolved) {
+          return {
+            ok: false,
+            ref: entry.ref,
+            action: step.action,
+            error: "confirmation-denied",
+            detail:
+              "Live control state changed during reauthorization; fresh confirmation required",
+          };
+        }
+        // Revalidate closed items & canonicalized args post-reauthorization so removed,
+        // disabled, or remapped options can never invoke with stale canonical values.
+        const postReauthItems = readItems(entry);
+        const postReauthClosed = Boolean(
+          entry.external?.closed ?? entry.instance?.agent?.closed
+        );
+        const postReauthArgs = [...postReauthResolved.args];
+        const postReauthClosedErr = validateClosedItem(
+          postReauthClosed,
+          postReauthItems,
+          postReauthResolved.action,
+          postReauthArgs
+        );
+        if (postReauthClosedErr) {
+          return {
+            ok: false,
+            ref: entry.ref,
+            action: step.action,
+            error: postReauthClosedErr,
+          };
+        }
         if (
-          !postReauthResolved ||
+          postReauthClosed &&
+          (postReauthResolved.action === "setValue" ||
+            postReauthResolved.action === "select")
+        ) {
+          const canonical = resolveClosedItemValue(
+            postReauthItems,
+            postReauthArgs[0]
+          );
+          if (canonical !== undefined) {
+            postReauthArgs[0] = canonical;
+          }
+        }
+        if (
           postReauthResolved.action !== turnResolved.action ||
-          !deepSameValue(postReauthResolved.args, turnResolved.args) ||
+          !deepSameValue(postReauthArgs, finalArgs) ||
           entry.scope.confirm !== freshReq.confirm
         ) {
           return {

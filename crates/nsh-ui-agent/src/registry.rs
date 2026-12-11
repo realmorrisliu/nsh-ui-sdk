@@ -1794,22 +1794,27 @@ impl AgentRegistry {
             inner.last_external_change_by_id.insert(id.to_string(), seq);
         }
 
-        let queued_behind_deferred = ACTIVE_BATCH_CHANGES.with(|slot| {
-            let mut guard = slot.borrow_mut();
-            if let Some(col) = guard.as_mut()
-                && col.registry_id == registry_id
-                && !col.pending_observer_deliveries.is_empty()
-            {
-                let from_invoke = col.capture_mode == CaptureMode::Invoke;
-                col.pending_observer_deliveries.push((
-                    Arc::clone(&entry),
-                    change.clone(),
-                    from_invoke,
-                ));
-                return true;
-            }
-            false
-        });
+        // Defer observer delivery whenever an `act` invocation is actively running (or
+        // already has deferred events queued ahead of settle) so post-settle visibility
+        // and secrecy changes are applied uniformly to both explicit and synthesized events.
+        let queued_behind_deferred = !from_observer
+            && ACTIVE_BATCH_CHANGES.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                if let Some(col) = guard.as_mut()
+                    && col.registry_id == registry_id
+                    && (col.capture_mode == CaptureMode::Invoke
+                        || !col.pending_observer_deliveries.is_empty())
+                {
+                    let from_invoke = col.capture_mode == CaptureMode::Invoke;
+                    col.pending_observer_deliveries.push((
+                        Arc::clone(&entry),
+                        change.clone(),
+                        from_invoke,
+                    ));
+                    return true;
+                }
+                false
+            });
         if queued_behind_deferred {
             return;
         }
@@ -3423,10 +3428,11 @@ impl AgentRegistry {
                     );
                 }
             }
-            // Flush deferred pre-settle + settled notifications + any settle events queued
-            // behind them in exact chronological order, scrubbed against settled secrecy.
-            self.flush_pending_observer_deliveries(&secret_refs_before);
         }
+        // Flush deferred pre-settle + settled notifications + any explicit/settle events
+        // queued during this step (on both success and cancel/error) in exact chronological
+        // order, scrubbed against settled visibility and secrecy.
+        self.flush_pending_observer_deliveries(&secret_refs_before);
 
         let step_state = if ok {
             let mounted = {
@@ -3702,6 +3708,7 @@ impl AgentRegistry {
                     out
                 };
                 if !matches!(outcome, ActionOutcome::Ok) {
+                    self.flush_pending_observer_deliveries(&rev_secret_refs_before);
                     return false;
                 }
                 if !rev_deferred_obs.is_empty() {
@@ -3981,7 +3988,6 @@ impl AgentRegistry {
             if hidden_refs.contains(&change.r#ref)
                 || reg_unmounted_hidden
                 || (still_same_reg && Self::is_hidden_fail_closed(&entry))
-                || (from_invoke && !still_same_reg)
             {
                 continue;
             }
@@ -4003,23 +4009,25 @@ impl AgentRegistry {
             }
             DELIVERING_TO_OBSERVERS.with(|c| c.set(c.get() + 1));
             let _flush_obs_guard = FlushObserverGuard;
-            if from_invoke {
-                // Deliver outside `CaptureScopeGuard` so observer-emitted writes are NEVER
-                // captured into `ActResult.changes`, while marking this specific delivery
-                // as our own invoke write for `AgentHistory`'s undo observer.
-                let _own = OwnInvokeDeliveryGuard::set(Some(registry_id));
-                for sub in &subs {
-                    if matches_observe_options(&change, &sub.options) {
-                        (sub.listener)(&change);
+            with_source(ChangeSource::Programmatic, || {
+                if from_invoke {
+                    // Deliver outside `CaptureScopeGuard` so observer-emitted writes are NEVER
+                    // captured into `ActResult.changes`, while marking this specific delivery
+                    // as our own invoke write for `AgentHistory`'s undo observer.
+                    let _own = OwnInvokeDeliveryGuard::set(Some(registry_id));
+                    for sub in &subs {
+                        if matches_observe_options(&change, &sub.options) {
+                            (sub.listener)(&change);
+                        }
+                    }
+                } else {
+                    for sub in &subs {
+                        if matches_observe_options(&change, &sub.options) {
+                            (sub.listener)(&change);
+                        }
                     }
                 }
-            } else {
-                for sub in &subs {
-                    if matches_observe_options(&change, &sub.options) {
-                        (sub.listener)(&change);
-                    }
-                }
-            }
+            });
         }
     }
 
