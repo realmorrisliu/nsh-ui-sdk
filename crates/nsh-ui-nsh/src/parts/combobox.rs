@@ -190,6 +190,8 @@ impl ComboboxPartsConfig {
 
 /// Composed headless combobox controller binding trigger, listbox, and options to
 /// `RovingFocus`, accessibility props, optional `open`/`query` states, and `AgentRegistry`.
+use std::sync::atomic::{AtomicBool, Ordering};
+
 #[derive(Clone)]
 pub struct ComboboxParts {
     id: String,
@@ -203,6 +205,7 @@ pub struct ComboboxParts {
     on_open_change: Option<BoolSetter>,
     trigger_ref: Arc<Mutex<Option<ElementRef>>>,
     list_ref: Arc<Mutex<Option<ElementRef>>>,
+    test_id_attached: Arc<AtomicBool>,
 }
 
 impl ComboboxParts {
@@ -261,6 +264,7 @@ impl ComboboxParts {
 
     /// Binds the combobox trigger (`Combobox` role, `has_popup`, `expanded`, `controls`).
     pub fn bind_trigger<V: Accessible + Interactive>(&self, view: V) -> V {
+        self.test_id_attached.store(true, Ordering::Relaxed);
         let open_fn = self.open_fn.clone();
         let trigger_ref = self.trigger_ref();
         let list_ref = self.list_ref();
@@ -352,6 +356,10 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
     let closed = config.closed;
     let label = config.label.clone();
 
+    let test_id_attached = Arc::new(AtomicBool::new(false));
+    let test_id_flag = Arc::clone(&test_id_attached);
+    let test_id_val = part_id.clone();
+
     let handle = with_agent_scope(scope, || {
         let mut controlled = vec!["value"];
         if open_state.is_some() {
@@ -363,7 +371,11 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
 
         let mut desc = ComponentDescriptor::new("combobox")
             .id(config.id)
-            .test_id(part_id.clone())
+            .test_id_fn(move || {
+                test_id_flag
+                    .load(Ordering::Relaxed)
+                    .then(|| test_id_val.clone())
+            })
             .label(config.label)
             .closed(closed)
             .reveals(config.reveals)
@@ -461,6 +473,7 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
         on_open_change: open_cb_ui,
         trigger_ref: Arc::new(Mutex::new(None)),
         list_ref: Arc::new(Mutex::new(None)),
+        test_id_attached,
     };
     register_part_handle(&part_id, parts.clone());
     parts

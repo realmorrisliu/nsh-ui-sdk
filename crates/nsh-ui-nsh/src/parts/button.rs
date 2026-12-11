@@ -148,6 +148,8 @@ impl ButtonPartsConfig {
 
 /// Composed headless button controller uniting `AccessibilityRole::Button`,
 /// `on_press`, confirmation guardrails, and `AgentRegistry` execution.
+use std::sync::atomic::{AtomicBool, Ordering};
+
 #[derive(Clone)]
 pub struct ButtonParts {
     id: String,
@@ -155,6 +157,7 @@ pub struct ButtonParts {
     label: String,
     on_press: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     disabled_fn: Option<BoolPredicate>,
+    test_id_attached: Arc<AtomicBool>,
 }
 
 impl ButtonParts {
@@ -181,6 +184,7 @@ impl ButtonParts {
 
     /// Attaches `Button` role, label, disabled state, and `on_press` onto `view`.
     pub fn bind_trigger<V: Accessible + Interactive>(&self, view: V) -> V {
+        self.test_id_attached.store(true, Ordering::Relaxed);
         let disabled_fn = self.disabled_fn.clone();
         let this = self.clone();
         view.accessible(true)
@@ -208,10 +212,18 @@ pub fn use_button_parts(config: ButtonPartsConfig) -> ButtonParts {
     let disabled_ui = config.disabled_fn.clone();
     let label = config.label.clone();
 
+    let test_id_attached = Arc::new(AtomicBool::new(false));
+    let test_id_flag = Arc::clone(&test_id_attached);
+    let test_id_val = part_id.clone();
+
     let handle = with_agent_scope(scope, || {
         let mut desc = ComponentDescriptor::new(config.component)
             .id(config.id)
-            .test_id(part_id.clone())
+            .test_id_fn(move || {
+                test_id_flag
+                    .load(Ordering::Relaxed)
+                    .then(|| test_id_val.clone())
+            })
             .label(config.label)
             .auto_observe(config.auto_observe);
 
@@ -259,6 +271,7 @@ pub fn use_button_parts(config: ButtonPartsConfig) -> ButtonParts {
         label,
         on_press: on_press_ui,
         disabled_fn: disabled_ui,
+        test_id_attached,
     };
     register_part_handle(&part_id, parts.clone());
     parts

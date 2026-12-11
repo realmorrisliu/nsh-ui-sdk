@@ -439,11 +439,14 @@ function readTestId(entry: RegistryEntry): string | undefined {
   return undefined;
 }
 
-function serializeEntry(entry: RegistryEntry): AgentComponent {
+function serializeEntry(
+  entry: RegistryEntry,
+  includeItems = true
+): AgentComponent {
   const secret = isSecret(entry);
   const label = readLabel(entry);
   const testId = readTestId(entry);
-  const items = readItems(entry);
+  const items = includeItems ? readItems(entry) : undefined;
   const actions = listActions(entry);
 
   const out: AgentComponent = {
@@ -730,8 +733,21 @@ function handleEntryUnmount(entry: RegistryEntry) {
   lastCommitById.delete(entry.id);
   lastExternalChangeById.delete(entry.id);
 
-  if (activeTsxBatchCount > 0 && isSecret(entry)) {
-    activeBatchUnmountedSecretRefs.add(entry.ref);
+  if (activeTsxBatchCount > 0) {
+    try {
+      if (isSecret(entry)) {
+        activeBatchUnmountedSecretRefs.add(entry.ref);
+      }
+    } catch {
+      activeBatchUnmountedSecretRefs.add(entry.ref);
+    }
+    try {
+      if (isHidden(entry)) {
+        activeBatchUnmountedHiddenRefs.add(entry.ref);
+      }
+    } catch {
+      activeBatchUnmountedHiddenRefs.add(entry.ref);
+    }
   }
   const label = readLabel(entry);
   const revealChain = snapshotRevealChain(entry.scope);
@@ -1595,7 +1611,7 @@ function snapshotVisibleRedactedStates(): Map<string, VisibleInvokeSnapshot> {
     try {
       if (isHidden(entry)) continue;
       const secret = isSecret(entry);
-      const comp = serializeEntry(entry);
+      const comp = serializeEntry(entry, false);
       const state = extractDiffState(comp);
       // Only clone public serialized keys from raw state (never touching private store fields
       // that aren't exposed in snapshots, and only needed when `secret` redacts `state`).
@@ -1619,6 +1635,7 @@ function snapshotVisibleRedactedStates(): Map<string, VisibleInvokeSnapshot> {
 
 let activeTsxBatchCount = 0;
 const activeBatchUnmountedSecretRefs = new Set<string>();
+const activeBatchUnmountedHiddenRefs = new Set<string>();
 
 function scrubTsxBatchSecrets(
   batchChanges: ObservedChange[],
@@ -1626,7 +1643,7 @@ function scrubTsxBatchSecrets(
   preSecretRefs?: ReadonlySet<string>
 ): void {
   const secretRefs = new Set<string>(preSecretRefs ?? []);
-  const hiddenRefs = new Set<string>();
+  const hiddenRefs = new Set<string>(activeBatchUnmountedHiddenRefs);
   // Check visibility & secrecy across live entries, retained offPage entries,
   // and any newly masked controls that unmounted during an active batch.
   for (const entry of entriesByRef.values()) {
@@ -1942,7 +1959,7 @@ function reconcileSettledEntryChanges(
     }
     const afterRaw = readRawState(entry);
     const afterSecret = isSecret(entry);
-    const afterComp = serializeEntry(entry);
+    const afterComp = serializeEntry(entry, false);
     const afterState = extractDiffState(afterComp);
     const secretEvent = beforeTarget.secret || afterSecret;
     if (secretEvent) {
@@ -1960,6 +1977,13 @@ function reconcileSettledEntryChanges(
       ...Object.keys(beforeTarget.state),
       ...Object.keys(afterState),
     ]);
+    // Include keys already captured during this invocation (e.g. transient `pending: true`
+    // set synchronously and cleared back to omitted `pending: false` during settle).
+    for (let i = invokeChangeStart; i < batchChanges.length; i++) {
+      if (batchChanges[i].ref === entry.ref) {
+        keys.add(batchChanges[i].key);
+      }
+    }
     for (const key of keys) {
       if (RESERVED_COMPONENT_FIELDS.has(key) && key !== "text") continue;
       const rawPrev =
@@ -3510,6 +3534,7 @@ export function createAgentRegistryApi(): Agent {
         activeTsxBatchCount = Math.max(0, activeTsxBatchCount - 1);
         if (activeTsxBatchCount === 0) {
           activeBatchUnmountedSecretRefs.clear();
+          activeBatchUnmountedHiddenRefs.clear();
         }
       }
 

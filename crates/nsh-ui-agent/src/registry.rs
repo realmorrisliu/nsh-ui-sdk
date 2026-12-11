@@ -45,6 +45,7 @@ struct ActiveBatchCollector {
     capture_mode: CaptureMode,
     changes: Vec<ObservedChange>,
     unmounted_secret_refs: HashSet<String>,
+    unmounted_hidden_refs: HashSet<String>,
     track_sync_cascades: bool,
     sync_touched: HashMap<(String, String), Value>,
     /// Deferred observer notifications held across `run_settle` so pre-settle auto-observe
@@ -860,6 +861,7 @@ struct RegistryInner {
     /// and cleared automatically once the last active batch completes.
     active_batch_count: usize,
     active_batch_unmounted_secret_refs: HashSet<String>,
+    active_batch_unmounted_hidden_refs: HashSet<String>,
 }
 
 impl RegistryInner {
@@ -904,6 +906,7 @@ impl RegistryInner {
             secret_unmount_listeners: Vec::new(),
             active_batch_count: 0,
             active_batch_unmounted_secret_refs: HashSet::new(),
+            active_batch_unmounted_hidden_refs: HashSet::new(),
         }
     }
 
@@ -1611,6 +1614,25 @@ impl AgentRegistry {
             }
         }
         let hidden = is_hidden(&entry);
+        if hidden {
+            if any_active_batch {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.active_batch_count > 0 {
+                    inner
+                        .active_batch_unmounted_hidden_refs
+                        .insert(entry.r#ref.clone());
+                }
+            }
+            if in_active_batch {
+                ACTIVE_BATCH_CHANGES.with(|slot| {
+                    if let Some(col) = slot.borrow_mut().as_mut()
+                        && col.registry_id == registry_id
+                    {
+                        col.unmounted_hidden_refs.insert(entry.r#ref.clone());
+                    }
+                });
+            }
+        }
         let entry_label = read_label(&entry);
         let reveal_chain = snapshot_reveal_chain(&entry.scope, &live_snapshot, &off_page_snapshot);
         let immediate_revealer = reveal_chain.last();
@@ -2376,6 +2398,7 @@ impl AgentRegistry {
                         capture_mode: CaptureMode::Off,
                         changes: Vec::new(),
                         unmounted_secret_refs: HashSet::new(),
+                        unmounted_hidden_refs: HashSet::new(),
                         track_sync_cascades,
                         sync_touched: HashMap::new(),
                         pending_observer_deliveries: Vec::new(),
@@ -2396,6 +2419,7 @@ impl AgentRegistry {
                 inner.active_batch_count = inner.active_batch_count.saturating_sub(1);
                 if inner.active_batch_count == 0 {
                     inner.active_batch_unmounted_secret_refs.clear();
+                    inner.active_batch_unmounted_hidden_refs.clear();
                 }
             }
             fn finish(mut self) -> (Vec<ObservedChange>, HashMap<(String, String), Value>) {
@@ -2410,6 +2434,9 @@ impl AgentRegistry {
                         outer
                             .unmounted_secret_refs
                             .extend(inner.unmounted_secret_refs.iter().cloned());
+                        outer
+                            .unmounted_hidden_refs
+                            .extend(inner.unmounted_hidden_refs.iter().cloned());
                     }
                     *guard = prev;
                     cur
@@ -2434,6 +2461,9 @@ impl AgentRegistry {
                         outer
                             .unmounted_secret_refs
                             .extend(inner.unmounted_secret_refs.iter().cloned());
+                        outer
+                            .unmounted_hidden_refs
+                            .extend(inner.unmounted_hidden_refs.iter().cloned());
                     }
                     *guard = prev;
                 });
@@ -3709,18 +3739,19 @@ impl AgentRegistry {
         if !has_captured {
             return;
         }
-        let (live_entries, registry_unmounted_secrets) = {
+        let (live_entries, registry_unmounted_secrets, registry_unmounted_hiddens) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             (
                 inner.snapshot_live_entries(),
                 inner.active_batch_unmounted_secret_refs.clone(),
+                inner.active_batch_unmounted_hidden_refs.clone(),
             )
         };
         let mut secret_refs = secret_refs_before.clone();
         secret_refs.extend(registry_unmounted_secrets);
-        let mut hidden_refs: HashSet<String> = HashSet::new();
-        // Check visibility and secrecy across live entries and any newly masked controls
-        // that unmounted during this batch.
+        let mut hidden_refs: HashSet<String> = registry_unmounted_hiddens;
+        // Check visibility and secrecy across live entries and any newly masked/hidden
+        // controls that unmounted during this batch.
         for e in live_entries {
             if is_hidden(&e) {
                 hidden_refs.insert(e.r#ref.clone());
@@ -3735,6 +3766,9 @@ impl AgentRegistry {
             if let Some(col) = guard.as_mut() {
                 for r in &col.unmounted_secret_refs {
                     secret_refs.insert(r.clone());
+                }
+                for r in &col.unmounted_hidden_refs {
+                    hidden_refs.insert(r.clone());
                 }
                 if !hidden_refs.is_empty() {
                     let mut idx = 0;
@@ -3906,6 +3940,15 @@ impl AgentRegistry {
                 .chain(after_comp.state.keys())
                 .cloned()
                 .collect();
+            // Include keys already captured during this invocation (e.g. transient `pending: true`
+            // set during invoke and cleared back to omitted `pending: false` during settle).
+            if reconcile_reported {
+                for ev in &captured[change_start..] {
+                    if ev.r#ref == entry.r#ref {
+                        keys.push(ev.key.clone());
+                    }
+                }
+            }
             if before_comp.text.is_some() || after_comp.text.is_some() {
                 keys.push("text".to_string());
             }

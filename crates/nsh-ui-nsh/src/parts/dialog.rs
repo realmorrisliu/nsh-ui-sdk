@@ -106,6 +106,8 @@ impl DialogPartsConfig {
 /// Composed headless dialog/drawer controller uniting disclosure layer registration,
 /// `AgentLayerStack`, `FocusScopeHandle`, trigger/backdrop/content/close bindings,
 /// and cold-start `offPage` declarations.
+use std::sync::atomic::{AtomicBool, Ordering};
+
 #[derive(Clone)]
 pub struct DialogParts {
     id: String,
@@ -117,6 +119,7 @@ pub struct DialogParts {
     trap_focus: bool,
     restore_focus: bool,
     close_on_backdrop: bool,
+    test_id_attached: Arc<AtomicBool>,
 }
 
 impl DialogParts {
@@ -163,6 +166,7 @@ impl DialogParts {
         view: V,
         label: impl Into<SharedString>,
     ) -> V {
+        self.test_id_attached.store(true, Ordering::Relaxed);
         let open_sig = self.open;
         let trigger_ref = self.trigger_ref();
         let this = self.clone();
@@ -241,6 +245,10 @@ pub fn use_dialog_parts(config: DialogPartsConfig) -> DialogParts {
     let close_on_escape = config.close_on_escape;
     let close_on_backdrop = config.close_on_backdrop;
 
+    let test_id_attached = Arc::new(AtomicBool::new(false));
+    let test_id_flag = Arc::clone(&test_id_attached);
+    let test_id_val = config.id.clone();
+
     let mount_layer = move || {
         let setter = Arc::clone(&on_set);
         let scope_base = match section {
@@ -256,7 +264,11 @@ pub fn use_dialog_parts(config: DialogPartsConfig) -> DialogParts {
 
             let desc = ComponentDescriptor::new(component)
                 .id(id.clone())
-                .test_id(id.clone())
+                .test_id_fn(move || {
+                    test_id_flag
+                        .load(Ordering::Relaxed)
+                        .then(|| test_id_val.clone())
+                })
                 .label(label)
                 .reveals(true)
                 .auto_observe(true)
@@ -339,6 +351,7 @@ pub fn use_dialog_parts(config: DialogPartsConfig) -> DialogParts {
         trap_focus: config.trap_focus,
         restore_focus: config.restore_focus,
         close_on_backdrop: config.close_on_backdrop,
+        test_id_attached,
     };
     register_part_handle(&config.id, parts.clone());
     parts
