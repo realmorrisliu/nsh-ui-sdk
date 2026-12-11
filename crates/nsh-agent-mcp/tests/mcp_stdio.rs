@@ -275,17 +275,23 @@ fn mcp_stdio_bridge_round_trip_confirm_and_auto_reconnect() {
 #[test]
 fn mcp_wait_matches_async_change_handles_already_satisfied_and_cleans_up_on_timeout() {
     use nsh_ui_agent::ChangeSource;
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     let sock_path = temp_socket_path("wait");
     let registry = AgentRegistry::new();
     let pending = Arc::new(Mutex::new(true));
+    let pending_reads = Arc::new(AtomicUsize::new(0));
     let pending_r = Arc::clone(&pending);
+    let reads_r = Arc::clone(&pending_reads);
     let _g = registry.register(
         ComponentDescriptor::new("status")
             .id("build.status")
             .label("Build Status")
-            .pending_fn(move || *pending_r.lock().unwrap())
+            .pending_fn(move || {
+                reads_r.fetch_add(1, Ordering::SeqCst);
+                *pending_r.lock().unwrap()
+            })
             .state_fn(|| BTreeMap::from([("value".to_string(), json!("running"))])),
     );
 
@@ -319,11 +325,26 @@ fn mcp_wait_matches_async_change_handles_already_satisfied_and_cleans_up_on_time
     assert_eq!(body1["matched"], false);
     assert_eq!(body1["timedOut"], true);
 
-    // 2. Async match case: background thread flips pending=false and emits change after 40ms.
+    // 2. Async match case: wait until `nsh_wait` has subscribed and entered its event loop
+    // (detected deterministically via the first post-init idle predicate poll) before flipping
+    // pending=false and emitting the change event.
     let reg_bg = registry.clone();
     let pending_bg = Arc::clone(&pending);
+    let reads_bg = Arc::clone(&pending_reads);
+    let reads_before_wait = pending_reads.load(Ordering::SeqCst);
     let bg = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(40));
+        let wait_limit = Instant::now() + Duration::from_secs(2);
+        // Wait for `nsh_wait` to reach the server (initial resolve + subscribe + check).
+        while reads_bg.load(Ordering::SeqCst) == reads_before_wait && Instant::now() < wait_limit {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Let initial subscribe + initial predicate check finish, then wait for the first
+        // idle-slice poll inside the event loop so the producer never races initial setup.
+        std::thread::sleep(Duration::from_millis(25));
+        let after_init = reads_bg.load(Ordering::SeqCst);
+        while reads_bg.load(Ordering::SeqCst) == after_init && Instant::now() < wait_limit {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         *pending_bg.lock().unwrap() = false;
         reg_bg.emit_change(
             "build.status",

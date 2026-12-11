@@ -2701,7 +2701,7 @@ export function createAgentRegistryApi(): Agent {
                 : null;
             const serNext =
               key in afterState && afterState[key] !== undefined
-                ? afterState[key]
+                ? cloneStateValue(afterState[key])
                 : null;
             const nextVal = secretEvent ? REDACTED : serNext;
             let lastReported: ObservedChange | undefined;
@@ -2728,7 +2728,7 @@ export function createAgentRegistryApi(): Agent {
                   ? REDACTED
                   : lastReported.value === undefined
                     ? null
-                    : lastReported.value,
+                    : cloneStateValue(lastReported.value),
                 reason: "agent-action",
                 source: "agent",
               });
@@ -2746,7 +2746,7 @@ export function createAgentRegistryApi(): Agent {
               if (deepSameValue(serPrev, serNext) && !rawChangedForSecret) {
                 continue;
               }
-              const prevVal = secretEvent ? REDACTED : serPrev;
+              const prevVal = secretEvent ? REDACTED : cloneStateValue(serPrev);
               batchChanges.push({
                 ref: entry.ref,
                 component: afterComp.component,

@@ -806,7 +806,7 @@ impl McpBridge {
                             r: &str,
                             exp: &Value,
                             deadline: Instant|
-         -> Result<Option<bool>, String> {
+         -> Result<Option<(bool, Option<String>)>, String> {
             let resp = match client.send_until(
                 &IpcRequest::new(
                     req_id,
@@ -844,6 +844,11 @@ impl McpBridge {
                 .and_then(|v| v.get("results"))
                 .and_then(Value::as_array)
                 .and_then(|arr| arr.first());
+            let step_canon_ref = step_res
+                .and_then(|s| s.get("ref"))
+                .and_then(Value::as_str)
+                .filter(|r| is_runtime_ref(r))
+                .map(str::to_string);
             let mut matched = resp
                 .result
                 .as_ref()
@@ -852,7 +857,7 @@ impl McpBridge {
                 .unwrap_or(false);
             if matched
                 && let Some(expected_ref) = pinned_runtime_ref.as_deref()
-                && step_res.and_then(|s| s.get("ref")).and_then(Value::as_str) != Some(expected_ref)
+                && step_canon_ref.as_deref() != Some(expected_ref)
             {
                 // Pinned literal ref unmounted and `act(expect)` fell back to a different
                 // control whose label/id matched `expected_ref`.
@@ -869,7 +874,7 @@ impl McpBridge {
                     .unwrap_or(err_code);
                 return Err(format!("`nsh_wait` predicate error ({err_code}): {detail}"));
             }
-            Ok(Some(matched))
+            Ok(Some((matched, step_canon_ref)))
         };
 
         // Only send `unobserve` if time remains inside the deadline; otherwise dropping
@@ -895,7 +900,7 @@ impl McpBridge {
         if let (Some(r), Some(exp)) = (expect_selector.as_deref(), expected.as_ref()) {
             let id = next_req_id();
             match check_expect(&mut wait_client, id, r, exp, deadline) {
-                Ok(Some(true)) => {
+                Ok(Some((true, _))) => {
                     let unsub_id = next_req_id();
                     unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                     return Ok(json!({
@@ -911,7 +916,10 @@ impl McpBridge {
                         "changes": []
                     }));
                 }
-                Ok(Some(false)) => {}
+                Ok(Some((false, Some(canon)))) if !target_is_literal_ref => {
+                    resolved_runtime_ref = Some(canon);
+                }
+                Ok(Some((false, _))) => {}
                 Err(err) => {
                     let unsub_id = next_req_id();
                     unobserve_within_budget(&mut wait_client, unsub_id, deadline);
@@ -939,7 +947,7 @@ impl McpBridge {
             {
                 let id = next_req_id();
                 match check_expect(&mut wait_client, id, r, exp, deadline) {
-                    Ok(Some(true)) => {
+                    Ok(Some((true, _))) => {
                         let unsub_id = next_req_id();
                         unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                         return Ok(json!({
@@ -954,7 +962,10 @@ impl McpBridge {
                             "changes": changes
                         }));
                     }
-                    Ok(Some(false)) => {
+                    Ok(Some((false, canon))) => {
+                        if !target_is_literal_ref && let Some(c) = canon {
+                            resolved_runtime_ref = Some(c);
+                        }
                         let Some(tail_rem) = remaining_budget(deadline) else {
                             return Ok(json!({
                                 "matched": false,
@@ -1043,15 +1054,24 @@ impl McpBridge {
                         continue;
                     }
                     if let (Some(r), Some(exp)) = (expect_selector.as_deref(), expected.as_ref()) {
-                        changes.push(change_data.clone());
                         let id = next_req_id();
                         match check_expect(&mut wait_client, id, r, exp, deadline) {
-                            Ok(Some(true)) => {
+                            Ok(Some((true, canon_ref))) => {
+                                let event_matches_canon = canon_ref
+                                    .as_deref()
+                                    .is_some_and(|canon| change_data.r#ref == canon);
                                 let unsub_id = next_req_id();
                                 unobserve_within_budget(&mut wait_client, unsub_id, deadline);
+                                if event_matches_canon {
+                                    changes.push(change_data.clone());
+                                    return Ok(json!({
+                                        "matched": true,
+                                        "change": change_data,
+                                        "changes": changes
+                                    }));
+                                }
                                 return Ok(json!({
                                     "matched": true,
-                                    "change": change_data,
                                     "changes": changes
                                 }));
                             }
@@ -1062,7 +1082,18 @@ impl McpBridge {
                                     "changes": changes
                                 }));
                             }
-                            Ok(Some(false)) => {}
+                            Ok(Some((false, canon_ref))) => {
+                                if !target_is_literal_ref && let Some(canon) = canon_ref.as_deref()
+                                {
+                                    resolved_runtime_ref = Some(canon.to_string());
+                                }
+                                if canon_ref
+                                    .as_deref()
+                                    .is_some_and(|canon| change_data.r#ref == canon)
+                                {
+                                    changes.push(change_data.clone());
+                                }
+                            }
                             Err(err) => {
                                 let unsub_id = next_req_id();
                                 unobserve_within_budget(&mut wait_client, unsub_id, deadline);
@@ -1179,7 +1210,7 @@ impl McpBridge {
                     if let (Some(r), Some(exp)) = (expect_selector.as_deref(), expected.as_ref()) {
                         let id = next_req_id();
                         match check_expect(&mut wait_client, id, r, exp, deadline) {
-                            Ok(Some(true)) => {
+                            Ok(Some((true, _))) => {
                                 let unsub_id = next_req_id();
                                 unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                                 return Ok(json!({
@@ -1194,7 +1225,10 @@ impl McpBridge {
                                     "changes": changes
                                 }));
                             }
-                            Ok(Some(false)) => {}
+                            Ok(Some((false, Some(canon)))) if !target_is_literal_ref => {
+                                resolved_runtime_ref = Some(canon);
+                            }
+                            Ok(Some((false, _))) => {}
                             Err(e) => {
                                 let unsub_id = next_req_id();
                                 unobserve_within_budget(&mut wait_client, unsub_id, deadline);

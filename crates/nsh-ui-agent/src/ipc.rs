@@ -24,6 +24,9 @@ pub use crate::wire::{
 
 /// Maximum NDJSON line size accepted by the IPC server and client (1 MiB).
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+/// Upper bound for server-to-client IPC responses (`snapshot` / `query` / large `act` results),
+/// keeping responses bounded against OOM while supporting full-list `query` and large trees.
+const MAX_RESPONSE_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum queued outbound `observe` events per IPC session before dropping a stalled subscriber.
 pub const OBSERVE_CHANNEL_CAPACITY: usize = 64;
@@ -1684,7 +1687,7 @@ impl IpcClient {
             if let Some(pos) = available.iter().position(|&b| b == b'\n') {
                 let slice = &available[..pos];
                 if !self.partial_overflow {
-                    if self.partial_line.len() + slice.len() > MAX_LINE_BYTES {
+                    if self.partial_line.len() + slice.len() > MAX_RESPONSE_LINE_BYTES {
                         self.partial_overflow = true;
                         self.partial_line.clear();
                     } else {
@@ -1709,7 +1712,7 @@ impl IpcClient {
 
             let avail_len = available.len();
             if !self.partial_overflow {
-                if self.partial_line.len() + avail_len > MAX_LINE_BYTES {
+                if self.partial_line.len() + avail_len > MAX_RESPONSE_LINE_BYTES {
                     self.partial_overflow = true;
                     self.partial_line.clear();
                 } else {

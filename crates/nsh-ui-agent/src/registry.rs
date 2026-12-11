@@ -764,6 +764,8 @@ struct ObserveSubscription {
     listener: ObserveListener,
 }
 
+type SecretUnmountHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 struct RegistryInner {
     instance_id: u64,
     next_ref_num: u64,
@@ -796,7 +798,8 @@ struct RegistryInner {
     confirm_key: Option<[u8; 32]>,
     consumed_confirm_nonces: HashMap<String, u64>,
     host_approvals: HashMap<String, PendingApprovalInfo>,
-    unmounted_secret_refs: HashSet<String>,
+    next_secret_unmount_id: u64,
+    secret_unmount_listeners: Vec<(u64, SecretUnmountHook)>,
 }
 
 impl RegistryInner {
@@ -833,7 +836,8 @@ impl RegistryInner {
             confirm_key: None,
             consumed_confirm_nonces: HashMap::new(),
             host_approvals: HashMap::new(),
-            unmounted_secret_refs: HashSet::new(),
+            next_secret_unmount_id: 1,
+            secret_unmount_listeners: Vec::new(),
         }
     }
 
@@ -1036,6 +1040,25 @@ impl Drop for ObserveGuard {
             self.active = false;
             self.registry.remove_subscription(self.sub_id);
         }
+    }
+}
+
+/// RAII guard returned by [`AgentRegistry::on_secret_unmount`].
+pub(crate) struct SecretUnmountGuard {
+    registry: AgentRegistry,
+    id: u64,
+}
+
+impl Drop for SecretUnmountGuard {
+    fn drop(&mut self) {
+        let mut inner = self
+            .registry
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        inner
+            .secret_unmount_listeners
+            .retain(|(entry_id, _)| *entry_id != self.id);
     }
 }
 
@@ -1429,7 +1452,7 @@ impl AgentRegistry {
     }
 
     fn unregister_entry(&self, token: u64, id: &str, ref_id: &str) {
-        let (entry, live_snapshot, off_page_snapshot, has_subscribers) = {
+        let (entry, live_snapshot, off_page_snapshot, secret_unmount_listeners) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(existing) = inner.entries_by_ref.get(ref_id) else {
                 return;
@@ -1453,8 +1476,17 @@ impl AgentRegistry {
 
             let live_snapshot = inner.snapshot_live_entries();
             let off_page_snapshot = inner.snapshot_off_page_entries();
-            let has_subscribers = !inner.subscriptions.is_empty();
-            (entry, live_snapshot, off_page_snapshot, has_subscribers)
+            let secret_unmount_listeners: Vec<SecretUnmountHook> = inner
+                .secret_unmount_listeners
+                .iter()
+                .map(|(_, cb)| Arc::clone(cb))
+                .collect();
+            (
+                entry,
+                live_snapshot,
+                off_page_snapshot,
+                secret_unmount_listeners,
+            )
         };
 
         // Evaluate callbacks strictly outside the lock.
@@ -1466,9 +1498,10 @@ impl AgentRegistry {
                 .as_ref()
                 .is_some_and(|c| c.registry_id == registry_id)
         });
+        let has_secret_listeners = !secret_unmount_listeners.is_empty();
         let was_secret = entry.secret
             || entry.scope.secret.unwrap_or(false)
-            || ((in_active_batch || has_subscribers)
+            || ((in_active_batch || has_secret_listeners)
                 && !std::thread::panicking()
                 && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let raw = read_raw_state(&entry);
@@ -1476,9 +1509,8 @@ impl AgentRegistry {
                 }))
                 .unwrap_or(false));
         if was_secret {
-            {
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                inner.unmounted_secret_refs.insert(entry.r#ref.clone());
+            for cb in &secret_unmount_listeners {
+                cb(&entry.r#ref);
             }
             if in_active_batch {
                 ACTIVE_BATCH_CHANGES.with(|slot| {
@@ -1721,18 +1753,31 @@ impl AgentRegistry {
         inner.closed_probe_hook = Some(Arc::new(hook));
     }
 
-    /// Returns whether the control identified by `ref_id` is currently secret/masked
-    /// (or was secret/masked when it unmounted).
+    /// Registers a scoped listener invoked whenever a secret/masked control unmounts,
+    /// allowing attached [`AgentHistory`] instances to purge retained history immediately
+    /// without unbounded registry-wide bookkeeping.
+    pub(crate) fn on_secret_unmount<F>(&self, cb: F) -> SecretUnmountGuard
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let id = inner.next_secret_unmount_id;
+        inner.next_secret_unmount_id += 1;
+        inner.secret_unmount_listeners.push((id, Arc::new(cb)));
+        SecretUnmountGuard {
+            registry: self.clone(),
+            id,
+        }
+    }
+
+    /// Returns whether the live control identified by `ref_id` is currently secret/masked.
     pub(crate) fn is_control_secret(&self, ref_id: &str) -> bool {
-        let (entry, unmounted_secret) = {
+        let entry = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                inner.entries_by_ref.get(ref_id).cloned(),
-                inner.unmounted_secret_refs.contains(ref_id),
-            )
+            inner.entries_by_ref.get(ref_id).cloned()
         };
         let Some(entry) = entry else {
-            return unmounted_secret;
+            return false;
         };
         let raw = read_raw_state(&entry);
         is_secret(&entry, &raw)
