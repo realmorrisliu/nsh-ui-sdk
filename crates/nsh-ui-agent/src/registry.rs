@@ -57,7 +57,7 @@ struct ActiveBatchCollector {
 struct DeferredObserverState {
     nesting_depth: usize,
     draining: bool,
-    queue: std::collections::VecDeque<(Arc<LiveEntry>, ObservedChange, bool, Option<u64>)>,
+    queue: std::collections::VecDeque<(Arc<LiveEntry>, ObservedChange, bool, Vec<u64>)>,
     secret_refs_before: HashSet<String>,
     deferred_group_closers: HashMap<u64, Vec<Box<dyn FnOnce()>>>,
 }
@@ -69,9 +69,10 @@ thread_local! {
     // `AgentHistory` recognizes our own undo writes without pulling observer-emitted writes
     // into `ActResult.changes` or undo attribution.
     static DELIVERING_OWN_INVOKE_EVENT: Cell<Option<u64>> = const { Cell::new(None) };
-    // Thread-local `AgentHistory::record_batch` group ID carried through deferred observer
-    // delivery so nested batches inside `record_batch()` stay grouped as one undo entry.
-    static CURRENT_HISTORY_GROUP: Cell<Option<u64>> = const { Cell::new(None) };
+    // Thread-local stack of active `AgentHistory::record_batch` group IDs (one per active
+    // history instance) carried through deferred observer delivery so multiple independent
+    // `AgentHistory` instances preserve their own batch boundaries without merging.
+    static CURRENT_HISTORY_GROUPS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     // Thread-local nesting depth while delivering events to `observe()` subscribers
     // so synchronous writes triggered inside an observer callback are ALWAYS treated
     // as external writes (advancing `last_external_change_by_id` regardless of ambient
@@ -85,12 +86,25 @@ thread_local! {
     static DEFERRED_OBSERVERS: RefCell<HashMap<u64, DeferredObserverState>> = RefCell::new(HashMap::new());
 }
 
-pub(crate) fn current_history_group() -> Option<u64> {
-    CURRENT_HISTORY_GROUP.with(Cell::get)
+pub(crate) fn current_history_groups() -> Vec<u64> {
+    CURRENT_HISTORY_GROUPS.with(|g| g.borrow().clone())
 }
 
-pub(crate) fn set_history_group(group: Option<u64>) -> Option<u64> {
-    CURRENT_HISTORY_GROUP.with(|c| c.replace(group))
+pub(crate) fn push_history_group(group_id: u64) {
+    CURRENT_HISTORY_GROUPS.with(|g| g.borrow_mut().push(group_id));
+}
+
+pub(crate) fn remove_history_group(group_id: u64) {
+    CURRENT_HISTORY_GROUPS.with(|g| {
+        let mut list = g.borrow_mut();
+        if let Some(pos) = list.iter().rposition(|&id| id == group_id) {
+            list.remove(pos);
+        }
+    });
+}
+
+fn replace_history_groups(groups: Vec<u64>) -> Vec<u64> {
+    CURRENT_HISTORY_GROUPS.with(|g| std::mem::replace(&mut *g.borrow_mut(), groups))
 }
 
 /// Defers committing an `AgentHistory::record_batch` group when the current thread still
@@ -105,7 +119,7 @@ pub(crate) fn defer_history_group_close(
     DEFERRED_OBSERVERS.with(|map| {
         let mut guard = map.borrow_mut();
         if let Some(st) = guard.get_mut(&registry_id)
-            && st.queue.iter().any(|(_, _, _, g)| *g == Some(group_id))
+            && st.queue.iter().any(|(_, _, _, gs)| gs.contains(&group_id))
         {
             st.deferred_group_closers
                 .entry(group_id)
@@ -1915,13 +1929,13 @@ impl AgentRegistry {
                         && (capture_mode_for_reg != CaptureMode::Off || !st.queue.is_empty())))
             {
                 let from_invoke = !from_observer && capture_mode_for_reg == CaptureMode::Invoke;
-                let hist_group = if from_observer {
-                    None
+                let hist_groups = if from_observer {
+                    Vec::new()
                 } else {
-                    current_history_group()
+                    current_history_groups()
                 };
                 st.queue
-                    .push_back((Arc::clone(&entry), change.clone(), from_invoke, hist_group));
+                    .push_back((Arc::clone(&entry), change.clone(), from_invoke, hist_groups));
                 return true;
             }
             false
@@ -4210,7 +4224,7 @@ impl AgentRegistry {
         let registry_id = self.instance_id();
         let label = read_label(entry);
         let section = non_empty_opt(entry.scope.section.as_deref());
-        let hist_group = current_history_group();
+        let hist_groups = current_history_groups();
         DEFERRED_OBSERVERS.with(|map| {
             let mut guard = map.borrow_mut();
             if let Some(st) = guard.get_mut(&registry_id) {
@@ -4228,7 +4242,7 @@ impl AgentRegistry {
                         source,
                     };
                     st.queue
-                        .push_back((Arc::clone(entry), change, true, hist_group));
+                        .push_back((Arc::clone(entry), change, true, hist_groups.clone()));
                 }
             }
         });
@@ -4315,7 +4329,7 @@ impl AgentRegistry {
         }
         // Drain strictly FIFO so nested batch events and subscriber-emitted changes
         // execute strictly in chronological order behind earlier pending events.
-        while let Some((entry, mut change, from_invoke, hist_group)) =
+        while let Some((entry, mut change, from_invoke, hist_groups)) =
             DEFERRED_OBSERVERS.with(|map| {
                 let mut guard = map.borrow_mut();
                 guard
@@ -4357,17 +4371,17 @@ impl AgentRegistry {
                     change.previous = Value::String(REDACTED.to_string());
                 }
                 struct FlushObserverGuard {
-                    prev_group: Option<u64>,
+                    prev_groups: Vec<u64>,
                 }
                 impl Drop for FlushObserverGuard {
                     fn drop(&mut self) {
-                        set_history_group(self.prev_group);
+                        replace_history_groups(std::mem::take(&mut self.prev_groups));
                         DELIVERING_TO_OBSERVERS.with(|c| c.set(c.get().saturating_sub(1)));
                     }
                 }
                 DELIVERING_TO_OBSERVERS.with(|c| c.set(c.get() + 1));
-                let prev_group = set_history_group(hist_group);
-                let _flush_obs_guard = FlushObserverGuard { prev_group };
+                let prev_groups = replace_history_groups(hist_groups.clone());
+                let _flush_obs_guard = FlushObserverGuard { prev_groups };
                 with_source(ChangeSource::Programmatic, || {
                     if from_invoke {
                         // Deliver outside `CaptureScopeGuard` so observer-emitted writes are NEVER
@@ -4388,18 +4402,22 @@ impl AgentRegistry {
                     }
                 });
             }
-            // If this was the last queued event for a closed `record_batch` group, commit
-            // that group immediately so its undo entry stays in exact chronological position.
-            if let Some(gid) = hist_group {
+            // If this was the last queued event for any closed `record_batch` group, commit
+            // each ready group immediately so undo entries stay in exact chronological position.
+            if !hist_groups.is_empty() {
                 let ready_closers: Vec<Box<dyn FnOnce()>> = DEFERRED_OBSERVERS.with(|map| {
                     let mut guard = map.borrow_mut();
-                    if let Some(st) = guard.get_mut(&registry_id)
-                        && !st.queue.iter().any(|(_, _, _, g)| *g == Some(gid))
-                    {
-                        st.deferred_group_closers.remove(&gid).unwrap_or_default()
-                    } else {
-                        Vec::new()
+                    let mut closers = Vec::new();
+                    if let Some(st) = guard.get_mut(&registry_id) {
+                        for &gid in &hist_groups {
+                            if !st.queue.iter().any(|(_, _, _, gs)| gs.contains(&gid))
+                                && let Some(list) = st.deferred_group_closers.remove(&gid)
+                            {
+                                closers.extend(list);
+                            }
+                        }
                     }
+                    closers
                 });
                 for close_fn in ready_closers {
                     close_fn();

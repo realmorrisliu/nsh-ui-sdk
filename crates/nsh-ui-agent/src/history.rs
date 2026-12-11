@@ -111,7 +111,11 @@ impl AgentHistory {
                     return;
                 }
                 let mut st = state_cb.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(gid) = crate::registry::current_history_group()
+                let matched_deferred = crate::registry::current_history_groups()
+                    .into_iter()
+                    .rev()
+                    .find(|gid| st.deferred_groups.contains_key(gid));
+                if let Some(gid) = matched_deferred
                     && let Some(deferred) = st.deferred_groups.get_mut(&gid)
                 {
                     deferred.push(change.clone());
@@ -155,28 +159,35 @@ impl AgentHistory {
     /// threads keep independent batches.
     pub fn record_batch<R>(&self, f: impl FnOnce() -> R) -> R {
         let tid = std::thread::current().id();
-        let (group_id, prev_group) = {
+        let (group_id, pushed_group) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut is_new = false;
             let entry = st.active_batches.entry(tid).or_insert_with(|| {
-                let gid = crate::registry::current_history_group()
-                    .unwrap_or_else(|| NEXT_HISTORY_GROUP_ID.fetch_add(1, Ordering::Relaxed));
+                is_new = true;
+                // Always allocate a distinct group ID per history instance so two histories
+                // observing the same registry never merge each other's separate batches.
+                let gid = NEXT_HISTORY_GROUP_ID.fetch_add(1, Ordering::Relaxed);
                 (0, gid, Vec::new())
             });
             entry.0 += 1;
             let gid = entry.1;
-            let prev = crate::registry::set_history_group(Some(gid));
-            (gid, prev)
+            if is_new {
+                crate::registry::push_history_group(gid);
+            }
+            (gid, is_new)
         };
         struct BatchFlush<'a> {
             state: &'a Arc<Mutex<HistoryState>>,
             registry_id: u64,
             tid: ThreadId,
             group_id: u64,
-            prev_group: Option<u64>,
+            pushed_group: bool,
         }
         impl Drop for BatchFlush<'_> {
             fn drop(&mut self) {
-                crate::registry::set_history_group(self.prev_group);
+                if self.pushed_group {
+                    crate::registry::remove_history_group(self.group_id);
+                }
                 let finished_changes = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     let should_remove =
@@ -220,7 +231,7 @@ impl AgentHistory {
             registry_id: self.registry.instance_id(),
             tid,
             group_id,
-            prev_group,
+            pushed_group,
         };
         f()
     }
@@ -1193,9 +1204,87 @@ impl AgentHistory {
                     continue;
                 };
                 made_progress = true;
+                let pre_retry_ext_seq = external_edited_during_undo
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                let pre_retry_by_ref: HashMap<&str, &crate::types::AgentComponent> =
+                    snap_now.iter().map(|c| (c.r#ref.as_str(), c)).collect();
                 let (retry_res, sync_touched) = run_single_undo_step(&step);
-                let after_retry = snapshot_all_live_values();
+                let mut retry_cascades: HashSet<(String, String)> = HashSet::new();
+                for ev in &retry_res.changes {
+                    retry_cascades.insert((ev.r#ref.clone(), ev.key.clone()));
+                }
+                for k_pair in sync_touched.keys() {
+                    retry_cascades.insert(k_pair.clone());
+                }
                 let target_pair = (ref_id.clone(), key.clone());
+                let mut promoted_during_retry: HashSet<(String, String)> = HashSet::new();
+                for k_pair in &retry_cascades {
+                    if let Some((other_c_idx, _)) = protected_conflicts
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (r, k, _, _))| r == &k_pair.0 && k == &k_pair.1)
+                    {
+                        repaired_conflict_indices.remove(&other_c_idx);
+                    }
+                    if let Some(comp_before) = pre_retry_by_ref.get(k_pair.0.as_str()) {
+                        let live_before = comp_before
+                            .state
+                            .get(&k_pair.1)
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        if let Some(slot) = protected_conflicts
+                            .iter_mut()
+                            .find(|(r, k, _, _)| r == &k_pair.0 && k == &k_pair.1)
+                        {
+                            let changed_externally = match touched_by_undo_steps.get(k_pair) {
+                                None => live_before != slot.2,
+                                Some(last_undo_val) => live_before != *last_undo_val,
+                            };
+                            if changed_externally {
+                                slot.2 = live_before.clone();
+                                slot.3 = resolve_inverse_step(
+                                    &self.registry,
+                                    &k_pair.0,
+                                    &k_pair.1,
+                                    live_before,
+                                    comp_before,
+                                );
+                                applied_ext_seq.insert(k_pair.clone(), pre_retry_ext_seq);
+                            }
+                        } else if k_pair != &target_pair
+                            && let Some((planned_idx, _)) = planned
+                                .iter()
+                                .enumerate()
+                                .find(|(_, (r, k, _, _))| r == &k_pair.0 && k == &k_pair.1)
+                        {
+                            let expected_before =
+                                expected_live.get(k_pair).cloned().unwrap_or(Value::Null);
+                            if live_before != expected_before {
+                                skipped_due_to_conflict.insert(planned_idx);
+                                promoted_during_retry.insert(k_pair.clone());
+                                applied_ext_seq.insert(k_pair.clone(), pre_retry_ext_seq);
+                                let restore_step = resolve_inverse_step(
+                                    &self.registry,
+                                    &k_pair.0,
+                                    &k_pair.1,
+                                    live_before.clone(),
+                                    comp_before,
+                                );
+                                protected_conflicts.push((
+                                    k_pair.0.clone(),
+                                    k_pair.1.clone(),
+                                    live_before,
+                                    restore_step,
+                                ));
+                            } else if restored_ok_indices.contains(&planned_idx) {
+                                clobbered_after_restore.insert(planned_idx);
+                            }
+                        }
+                    }
+                }
+                let after_retry = snapshot_all_live_values();
                 let after_target_val = after_retry
                     .get(&target_pair)
                     .cloned()
@@ -1204,24 +1293,16 @@ impl AgentHistory {
                 touched_by_undo_steps.insert(target_pair, after_target_val);
                 for ev in retry_res.changes {
                     let ev_pair = (ev.r#ref, ev.key);
-                    if let Some((other_c_idx, _)) = protected_conflicts
-                        .iter()
-                        .enumerate()
-                        .find(|(_, (r, k, _, _))| r == &ev_pair.0 && k == &ev_pair.1)
-                    {
-                        repaired_conflict_indices.remove(&other_c_idx);
+                    touched_by_undo_steps.insert(ev_pair.clone(), ev.value.clone());
+                    if !promoted_during_retry.contains(&ev_pair) {
+                        expected_live.insert(ev_pair, ev.value);
                     }
-                    touched_by_undo_steps.insert(ev_pair, ev.value);
                 }
                 for (k_pair, sync_val) in sync_touched {
-                    if let Some((other_c_idx, _)) = protected_conflicts
-                        .iter()
-                        .enumerate()
-                        .find(|(_, (r, k, _, _))| r == &k_pair.0 && k == &k_pair.1)
-                    {
-                        repaired_conflict_indices.remove(&other_c_idx);
+                    touched_by_undo_steps.insert(k_pair.clone(), sync_val.clone());
+                    if !promoted_during_retry.contains(&k_pair) {
+                        expected_live.insert(k_pair, sync_val);
                     }
-                    touched_by_undo_steps.insert(k_pair, sync_val);
                 }
                 if let Some(r) = retry_res.results.into_iter().next() {
                     if let Some(&res_idx) = result_idx_by_planned.get(&idx) {
