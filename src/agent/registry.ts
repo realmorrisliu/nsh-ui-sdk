@@ -776,6 +776,9 @@ function handleEntryUnmount(entry: RegistryEntry) {
   if (!isHidden(entry) && immediateRevealer && revealerExists(immediateRevealer)) {
     const snap = serializeEntry(entry);
     snap.offPage = true;
+    // Omit physical `testId` while retained off-page so `nsh test --attach` is never
+    // handed a selector for an unmounted element; reclaimed automatically on remount.
+    delete snap.testId;
     const rawItems = readItems(entry);
     offPageByRef.set(entry.ref, {
       ref: entry.ref,
@@ -1919,23 +1922,16 @@ function deepSameValue(
     if (!(a instanceof Map) || !(b instanceof Map) || a.size !== b.size) {
       return false;
     }
+    // Compare in JavaScript iteration order so insertion-order reorders emit diffs.
+    const aEntries = [...a.entries()];
     const bEntries = [...b.entries()];
-    const matched = new Array<boolean>(bEntries.length).fill(false);
-    for (const [ak, av] of a.entries()) {
-      let found = false;
-      for (let i = 0; i < bEntries.length; i++) {
-        if (matched[i]) continue;
-        const candidateSeen = cloneSeenPairs(seen);
-        if (
-          deepSameValue(ak, bEntries[i][0], candidateSeen) &&
-          deepSameValue(av, bEntries[i][1], candidateSeen)
-        ) {
-          matched[i] = true;
-          found = true;
-          break;
-        }
+    for (let i = 0; i < aEntries.length; i++) {
+      if (
+        !deepSameValue(aEntries[i][0], bEntries[i][0], seen) ||
+        !deepSameValue(aEntries[i][1], bEntries[i][1], seen)
+      ) {
+        return false;
       }
-      if (!found) return false;
     }
     return true;
   }
@@ -1943,20 +1939,13 @@ function deepSameValue(
     if (!(a instanceof Set) || !(b instanceof Set) || a.size !== b.size) {
       return false;
     }
+    // Compare in JavaScript iteration order so insertion-order reorders emit diffs.
+    const aVals = [...a.values()];
     const bVals = [...b.values()];
-    const matched = new Array<boolean>(bVals.length).fill(false);
-    for (const av of a.values()) {
-      let found = false;
-      for (let i = 0; i < bVals.length; i++) {
-        if (matched[i]) continue;
-        const candidateSeen = cloneSeenPairs(seen);
-        if (deepSameValue(av, bVals[i], candidateSeen)) {
-          matched[i] = true;
-          found = true;
-          break;
-        }
+    for (let i = 0; i < aVals.length; i++) {
+      if (!deepSameValue(aVals[i], bVals[i], seen)) {
+        return false;
       }
-      if (!found) return false;
     }
     return true;
   }
@@ -3695,6 +3684,7 @@ export function createAgentRegistryApi(): Agent {
 
           let ok = true;
           let error: string | undefined;
+          let capturedStepState: Record<string, unknown> | undefined;
           if (batchChanges) {
             deferredObserverDepth++;
             if (beforeVisibleStates) {
@@ -3878,6 +3868,16 @@ export function createAgentRegistryApi(): Agent {
                 }
               }
             }
+            // Capture the settled action state BEFORE flushing deferred public observers so
+            // silent subscriber rewrites cannot diverge `results[i].state` from `changes`.
+            if (ok && entriesById.get(entry.id) === entry && !isHidden(entry)) {
+              const rawCaptured = extractRedactedState(
+                serializeEntry(entry, false)
+              );
+              capturedStepState = rawCaptured
+                ? (cloneStateValue(rawCaptured) as Record<string, unknown>)
+                : undefined;
+            }
           } finally {
             if (batchChanges) {
               deferredObserverDepth = Math.max(0, deferredObserverDepth - 1);
@@ -3889,9 +3889,38 @@ export function createAgentRegistryApi(): Agent {
             }
           }
 
-          let state: Record<string, unknown> | undefined;
-          if (ok && entriesById.get(entry.id) === entry) {
-            state = extractRedactedState(serializeEntry(entry));
+          let state = capturedStepState;
+          if (state) {
+            const liveNow = entriesById.get(entry.id) === entry;
+            let hiddenNow = activeBatchUnmountedHiddenRefs.has(entry.ref);
+            if (!hiddenNow && liveNow) {
+              try {
+                hiddenNow = isHidden(entry);
+              } catch {
+                hiddenNow = true;
+              }
+            }
+            if (hiddenNow) {
+              state = undefined;
+            } else {
+              let secretNow =
+                activeBatchUnmountedSecretRefs.has(entry.ref) ||
+                Boolean(offPageByRef.get(entry.ref)?.secret);
+              if (!secretNow && liveNow) {
+                try {
+                  secretNow = isSecret(entry);
+                } catch {
+                  secretNow = true;
+                }
+              }
+              if (secretNow) {
+                for (const key of Object.keys(state)) {
+                  if (REDACTED_FIELDS.has(key)) {
+                    state[key] = REDACTED;
+                  }
+                }
+              }
+            }
           }
 
           return {

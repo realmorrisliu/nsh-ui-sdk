@@ -994,13 +994,20 @@ pub fn fit_act_result_to_ipc_frame_for_id(req_id: &IpcId, mut act_result: ActRes
             .unwrap_or(max_act_payload_bytes);
     }
     // If STILL oversized (e.g. bulky `detail` strings, huge/heavily-escaped `Other(...)`
-    // error messages, or large `appeared` lists), strip optional diagnostics and cap
-    // JSON-serialized custom error strings to <= 256 bytes while keeping 1-to-1 step outcomes.
+    // or `InvalidOption(...)` error messages, or large `appeared` lists), strip optional
+    // diagnostics and cap JSON-serialized error strings while keeping 1-to-1 step outcomes.
     if base_len > max_act_payload_bytes {
         for step in &mut act_result.results {
             step.detail = None;
-            if let Some(crate::types::AgentErrorCode::Other(ref mut msg)) = step.error {
-                truncate_str_to_json_bytes(msg, 256);
+            match step.error {
+                Some(crate::types::AgentErrorCode::Other(ref mut msg)) => {
+                    truncate_str_to_json_bytes(msg, 256);
+                }
+                Some(crate::types::AgentErrorCode::InvalidOption(ref mut msg)) => {
+                    // `"invalid-option:"` adds 15 bytes inside the serialized JSON string.
+                    truncate_str_to_json_bytes(msg, 240);
+                }
+                _ => {}
             }
         }
         act_result.appeared.clear();
