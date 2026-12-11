@@ -1303,7 +1303,12 @@ fn resolve_inverse_step(
                             .iter()
                             .any(|item| !item.is_disabled() && item.value == target)
                     });
-                    if prev_str == Some("") && !exact_enabled_exists {
+                    // Only fall back to `clearSelection` for `prev == ""` on controls that
+                    // explicitly represent no-selection as `""` (e.g. `combobox`); on `select`
+                    // controls where no-selection is `null`, a removed/disabled `""` option is
+                    // unavailable and must NOT falsely clear the selection to `null`.
+                    if prev_str == Some("") && !exact_enabled_exists && comp.component == "combobox"
+                    {
                         if has("clearSelection") {
                             return Some(AgentStep::new(ref_id, "clearSelection"));
                         }

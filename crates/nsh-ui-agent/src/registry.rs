@@ -3116,6 +3116,76 @@ impl AgentRegistry {
             ) {
                 return res;
             }
+            // Revalidate target liveness, visibility, enabled state, confirm prompt, and
+            // closed-option canonicalization AFTER the post-reveal authorization callback
+            // returns so policy-triggered UI mutations cannot invoke a stale/disabled target.
+            let still_mounted = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner
+                    .entries_by_id
+                    .get(&entry.id)
+                    .is_some_and(|e| e.token == entry.token)
+            };
+            if !still_mounted || is_hidden(&entry) {
+                return AgentStepResult::failure(
+                    &entry.r#ref,
+                    &step.action,
+                    AgentErrorCode::NotFound,
+                );
+            }
+            let post_auth_state = read_raw_state(&entry);
+            if is_disabled(&entry, &post_auth_state) {
+                return AgentStepResult::failure(
+                    &entry.r#ref,
+                    &step.action,
+                    AgentErrorCode::Disabled,
+                );
+            }
+            let post_auth_actions = list_actions(&entry);
+            let Some(post_auth_resolved) = resolve_action_synonym(
+                &step.action,
+                &step.args,
+                &post_auth_actions,
+                &post_auth_state,
+            ) else {
+                return AgentStepResult::failure(
+                    &entry.r#ref,
+                    &step.action,
+                    AgentErrorCode::UnsupportedAction,
+                );
+            };
+            let post_auth_items = read_items(&entry);
+            let mut post_auth_args = post_auth_resolved.args;
+            if let Some(err) = validate_closed_item(
+                entry.closed,
+                post_auth_items.as_deref(),
+                &post_auth_resolved.action,
+                &post_auth_args,
+            ) {
+                return AgentStepResult::failure(&entry.r#ref, &step.action, err);
+            }
+            if entry.closed
+                && (post_auth_resolved.action == "setValue"
+                    || post_auth_resolved.action == "select")
+                && let Some(canonical) =
+                    resolve_closed_item_value(post_auth_items.as_deref(), post_auth_args.first())
+                && !post_auth_args.is_empty()
+            {
+                post_auth_args[0] = Value::String(canonical);
+            }
+            if post_auth_resolved.action != live_auth_req.action
+                || post_auth_args != live_auth_req.args
+                || effective_confirm(&entry) != live_auth_req.confirm
+            {
+                return AgentStepResult::failure(
+                    &entry.r#ref,
+                    &step.action,
+                    AgentErrorCode::ConfirmationDenied,
+                )
+                .with_detail(
+                    "Live control state changed during post-reveal authorization; fresh confirmation required",
+                );
+            }
         }
 
         // Stage 7: Capture pre-action state and invoke under source = "agent".

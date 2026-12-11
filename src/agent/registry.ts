@@ -1636,49 +1636,56 @@ interface VisibleInvokeSnapshot {
   secret: boolean;
 }
 
-function isJsonNativeValue(
+function snapshotJsonNativeValue(
   value: unknown,
   seen: Set<object> = new Set()
-): boolean {
+): { ok: true; value: unknown } | { ok: false } {
   if (
     value === null ||
     typeof value === "boolean" ||
     typeof value === "string"
   ) {
-    return true;
+    return { ok: true, value };
   }
   if (typeof value === "number") {
-    return Number.isFinite(value);
+    return Number.isFinite(value) ? { ok: true, value } : { ok: false };
   }
   if (typeof value !== "object") {
-    return false;
+    return { ok: false };
   }
   if (seen.has(value)) {
-    return false;
+    return { ok: false };
   }
   seen.add(value);
   try {
     if (Array.isArray(value)) {
+      const arr: unknown[] = [];
       for (let i = 0; i < value.length; i++) {
-        if (!(i in value) || !isJsonNativeValue(value[i], seen)) {
-          return false;
-        }
+        if (!(i in value)) return { ok: false };
+        const el = snapshotJsonNativeValue(value[i], seen);
+        if (!el.ok) return { ok: false };
+        arr.push(el.value);
       }
-      return true;
+      return { ok: true, value: arr };
     }
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) {
-      return false;
+      return { ok: false };
+    }
+    if (Object.getOwnPropertySymbols(value).length > 0) {
+      return { ok: false };
     }
     if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
-      return false;
+      return { ok: false };
     }
-    for (const key of Object.keys(value as Record<string, unknown>)) {
-      if (!isJsonNativeValue((value as Record<string, unknown>)[key], seen)) {
-        return false;
-      }
+    const rec = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(rec)) {
+      const child = snapshotJsonNativeValue(rec[key], seen);
+      if (!child.ok) return { ok: false };
+      out[key] = child.value;
     }
-    return true;
+    return { ok: true, value: out };
   } finally {
     seen.delete(value);
   }
@@ -3075,9 +3082,13 @@ export function createAgentRegistryApi(): Agent {
       if (!snapshotEvaluated) {
         snapshotEvaluated = true;
         try {
-          if (isJsonNativeValue(authArgs)) {
-            approvedArgsJson = canonicalJsonStringify(authArgs);
-            approvedOriginalArgsJson = JSON.stringify(authArgs);
+          // Read every argument property ONCE into an immutable plain JSON-native snapshot,
+          // then derive BOTH the canonical credential string AND the original-order payload
+          // from that single snapshot so stateful getters cannot diverge across reads.
+          const snap = snapshotJsonNativeValue(authArgs);
+          if (snap.ok) {
+            approvedArgsJson = canonicalJsonStringify(snap.value);
+            approvedOriginalArgsJson = JSON.stringify(snap.value);
             authSnapshotReq = {
               ...authReq,
               args: JSON.parse(approvedOriginalArgsJson) as unknown[],
@@ -3632,12 +3643,13 @@ export function createAgentRegistryApi(): Agent {
           // (and fail closed if the target gained a new `confirm` requirement while queued).
           if (approvalBound) {
             let finalArgsJson: string | undefined;
-            if (isJsonNativeValue(finalArgs)) {
-              try {
-                finalArgsJson = canonicalJsonStringify(finalArgs);
-              } catch {
-                finalArgsJson = undefined;
+            try {
+              const finalSnap = snapshotJsonNativeValue(finalArgs);
+              if (finalSnap.ok) {
+                finalArgsJson = canonicalJsonStringify(finalSnap.value);
               }
+            } catch {
+              finalArgsJson = undefined;
             }
             if (
               entry.ref !== authReq.ref ||
