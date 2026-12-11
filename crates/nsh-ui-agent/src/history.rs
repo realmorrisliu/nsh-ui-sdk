@@ -714,8 +714,16 @@ impl AgentHistory {
                     settle_conflicts += 1;
                     continue;
                 }
-                let current = after_by_ref
-                    .get(ref_id.as_str())
+                let comp_after = after_by_ref.get(ref_id.as_str());
+                // A child that undo already restored and then closed into retained `offPage`
+                // (e.g. closing a dialog) must not be treated as unrestored or retried,
+                // which would auto-reveal and reopen the dialog.
+                if restored_ok_indices.contains(&idx)
+                    && comp_after.is_none_or(|c| c.off_page == Some(true))
+                {
+                    continue;
+                }
+                let current = comp_after
                     .and_then(|c| c.state.get(key))
                     .cloned()
                     .unwrap_or(Value::Null);
@@ -799,11 +807,13 @@ impl AgentHistory {
                     limit: Some(0),
                     ..Default::default()
                 });
-                let comp_now = snap_now.iter().find(|c| c.r#ref == *ref_id);
-                let live_val = comp_now
-                    .and_then(|c| c.state.get(key))
-                    .cloned()
-                    .unwrap_or(Value::Null);
+                let Some(comp_now) = snap_now
+                    .iter()
+                    .find(|c| c.r#ref == *ref_id && c.off_page != Some(true))
+                else {
+                    continue;
+                };
+                let live_val = comp_now.state.get(key).cloned().unwrap_or(Value::Null);
                 let expected_val = expected_live
                     .get(&(ref_id.clone(), key.clone()))
                     .cloned()
@@ -814,9 +824,13 @@ impl AgentHistory {
                     skipped_due_to_conflict.insert(idx);
                     continue;
                 }
-                let Some(step) = comp_now.and_then(|comp| {
-                    resolve_inverse_step(&self.registry, ref_id, key, expected_prev.clone(), comp)
-                }) else {
+                let Some(step) = resolve_inverse_step(
+                    &self.registry,
+                    ref_id,
+                    key,
+                    expected_prev.clone(),
+                    comp_now,
+                ) else {
                     continue;
                 };
                 let pre_retry_ext_seq = external_edited_during_undo

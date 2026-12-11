@@ -823,37 +823,24 @@ function dispatchObservedChange(change: ObservedChange) {
     });
   }
   if (observeSubscriptions.size === 0) return;
-  let snapshotChange: ObservedChange;
-  try {
-    snapshotChange = {
-      ...change,
-      value: cloneStateValue(change.value),
-      previous: cloneStateValue(change.previous),
-    };
-  } catch {
-    snapshotChange = change;
-  }
   for (const sub of [...observeSubscriptions]) {
     const opts = sub.options;
     if (opts) {
-      if (opts.ref && snapshotChange.ref !== opts.ref) continue;
+      if (opts.ref && change.ref !== opts.ref) continue;
       if (
         opts.component &&
-        snapshotChange.component.toLowerCase() !==
-          opts.component.trim().toLowerCase()
+        change.component.toLowerCase() !== opts.component.trim().toLowerCase()
       ) {
         continue;
       }
       if (
         opts.section &&
-        !snapshotChange.section
-          ?.toLowerCase()
-          .includes(opts.section.trim().toLowerCase())
+        !change.section?.toLowerCase().includes(opts.section.trim().toLowerCase())
       ) {
         continue;
       }
     }
-    sub.listener(snapshotChange);
+    sub.listener(change);
   }
 }
 
@@ -1521,6 +1508,20 @@ function cloneStateValue(
   if (value instanceof Date) {
     return new Date(value.getTime());
   }
+  if (value instanceof RegExp) {
+    return new RegExp(value.source, value.flags);
+  }
+  if (value instanceof ArrayBuffer) {
+    return value.slice(0);
+  }
+  if (ArrayBuffer.isView(value)) {
+    const buf = new ArrayBuffer(value.byteLength);
+    new Uint8Array(buf).set(
+      new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+    );
+    const Ctor = value.constructor as new (b: ArrayBuffer) => ArrayBufferView;
+    return new Ctor(buf);
+  }
   if (seen.has(value)) {
     return seen.get(value);
   }
@@ -1676,6 +1677,42 @@ function deepSameValue(
     return (
       a instanceof Date && b instanceof Date && sameValue(a.getTime(), b.getTime())
     );
+  }
+  if (a instanceof RegExp || b instanceof RegExp) {
+    return (
+      a instanceof RegExp &&
+      b instanceof RegExp &&
+      a.source === b.source &&
+      a.flags === b.flags
+    );
+  }
+  if (a instanceof ArrayBuffer || b instanceof ArrayBuffer) {
+    if (!(a instanceof ArrayBuffer) || !(b instanceof ArrayBuffer)) {
+      return false;
+    }
+    if (a.byteLength !== b.byteLength) return false;
+    const av = new Uint8Array(a);
+    const bv = new Uint8Array(b);
+    for (let i = 0; i < av.length; i++) {
+      if (av[i] !== bv[i]) return false;
+    }
+    return true;
+  }
+  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
+    if (
+      !ArrayBuffer.isView(a) ||
+      !ArrayBuffer.isView(b) ||
+      a.constructor !== b.constructor ||
+      a.byteLength !== b.byteLength
+    ) {
+      return false;
+    }
+    const av = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+    const bv = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+    for (let i = 0; i < av.length; i++) {
+      if (av[i] !== bv[i]) return false;
+    }
+    return true;
   }
   let paired = seen.get(a);
   if (paired?.has(b)) return true;
