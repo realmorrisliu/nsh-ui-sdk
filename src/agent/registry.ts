@@ -803,6 +803,7 @@ export function captureScopeFor(
 let nextWriteToken = 1;
 let activeInvokeWriteToken: number | undefined;
 let activeBatchCollector: ObservedChange[] | undefined;
+let deliveringToObservers = 0;
 const activeSettleCollectors: Array<{
   collector: ObservedChange[];
   writeToken: number;
@@ -810,11 +811,12 @@ const activeSettleCollectors: Array<{
 
 function dispatchObservedChange(change: ObservedChange) {
   // Stamp the entry's write token on writes from outside the currently settling agent
-  // invocation (any active invocation stamps its own token; non-agent writes stamp a
-  // fresh token; uniquely attributable `source === "agent"` events emitted during
-  // microtask settle adopt the settling invocation's write token so they are captured
-  // and reconciled cleanly).
+  // invocation (any active invocation stamps its own token; non-agent writes or writes
+  // emitted synchronously from an `observe()` listener stamp a fresh token so they are
+  // never attributed to the original action; uniquely attributable `source === "agent"`
+  // events emitted during microtask settle adopt the settling invocation's write token).
   const settleTarget =
+    deliveringToObservers === 0 &&
     !activeBatchCollector &&
     activeSettleCollectors.length === 1 &&
     activeTsxBatchCount === 1 &&
@@ -823,7 +825,9 @@ function dispatchObservedChange(change: ObservedChange) {
       : undefined;
   const entry = entriesByRef.get(change.ref);
   if (entry) {
-    if (activeInvokeWriteToken !== undefined) {
+    if (deliveringToObservers > 0) {
+      entry.lastWriteToken = ++nextWriteToken;
+    } else if (activeInvokeWriteToken !== undefined) {
       entry.lastWriteToken = activeInvokeWriteToken;
     } else if (settleTarget) {
       entry.lastWriteToken = settleTarget.writeToken;
@@ -834,7 +838,10 @@ function dispatchObservedChange(change: ObservedChange) {
   // Capture an independent snapshot into any active batch collector BEFORE invoking
   // public observers so observer mutations cannot alter `actBatch().changes`, while
   // isolating snapshot failures from action execution and preserving observer delivery.
-  const targetCollector = activeBatchCollector ?? settleTarget?.collector;
+  const targetCollector =
+    deliveringToObservers === 0
+      ? (activeBatchCollector ?? settleTarget?.collector)
+      : undefined;
   if (targetCollector) {
     let clonedVal: unknown;
     let clonedPrev: unknown;
@@ -855,24 +862,38 @@ function dispatchObservedChange(change: ObservedChange) {
     });
   }
   if (observeSubscriptions.size === 0) return;
-  for (const sub of [...observeSubscriptions]) {
-    const opts = sub.options;
-    if (opts) {
-      if (opts.ref && change.ref !== opts.ref) continue;
-      if (
-        opts.component &&
-        change.component.toLowerCase() !== opts.component.trim().toLowerCase()
-      ) {
-        continue;
+  // Isolate observer delivery from active batch capture / write tokens so writes
+  // triggered synchronously by `observe()` subscribers are NEVER captured into or
+  // reconciled as part of the original `actBatch()`.
+  const savedCollector = activeBatchCollector;
+  const savedToken = activeInvokeWriteToken;
+  activeBatchCollector = undefined;
+  activeInvokeWriteToken = undefined;
+  deliveringToObservers++;
+  try {
+    for (const sub of [...observeSubscriptions]) {
+      const opts = sub.options;
+      if (opts) {
+        if (opts.ref && change.ref !== opts.ref) continue;
+        if (
+          opts.component &&
+          change.component.toLowerCase() !== opts.component.trim().toLowerCase()
+        ) {
+          continue;
+        }
+        if (
+          opts.section &&
+          !change.section?.toLowerCase().includes(opts.section.trim().toLowerCase())
+        ) {
+          continue;
+        }
       }
-      if (
-        opts.section &&
-        !change.section?.toLowerCase().includes(opts.section.trim().toLowerCase())
-      ) {
-        continue;
-      }
+      sub.listener(change);
     }
-    sub.listener(change);
+  } finally {
+    deliveringToObservers = Math.max(0, deliveringToObservers - 1);
+    activeBatchCollector = savedCollector;
+    activeInvokeWriteToken = savedToken;
   }
 }
 

@@ -4187,10 +4187,10 @@ fn read_raw_state(entry: &LiveEntry) -> BTreeMap<String, Value> {
     }
     if let Some(ef) = &entry.error {
         match ef() {
-            Some(msg) if !msg.is_empty() => {
+            Some(msg) => {
                 state.insert("error".to_string(), Value::String(msg));
             }
-            _ => {
+            None => {
                 state.insert("error".to_string(), Value::Null);
             }
         }
@@ -4926,9 +4926,12 @@ fn infer_state_mutation(
         && (before_state.contains_key("value")
             || entry.controlled_keys.iter().any(|ck| ck == "value"))
     {
+        let has_empty_string_option = read_items(entry)
+            .as_ref()
+            .is_some_and(|items| items.iter().any(|item| item.value.is_empty()));
         let already_empty = before_state
             .get("value")
-            .is_none_or(|v| v.is_null() || v == "");
+            .is_none_or(|v| v.is_null() || (v == "" && !has_empty_string_option));
         return MutationCheck {
             verifiable: true,
             key: Some("value".to_string()),

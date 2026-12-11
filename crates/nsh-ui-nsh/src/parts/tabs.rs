@@ -204,12 +204,13 @@ impl TabsParts {
     /// (defaults to [`Self::id`]).
     pub fn with_test_id(mut self, test_id: impl Into<String>) -> Self {
         let tid = test_id.into();
-        self.custom_test_id = (!tid.trim().is_empty()).then_some(tid);
+        let trimmed = tid.trim();
+        self.custom_test_id = (!trimmed.is_empty()).then(|| trimmed.to_string());
         self
     }
 
     fn effective_test_id(&self) -> &str {
-        self.custom_test_id.as_deref().unwrap_or(&self.id)
+        self.custom_test_id.as_deref().unwrap_or(self.id.trim())
     }
 
     pub fn handle(&self) -> Option<&AgentControlHandle> {
@@ -298,6 +299,19 @@ impl TabsParts {
             });
 
         member.bind(bound)
+    }
+
+    /// Binds a custom tab trigger view and attaches the derived `<testId>.<key>` selector
+    /// for dual-track `nsh test --attach` workflows (`id:<testId>.<key>`).
+    pub fn bind_trigger_with_test_id<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        key: impl Into<String>,
+        label: impl Into<SharedString>,
+    ) -> V {
+        let key = key.into();
+        let item_tid = format!("{}.{key}", self.effective_test_id());
+        self.bind_trigger(view, key, label).test_id(&item_tid)
     }
 }
 

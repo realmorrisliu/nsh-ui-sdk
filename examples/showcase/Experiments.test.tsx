@@ -167,7 +167,35 @@ test("Experiment 2 (P1 Efficiency): actBatch.changes + pending/error eliminates 
       hidden: true,
       state: () => ({ checked: false }),
       actions: {},
+    }),
+    registerExternal({
+      id: "exp2-observer-target",
+      explicitId: true,
+      component: "switch",
+      label: () => "Observer Side Effect",
+      state: () => ({ checked: observerFlag }),
+      actions: {},
     })
+  );
+  // Subscriber that synchronously mutates another control must NOT pollute `actBatch.changes`.
+  let observerFlag = false;
+  cleanups.push(
+    agent.subscribe(
+      (ev) => {
+        if (ev.id === "exp2-env" && !observerFlag) {
+          observerFlag = true;
+          emitExternalChange(
+            "exp2-observer-target",
+            "checked",
+            true,
+            false,
+            "observer-sync",
+            "programmatic"
+          );
+        }
+      },
+      { component: "select" }
+    )
   );
 
   try {
@@ -192,6 +220,7 @@ test("Experiment 2 (P1 Efficiency): actBatch.changes + pending/error eliminates 
     expect(secretEv?.value).toBe(REDACTED);
     expect(secretEv?.previous).toBe(REDACTED);
     expect(changes.some((c) => c.id === "exp2-hidden")).toBe(false);
+    expect(changes.some((c) => c.id === "exp2-observer-target")).toBe(false);
 
     const incrementalBytes = JSON.stringify(changes).length;
     // Incremental delta is strictly smaller than re-fetching full snapshot (and saves 1 full RPC).
