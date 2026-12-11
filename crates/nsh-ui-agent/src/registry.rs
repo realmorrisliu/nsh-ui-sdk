@@ -666,6 +666,14 @@ impl EntryAction {
     }
 }
 
+struct VisibleInvokeSnapshot {
+    entry: Arc<LiveEntry>,
+    raw: BTreeMap<String, Value>,
+    was_secret: bool,
+    comp: AgentComponent,
+    before_seq: u64,
+}
+
 struct LiveEntry {
     token: u64,
     r#ref: String,
@@ -2034,115 +2042,11 @@ impl AgentRegistry {
         }
 
         let collector = BatchCollectorGuard::enter(self.instance_id());
-        let exec_source = options.source.unwrap_or(ChangeSource::Agent);
         let mut results = Vec::with_capacity(steps.len());
         let mut stopped_at = None;
 
         for (idx, step) in steps.iter().enumerate() {
-            // Snapshot all visible live controls per step (strictly outside `self.inner` lock):
-            // - `auto_observe` entries emit into the live observe stream when unchanged explicitly
-            // - ALL visible entries diff into `ActResult.changes` (deduped per key, applying
-            //   event-level secret redaction to BOTH endpoints if secret before or after).
-            let visible_before = {
-                let entries_with_seq = {
-                    let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    inner
-                        .snapshot_live_entries()
-                        .into_iter()
-                        .map(|e| {
-                            let seq = inner.last_change_by_id.get(&e.id).copied().unwrap_or(0);
-                            (e, seq)
-                        })
-                        .collect::<Vec<_>>()
-                };
-                entries_with_seq
-                    .into_iter()
-                    .filter(|(e, _)| !is_hidden(e))
-                    .map(|(e, seq)| {
-                        let raw = read_raw_state(&e);
-                        let was_secret = is_secret(&e, &raw);
-                        let comp = serialize_entry(&e);
-                        (e, raw, was_secret, comp, seq)
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let step_change_start = ACTIVE_BATCH_CHANGES
-                .with(|slot| slot.borrow().as_ref().map(|(_, v)| v.len()).unwrap_or(0));
-
             let result = self.execute_step(step, &options);
-
-            for (entry, before_raw, was_secret, before_comp, before_seq) in visible_before {
-                let still_live = {
-                    let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    inner
-                        .entries_by_id
-                        .get(&entry.id)
-                        .is_some_and(|cur| cur.token == entry.token)
-                };
-                if !still_live || is_hidden(&entry) {
-                    continue;
-                }
-                if entry.auto_observe {
-                    self.emit_auto_observe_diff(&entry, &before_raw, before_seq, exec_source);
-                }
-                let after_raw = read_raw_state(&entry);
-                let now_secret = is_secret(&entry, &after_raw);
-                let secret_event = was_secret || now_secret;
-                let after_comp = serialize_entry(&entry);
-
-                let mut keys: Vec<&String> = before_raw
-                    .keys()
-                    .chain(after_raw.keys())
-                    .chain(before_comp.state.keys())
-                    .chain(after_comp.state.keys())
-                    .collect();
-                keys.sort();
-                keys.dedup();
-                ACTIVE_BATCH_CHANGES.with(|slot| {
-                    let mut guard = slot.borrow_mut();
-                    let Some((_, captured)) = guard.as_mut() else {
-                        return;
-                    };
-                    for key in keys {
-                        if is_reserved_component_field(key) {
-                            continue;
-                        }
-                        let raw_prev = before_raw.get(key).cloned().unwrap_or(Value::Null);
-                        let raw_next = after_raw.get(key).cloned().unwrap_or(Value::Null);
-                        if raw_prev == raw_next {
-                            continue;
-                        }
-                        let prev_val = if secret_event {
-                            Value::String(REDACTED.to_string())
-                        } else {
-                            before_comp.state.get(key).cloned().unwrap_or(raw_prev)
-                        };
-                        let next_val = if secret_event {
-                            Value::String(REDACTED.to_string())
-                        } else {
-                            after_comp.state.get(key).cloned().unwrap_or(raw_next)
-                        };
-                        let already_captured = captured[step_change_start..].iter().any(|c| {
-                            c.r#ref == after_comp.r#ref && c.key == *key && c.value == next_val
-                        });
-                        if !already_captured {
-                            captured.push(ObservedChange {
-                                r#ref: after_comp.r#ref.clone(),
-                                component: after_comp.component.clone(),
-                                id: entry.id.clone(),
-                                label: after_comp.label.clone(),
-                                section: after_comp.section.clone(),
-                                key: key.clone(),
-                                value: next_val,
-                                previous: prev_val,
-                                reason: "agent-action".to_string(),
-                                source: exec_source,
-                            });
-                        }
-                    }
-                });
-            }
-
             let failed = !result.ok;
             results.push(result);
             if failed && !options.continue_on_error {
@@ -2677,9 +2581,10 @@ impl AgentRegistry {
             final_args[0] = Value::String(canonical);
         }
 
-        // Verify post-reveal live resolution still matches the exact approved action & args.
+        // Verify post-reveal live resolution still matches the exact approved target, action, args & prompt.
         if approval_bound
-            && (resolved.action != auth_req.action
+            && (entry.r#ref != auth_req.r#ref
+                || resolved.action != auth_req.action
                 || final_args != auth_req.args
                 || effective_confirm(&entry) != auth_req.confirm)
         {
@@ -2719,12 +2624,21 @@ impl AgentRegistry {
         };
 
         let exec_source = options.source.unwrap_or(ChangeSource::Agent);
+        let invoke_visible_before = self.snapshot_visible_before_invoke();
+        let invoke_change_start = ACTIVE_BATCH_CHANGES
+            .with(|slot| slot.borrow().as_ref().map(|(_, v)| v.len()).unwrap_or(0));
         let ctx = ActionContext {
             registry: self.clone(),
             r#ref: entry.r#ref.clone(),
             id: entry.id.clone(),
         };
         let outcome = with_source(exec_source, || handler.invoke(&ctx, &final_args));
+        // Diff synchronous handler invocation effects BEFORE host `run_settle` callbacks
+        // so unrelated settle-time user edits are never misattributed to the agent, and
+        // scrub both endpoints of any event on controls that were secret before or after.
+        if matches!(outcome, ActionOutcome::Ok) {
+            self.finalize_invoke_changes(invoke_visible_before, invoke_change_start, exec_source);
+        }
 
         let mut ok = true;
         let mut is_pending = false;
@@ -2893,15 +2807,145 @@ impl AgentRegistry {
                     id: revealer.id.clone(),
                 };
                 let exec_source = options.source.unwrap_or(ChangeSource::Agent);
+                let reveal_before = self.snapshot_visible_before_invoke();
+                let reveal_change_start = ACTIVE_BATCH_CHANGES
+                    .with(|slot| slot.borrow().as_ref().map(|(_, v)| v.len()).unwrap_or(0));
                 let outcome = with_source(exec_source, || handler.invoke(&ctx, &resolved.args));
                 if !matches!(outcome, ActionOutcome::Ok) {
                     return false;
                 }
+                self.finalize_invoke_changes(reveal_before, reveal_change_start, exec_source);
                 self.run_settle(options);
                 self.emit_auto_observe_diff(&revealer, &current_state, before_change, exec_source);
             }
         }
         true
+    }
+
+    fn snapshot_visible_before_invoke(&self) -> Vec<VisibleInvokeSnapshot> {
+        let entries_with_seq = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner
+                .snapshot_live_entries()
+                .into_iter()
+                .map(|e| {
+                    let seq = inner.last_change_by_id.get(&e.id).copied().unwrap_or(0);
+                    (e, seq)
+                })
+                .collect::<Vec<_>>()
+        };
+        entries_with_seq
+            .into_iter()
+            .filter(|(e, _)| !is_hidden(e))
+            .map(|(e, seq)| {
+                let raw = read_raw_state(&e);
+                let was_secret = is_secret(&e, &raw);
+                let comp = serialize_entry(&e);
+                VisibleInvokeSnapshot {
+                    entry: e,
+                    raw,
+                    was_secret,
+                    comp,
+                    before_seq: seq,
+                }
+            })
+            .collect()
+    }
+
+    fn finalize_invoke_changes(
+        &self,
+        visible_before: Vec<VisibleInvokeSnapshot>,
+        change_start: usize,
+        exec_source: ChangeSource,
+    ) {
+        for snap in visible_before {
+            let VisibleInvokeSnapshot {
+                entry,
+                raw: before_raw,
+                was_secret,
+                comp: before_comp,
+                before_seq,
+            } = snap;
+            let still_live = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner
+                    .entries_by_id
+                    .get(&entry.id)
+                    .is_some_and(|cur| cur.token == entry.token)
+            };
+            if !still_live || is_hidden(&entry) {
+                continue;
+            }
+            if entry.auto_observe {
+                self.emit_auto_observe_diff(&entry, &before_raw, before_seq, exec_source);
+            }
+            let after_raw = read_raw_state(&entry);
+            let now_secret = is_secret(&entry, &after_raw);
+            let secret_event = was_secret || now_secret;
+            let after_comp = serialize_entry(&entry);
+
+            ACTIVE_BATCH_CHANGES.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let Some((_, captured)) = guard.as_mut() else {
+                    return;
+                };
+                // Scrub both endpoints of any already-captured event if the control was
+                // secret before OR after the invocation (e.g. unmasked mid-step).
+                if secret_event {
+                    for ev in &mut captured[change_start..] {
+                        if ev.r#ref == after_comp.r#ref {
+                            ev.value = Value::String(REDACTED.to_string());
+                            ev.previous = Value::String(REDACTED.to_string());
+                        }
+                    }
+                }
+                let mut keys: Vec<&String> = before_raw
+                    .keys()
+                    .chain(after_raw.keys())
+                    .chain(before_comp.state.keys())
+                    .chain(after_comp.state.keys())
+                    .collect();
+                keys.sort();
+                keys.dedup();
+                for key in keys {
+                    if is_reserved_component_field(key) {
+                        continue;
+                    }
+                    let raw_prev = before_raw.get(key).cloned().unwrap_or(Value::Null);
+                    let raw_next = after_raw.get(key).cloned().unwrap_or(Value::Null);
+                    if raw_prev == raw_next {
+                        continue;
+                    }
+                    let prev_val = if secret_event {
+                        Value::String(REDACTED.to_string())
+                    } else {
+                        before_comp.state.get(key).cloned().unwrap_or(raw_prev)
+                    };
+                    let next_val = if secret_event {
+                        Value::String(REDACTED.to_string())
+                    } else {
+                        after_comp.state.get(key).cloned().unwrap_or(raw_next)
+                    };
+                    let already_captured = captured[change_start..].iter().any(|c| {
+                        c.r#ref == after_comp.r#ref && c.key == *key && c.value == next_val
+                    });
+                    if !already_captured {
+                        captured.push(ObservedChange {
+                            r#ref: after_comp.r#ref.clone(),
+                            component: after_comp.component.clone(),
+                            id: entry.id.clone(),
+                            label: after_comp.label.clone(),
+                            section: after_comp.section.clone(),
+                            key: key.clone(),
+                            value: next_val,
+                            previous: prev_val,
+                            reason: "agent-action".to_string(),
+                            source: exec_source,
+                        });
+                    }
+                }
+            });
+        }
     }
 
     fn emit_auto_observe_diff(

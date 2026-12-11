@@ -1396,6 +1396,103 @@ async function settleTick(): Promise<void> {
   }
 }
 
+interface VisibleInvokeSnapshot {
+  entry: RegistryEntry;
+  comp: AgentComponent;
+  state: Record<string, unknown>;
+  raw: Record<string, unknown>;
+  secret: boolean;
+}
+
+function snapshotVisibleRedactedStates(): Map<string, VisibleInvokeSnapshot> {
+  const out = new Map<string, VisibleInvokeSnapshot>();
+  for (const entry of entriesByRef.values()) {
+    if (isHidden(entry)) continue;
+    const raw = readRawState(entry);
+    const secret = isSecret(entry);
+    const comp = serializeEntry(entry);
+    const state = extractRedactedState(comp) ?? {};
+    out.set(entry.ref, { entry, comp, state, raw, secret });
+  }
+  return out;
+}
+
+function finalizeTsxInvokeChanges(
+  beforeVisibleStates: Map<string, VisibleInvokeSnapshot>,
+  invokeChangeStart: number,
+  batchChanges: ObservedChange[]
+): void {
+  const afterVisibleStates = snapshotVisibleRedactedStates();
+  for (const [ref, after] of afterVisibleStates) {
+    const before = beforeVisibleStates.get(ref);
+    if (!before) continue;
+    const secretEvent = before.secret || after.secret;
+    // Scrub both endpoints of any already-captured event if the control was secret before or after.
+    if (secretEvent) {
+      for (let i = invokeChangeStart; i < batchChanges.length; i++) {
+        if (batchChanges[i].ref === ref) {
+          batchChanges[i] = {
+            ...batchChanges[i],
+            value: REDACTED,
+            previous: REDACTED,
+          };
+        }
+      }
+    }
+    const keys = new Set([
+      ...Object.keys(before.raw),
+      ...Object.keys(after.raw),
+      ...Object.keys(before.state),
+      ...Object.keys(after.state),
+    ]);
+    for (const key of keys) {
+      if (RESERVED_COMPONENT_FIELDS.has(key)) continue;
+      const rawPrev =
+        key in before.raw
+          ? before.raw[key]
+          : key in before.state
+            ? before.state[key]
+            : null;
+      const rawNext =
+        key in after.raw
+          ? after.raw[key]
+          : key in after.state
+            ? after.state[key]
+            : null;
+      if (sameValue(rawPrev, rawNext)) continue;
+      const prevVal = secretEvent
+        ? REDACTED
+        : key in before.state
+          ? before.state[key]
+          : rawPrev;
+      const nextVal = secretEvent
+        ? REDACTED
+        : key in after.state
+          ? after.state[key]
+          : rawNext;
+      const alreadyCaptured = batchChanges
+        .slice(invokeChangeStart)
+        .some(
+          (c) => c.ref === ref && c.key === key && sameValue(c.value, nextVal)
+        );
+      if (!alreadyCaptured) {
+        batchChanges.push({
+          ref,
+          component: after.comp.component,
+          id: after.entry.id,
+          ...(after.comp.label ? { label: after.comp.label } : {}),
+          ...(after.comp.section ? { section: after.comp.section } : {}),
+          key,
+          value: nextVal,
+          previous: prevVal,
+          reason: "agent-action",
+          source: "agent",
+        });
+      }
+    }
+  }
+}
+
 async function expandRevealChain(
   chain: readonly ResolvedRevealLink[],
   batchChanges?: ObservedChange[]
@@ -1437,6 +1534,10 @@ async function expandRevealChain(
 
     if (!alreadyRevealed) {
       let ok = true;
+      const revealBefore = batchChanges
+        ? snapshotVisibleRedactedStates()
+        : undefined;
+      const revealChangeStart = batchChanges ? batchChanges.length : 0;
       const unsubReveal = batchChanges
         ? addObserveListener((ch) => {
             batchChanges.push(ch);
@@ -1461,6 +1562,9 @@ async function expandRevealChain(
         });
       } finally {
         unsubReveal?.();
+      }
+      if (batchChanges && revealBefore) {
+        finalizeTsxInvokeChanges(revealBefore, revealChangeStart, batchChanges);
       }
       if (!ok) return false;
       await settleTick();
@@ -1733,37 +1837,6 @@ export function createAgentRegistryApi(): Agent {
     }
     sharedConsumedConfirmNonces.set(v.nonce, v.expirySecs);
     return { ok: true };
-  }
-
-  function snapshotVisibleRedactedStates(): Map<
-    string,
-    {
-      entry: RegistryEntry;
-      comp: AgentComponent;
-      state: Record<string, unknown>;
-      raw: Record<string, unknown>;
-      secret: boolean;
-    }
-  > {
-    const out = new Map<
-      string,
-      {
-        entry: RegistryEntry;
-        comp: AgentComponent;
-        state: Record<string, unknown>;
-        raw: Record<string, unknown>;
-        secret: boolean;
-      }
-    >();
-    for (const entry of entriesByRef.values()) {
-      if (isHidden(entry)) continue;
-      const raw = readRawState(entry);
-      const secret = isSecret(entry);
-      const comp = serializeEntry(entry);
-      const state = extractRedactedState(comp) ?? {};
-      out.set(entry.ref, { entry, comp, state, raw, secret });
-    }
-    return out;
   }
 
   async function executeStep(
@@ -2204,10 +2277,11 @@ export function createAgentRegistryApi(): Agent {
       }
     }
 
-    // Ensure post-reveal / post-async live resolution still matches the approved action & args.
+    // Ensure post-reveal / post-async live resolution still matches the approved target, action & args.
     if (
       approvalBound &&
-      (resolved.action !== authReq.action ||
+      (entry.ref !== authReq.ref ||
+        resolved.action !== authReq.action ||
         JSON.stringify(finalArgs) !== JSON.stringify(authReq.args ?? []) ||
         entry.scope.confirm !== authReq.confirm)
     ) {
@@ -2278,57 +2352,13 @@ export function createAgentRegistryApi(): Agent {
     }
 
     // Diff synchronous invocation effects immediately (BEFORE async `settleTick` timers)
-    // so unrelated background/pointer updates during async timers are never attributed to
-    // the agent, and apply event-level secret redaction to BOTH endpoints if secret before or after.
+    // and scrub both endpoints of any event on controls that were secret before or after.
     if (batchChanges && beforeVisibleStates) {
-      const afterVisibleStates = snapshotVisibleRedactedStates();
-      for (const [ref, after] of afterVisibleStates) {
-        const before = beforeVisibleStates.get(ref);
-        if (!before) continue;
-        const secretEvent = before.secret || after.secret;
-        const keys = new Set([
-          ...Object.keys(before.raw),
-          ...Object.keys(after.raw),
-          ...Object.keys(before.state),
-          ...Object.keys(after.state),
-        ]);
-        for (const key of keys) {
-          if (RESERVED_COMPONENT_FIELDS.has(key)) continue;
-          const rawPrev = key in before.raw ? before.raw[key] : (key in before.state ? before.state[key] : null);
-          const rawNext = key in after.raw ? after.raw[key] : (key in after.state ? after.state[key] : null);
-          if (sameValue(rawPrev, rawNext)) continue;
-          const prevVal = secretEvent
-            ? REDACTED
-            : key in before.state
-              ? before.state[key]
-              : rawPrev;
-          const nextVal = secretEvent
-            ? REDACTED
-            : key in after.state
-              ? after.state[key]
-              : rawNext;
-          const alreadyCaptured = batchChanges
-            .slice(invokeChangeStart)
-            .some(
-              (c) =>
-                c.ref === ref && c.key === key && sameValue(c.value, nextVal)
-            );
-          if (!alreadyCaptured) {
-            batchChanges.push({
-              ref,
-              component: after.comp.component,
-              id: after.entry.id,
-              ...(after.comp.label ? { label: after.comp.label } : {}),
-              ...(after.comp.section ? { section: after.comp.section } : {}),
-              key,
-              value: nextVal,
-              previous: prevVal,
-              reason: "agent-action",
-              source: "agent",
-            });
-          }
-        }
-      }
+      finalizeTsxInvokeChanges(
+        beforeVisibleStates,
+        invokeChangeStart,
+        batchChanges
+      );
     }
 
     if (ok) {

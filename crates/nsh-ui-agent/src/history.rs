@@ -92,6 +92,9 @@ impl AgentHistory {
                 if change.source != ChangeSource::Agent {
                     return;
                 }
+                if !is_reversible_key(&change.key) {
+                    return;
+                }
                 if is_redacted_value(&change.value) || is_redacted_value(&change.previous) {
                     return;
                 }
@@ -287,6 +290,13 @@ impl AgentHistory {
 
 fn is_redacted_value(v: &Value) -> bool {
     matches!(v, Value::String(s) if s == REDACTED)
+}
+
+fn is_reversible_key(key: &str) -> bool {
+    matches!(
+        key,
+        "value" | "checked" | "open" | "pressed" | "query" | "order"
+    )
 }
 
 fn resolve_inverse_action(key: &str, available_actions: &[String]) -> Option<&'static str> {

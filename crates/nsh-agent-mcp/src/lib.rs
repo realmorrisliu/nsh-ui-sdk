@@ -674,7 +674,19 @@ impl McpBridge {
                         let poll_slice = tail_rem.min(Duration::from_millis(5));
                         match wait_client.read_event_until(Instant::now() + poll_slice) {
                             Ok(ev) if ev.subscription_id == sub_id => {
-                                changes.push(ev.data);
+                                let matches_tail = match (
+                                    resolved_runtime_ref.as_deref(),
+                                    target_ref.as_deref(),
+                                ) {
+                                    (Some(canon), _) => ev.data.r#ref == canon,
+                                    (None, None) => true,
+                                    (None, Some(raw_target)) => {
+                                        matches_change_target(&ev.data, raw_target)
+                                    }
+                                };
+                                if matches_tail {
+                                    changes.push(ev.data);
+                                }
                             }
                             Ok(_) => {}
                             Err(err)
@@ -728,6 +740,9 @@ impl McpBridge {
                                 matches_change_target(&change_data, raw_target)
                             }
                         };
+                    if !matches_target {
+                        continue;
+                    }
                     changes.push(change_data.clone());
                     if let (Some(r), Some(exp)) = (expect_target, expected.as_ref()) {
                         let id = next_req_id();

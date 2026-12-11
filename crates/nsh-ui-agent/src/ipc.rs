@@ -1596,20 +1596,35 @@ impl IpcClient {
         req: &IpcRequest,
         deadline: Option<Instant>,
     ) -> io::Result<IpcResponse> {
-        if let Some(dl) = deadline {
-            let rem = dl.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "IPC request exceeded deadline before write",
-                ));
-            }
-            self.writer.set_write_timeout(Some(rem))?;
-        }
         let mut bytes = serde_json::to_vec(req)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         bytes.push(b'\n');
-        self.writer.write_all(&bytes)?;
+        if let Some(dl) = deadline {
+            let mut written = 0usize;
+            while written < bytes.len() {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "IPC request exceeded deadline during write",
+                    ));
+                }
+                self.writer.set_write_timeout(Some(rem))?;
+                match self.writer.write(&bytes[written..]) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "IPC socket closed during write",
+                        ));
+                    }
+                    Ok(n) => written += n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+        } else {
+            self.writer.write_all(&bytes)?;
+        }
         self.writer.flush()?;
 
         loop {
