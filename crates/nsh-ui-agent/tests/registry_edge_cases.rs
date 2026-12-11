@@ -1478,6 +1478,7 @@ fn query_closed_probes_safe_revealers_and_respects_confirm_and_disabled_guardrai
             .id("main.tabs")
             .label("Main Tabs")
             .reveals(true)
+            .probe_closed(true)
             .items(vec![
                 AgentItem::new("general", "General"),
                 AgentItem::new("security", "Security"),
@@ -1493,6 +1494,36 @@ fn query_closed_probes_safe_revealers_and_respects_confirm_and_disabled_guardrai
             }),
     );
 
+    // Non-opt-in revealer (probe_closed == false by default) MUST NEVER be probed.
+    let non_opt_in_opened = Arc::new(Mutex::new(false));
+    let noi_r = Arc::clone(&non_opt_in_opened);
+    let noi_w = Arc::clone(&non_opt_in_opened);
+    let _non_opt_in = registry.register(
+        ComponentDescriptor::new("disclosure")
+            .id("non.optin.dialog")
+            .label("Non Opt-In Panel")
+            .reveals(true)
+            .state_fn(move || {
+                let mut m = BTreeMap::new();
+                m.insert("open".to_string(), json!(*noi_r.lock().unwrap()));
+                m
+            })
+            .action("setOpen", move |args| {
+                *noi_w.lock().unwrap() = args[0].as_bool().unwrap();
+                ActionOutcome::Ok
+            }),
+    );
+
+    // Re-entrant `hidden_fn` reading `registry.app_name()` MUST NOT deadlock `act_batch` or `query`.
+    let reg_reentrant = registry.clone();
+    let _reentrant = registry.register(
+        ComponentDescriptor::new("status")
+            .id("reentrant.hidden")
+            .label("Reentrant Visibility")
+            .auto_observe(true)
+            .hidden_fn(move || reg_reentrant.app_name().as_deref() == Some("hide-me")),
+    );
+
     // Confirm-gated disclosure MUST NEVER be opened by query({ closed: true }).
     let co_r = Arc::clone(&confirm_opened);
     let co_w = Arc::clone(&confirm_opened);
@@ -1501,6 +1532,7 @@ fn query_closed_probes_safe_revealers_and_respects_confirm_and_disabled_guardrai
             .id("danger.dialog")
             .label("Danger Modal")
             .reveals(true)
+            .probe_closed(true)
             .confirm("Open dangerous modal?")
             .state_fn(move || {
                 let mut m = BTreeMap::new();
@@ -1551,8 +1583,27 @@ fn query_closed_probes_safe_revealers_and_respects_confirm_and_disabled_guardrai
     });
     assert!(before.components.is_empty());
 
-    // query({ closed: true }) probes Main Tabs, discovers Require MFA as offPage,
-    // restores active tab to "general", fires probe hook, and NEVER opens Danger Modal!
+    // Host authorization denying probes blocks even opt-in `probe_closed(true)` revealers.
+    let deny_all = |_: &nsh_ui_agent::AgentActionRequest| false;
+    let denied_probe = registry.query_with_allow(
+        &AgentQueryOptions {
+            text: Some("MFA".to_string()),
+            closed: Some(true),
+            ..Default::default()
+        },
+        Some(&deny_all),
+        None,
+    );
+    assert!(denied_probe.components.is_empty());
+
+    // Re-entrant hidden_fn must not deadlock `act_batch`.
+    let _ = registry.act_batch(
+        &[AgentStep::new("main.tabs", "expect").with_arg(json!({ "value": "general" }))],
+        ActOptions::default(),
+    );
+
+    // query({ closed: true }) probes opted-in Main Tabs, discovers Require MFA as offPage,
+    // restores active tab to "general", fires probe hook, and NEVER opens non-opt-in or Danger Modal!
     let probed = registry.query(&AgentQueryOptions {
         text: Some("MFA".to_string()),
         closed: Some(true),
@@ -1563,5 +1614,6 @@ fn query_closed_probes_safe_revealers_and_respects_confirm_and_disabled_guardrai
     assert_eq!(probed.components[0].off_page, Some(true));
     assert_eq!(*active_tab.lock().unwrap(), "general");
     assert!(!*confirm_opened.lock().unwrap());
-    assert_eq!(*hook_called.lock().unwrap(), 1);
+    assert!(!*non_opt_in_opened.lock().unwrap());
+    assert_eq!(*hook_called.lock().unwrap(), 2);
 }

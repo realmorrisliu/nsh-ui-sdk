@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::guard::AgentActionRequest;
 use crate::registry::{ActOptions, AgentRegistry, ObserveGuard};
-use crate::types::{AgentQueryOptions, AgentSnapshotOptions, ObserveOptions};
+use crate::types::{AgentQueryOptions, AgentSnapshotOptions, ObserveOptions, PROTOCOL_VERSION};
 pub use crate::wire::{
     ActParams, ActResult, IpcError, IpcEvent, IpcId, IpcRequest, IpcResponse, ObserveResult,
     PingResult, SnapshotResult, UnobserveParams, UnobserveResult,
@@ -240,6 +240,9 @@ pub fn discover_sockets_in(dir: &Path, probe_timeout: Duration) -> Vec<Discovere
         let Ok(ping) = ping else {
             continue;
         };
+        if ping.protocol != PROTOCOL_VERSION {
+            continue;
+        }
         let app = ping.app.or_else(|| infer_app_from_filename(&path));
         found.push(DiscoveredSocket {
             path,
@@ -309,7 +312,7 @@ pub fn dispatch_request(
                     );
                 }
             };
-            let result = registry.query(&params);
+            let result = registry.query_with_allow(&params, allow, None);
             match serde_json::to_value(result) {
                 Ok(val) => IpcResponse::ok(req.id.clone(), val),
                 Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),

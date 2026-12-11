@@ -204,8 +204,24 @@ export function hmacSha256Hex(
   return bytesToHex(hmacSha256(k, d));
 }
 
-function randomBytes(len: number): Uint8Array {
+let customSecureRandom: ((out: Uint8Array) => void) | undefined;
+
+/**
+ * Configures an explicit host-provided CSPRNG filler for runtimes that do not
+ * expose `globalThis.crypto.getRandomValues`. Passing `undefined` restores default lookup.
+ */
+export function setSecureRandomProvider(
+  provider?: (out: Uint8Array) => void
+): void {
+  customSecureRandom = provider;
+}
+
+function secureRandomBytes(len: number): Uint8Array {
   const out = new Uint8Array(len);
+  if (customSecureRandom) {
+    customSecureRandom(out);
+    return out;
+  }
   const g = globalThis as {
     crypto?: { getRandomValues?: (arr: Uint8Array) => Uint8Array };
   };
@@ -213,27 +229,23 @@ function randomBytes(len: number): Uint8Array {
     g.crypto.getRandomValues(out);
     return out;
   }
-  const seed = utf8Bytes(
-    `${Date.now()}:${Math.random()}:${Math.random()}:${Math.random()}`
+  throw new Error(
+    "nsh-ui-sdk: secure CSPRNG (crypto.getRandomValues or setSecureRandomProvider) is required to mint confirmation credentials"
   );
-  let off = 0;
-  let counter = 0;
-  while (off < len) {
-    const block = sha256(
-      utf8Bytes(`${bytesToHex(seed)}:${counter++}:${Math.random()}`)
-    );
-    const take = Math.min(len - off, block.length);
-    out.set(block.subarray(0, take), off);
-    off += take;
-  }
-  return out;
 }
 
-const PROCESS_HMAC_KEY = randomBytes(32);
+let processHmacKey: Uint8Array | undefined;
+function getProcessHmacKey(): Uint8Array {
+  if (!processHmacKey) {
+    processHmacKey = secureRandomBytes(32);
+  }
+  return processHmacKey;
+}
+
 let nonceCounter = 1;
 
 function nextConfirmNonceHex(): string {
-  const raw = randomBytes(16);
+  const raw = secureRandomBytes(16);
   const seq = nonceCounter++;
   raw[12] ^= (seq >>> 24) & 0xff;
   raw[13] ^= (seq >>> 16) & 0xff;
@@ -262,15 +274,16 @@ export function mintConfirmTokenAt(
   request: AgentActionRequest,
   nowMs: number,
   ttlMs: number = DEFAULT_CONFIRM_TOKEN_TTL_MS,
-  key: Uint8Array = PROCESS_HMAC_KEY,
+  key?: Uint8Array,
   nonceHex?: string
 ): string {
+  const activeKey = key ?? getProcessHmacKey();
   const ttlSecs = Math.max(1, Math.ceil(ttlMs / 1000));
   const nowSecs = Math.floor(nowMs / 1000);
   const expirySecs = nowSecs + ttlSecs;
   const nonce = (nonceHex ?? nextConfirmNonceHex()).toLowerCase();
   const tag = bytesToHex(
-    hmacSha256(key, canonicalConfirmPayload(expirySecs, nonce, request))
+    hmacSha256(activeKey, canonicalConfirmPayload(expirySecs, nonce, request))
   );
   return `ct2.${expirySecs}.${nonce}.${tag}`;
 }
@@ -279,14 +292,14 @@ export function mintConfirmToken(
   request: AgentActionRequest,
   ttlMs: number = DEFAULT_CONFIRM_TOKEN_TTL_MS
 ): string {
-  return mintConfirmTokenAt(request, Date.now(), ttlMs, PROCESS_HMAC_KEY);
+  return mintConfirmTokenAt(request, Date.now(), ttlMs, getProcessHmacKey());
 }
 
 export function verifyConfirmTokenAt(
   token: string,
   request: AgentActionRequest,
   nowMs: number,
-  key: Uint8Array = PROCESS_HMAC_KEY
+  key?: Uint8Array
 ): { ok: true; nonce: string; expirySecs: number } | { ok: false; reason: ConfirmTokenError } {
   const parts = token.split(".");
   if (parts.length !== 4 || parts[0] !== "ct2") {
@@ -308,9 +321,10 @@ export function verifyConfirmTokenAt(
   if (nowSecs > expirySecs) {
     return { ok: false, reason: "expired" };
   }
+  const activeKey = key ?? getProcessHmacKey();
   const nonce = nonceRaw.toLowerCase();
   const expected = bytesToHex(
-    hmacSha256(key, canonicalConfirmPayload(expirySecs, nonce, request))
+    hmacSha256(activeKey, canonicalConfirmPayload(expirySecs, nonce, request))
   );
   let diff = 0;
   const lower = provided.toLowerCase();
@@ -327,7 +341,7 @@ export function verifyConfirmToken(
   token: string,
   request: AgentActionRequest
 ): { ok: true; nonce: string; expirySecs: number } | { ok: false; reason: ConfirmTokenError } {
-  return verifyConfirmTokenAt(token, request, Date.now(), PROCESS_HMAC_KEY);
+  return verifyConfirmTokenAt(token, request, Date.now(), getProcessHmacKey());
 }
 
 export function redactValue(value: unknown, secret: boolean): unknown {

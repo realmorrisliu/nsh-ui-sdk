@@ -216,6 +216,7 @@ test("Experiment 3 (P1 Cold-Start Discovery): query({ closed: true }) discovers 
     component: "tabs",
     label: () => "Release Tabs",
     reveals: true,
+    probeClosed: true,
     items: () => [
       { value: "pipeline", label: "Pipeline" },
       { value: "audit", label: "Audit Log" },
@@ -249,6 +250,7 @@ test("Experiment 3 (P1 Cold-Start Discovery): query({ closed: true }) discovers 
     component: "dialog",
     label: () => "Production Override",
     reveals: true,
+    probeClosed: true,
     confirm: "Open production override panel?",
     state: () => ({ open: dangerOpened }),
     actions: {

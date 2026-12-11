@@ -402,11 +402,18 @@ impl McpBridge {
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)
             .clamp(1, MAX_WAIT_TIMEOUT_MS);
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let budget = Duration::from_millis(timeout_ms);
+        let deadline = Instant::now() + budget;
 
-        // Use a dedicated IPC connection for `observe`/`unobserve` so streaming frames
-        // never interfere with the main request/response socket.
-        let mut wait_client = IpcClient::connect(&self.config.socket_path, self.config.timeout)
+        let remaining_budget = |deadline: Instant| -> Option<Duration> {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() { None } else { Some(rem) }
+        };
+
+        // Use a dedicated IPC connection bounded strictly by the wait deadline so
+        // slow servers cannot exceed `timeoutMs` or interfere with the main socket.
+        let connect_timeout = budget.min(self.config.timeout);
+        let mut wait_client = IpcClient::connect(&self.config.socket_path, connect_timeout)
             .map_err(|err| {
                 format!(
                     "Failed to connect to NSH agent socket `{}`: {err}",
@@ -421,10 +428,87 @@ impl McpBridge {
             id
         };
 
+        // Resolve non-ref targets (`"Section > Label"`, label, or id) via the server's
+        // canonical precedence & ambiguity rules before subscribing/matching events.
+        let mut resolved_runtime_ref: Option<String> = None;
+        if let Some(ref r) = target_ref {
+            if is_runtime_ref(r) {
+                resolved_runtime_ref = Some(r.clone());
+            } else {
+                let Some(rem) = remaining_budget(deadline) else {
+                    return Ok(json!({
+                        "matched": false,
+                        "timedOut": true,
+                        "changes": []
+                    }));
+                };
+                let _ = wait_client.set_read_timeout(Some(rem));
+                match wait_client.send(&IpcRequest::new(
+                    next_req_id(),
+                    "act",
+                    json!({
+                        "steps": [{
+                            "ref": r,
+                            "action": "expect",
+                            "args": [{ "visible": true }]
+                        }]
+                    }),
+                )) {
+                    Ok(resp) if resp.ok => {
+                        if let Some(step_res) = resp
+                            .result
+                            .as_ref()
+                            .and_then(|v| v.get("results"))
+                            .and_then(Value::as_array)
+                            .and_then(|arr| arr.first())
+                        {
+                            let err_code = step_res.get("error").and_then(Value::as_str);
+                            if err_code == Some("ambiguous") {
+                                let detail = step_res
+                                    .get("detail")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("multiple controls matched target");
+                                return Err(format!("Ambiguous `nsh_wait` target `{r}`: {detail}"));
+                            }
+                            if err_code != Some("not-found")
+                                && let Some(canon_ref) = step_res.get("ref").and_then(Value::as_str)
+                                && is_runtime_ref(canon_ref)
+                            {
+                                resolved_runtime_ref = Some(canon_ref.to_string());
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        return Ok(json!({
+                            "matched": false,
+                            "timedOut": true,
+                            "changes": []
+                        }));
+                    }
+                    Err(err) => {
+                        return Err(format!("IPC target resolution failed: {err}"));
+                    }
+                }
+            }
+        }
+
+        let Some(sub_rem) = remaining_budget(deadline) else {
+            return Ok(json!({
+                "matched": false,
+                "timedOut": true,
+                "changes": []
+            }));
+        };
+        let _ = wait_client.set_read_timeout(Some(sub_rem));
+
         let mut obs_params = serde_json::Map::new();
-        if let Some(ref r) = target_ref
-            && is_runtime_ref(r)
-        {
+        if let Some(ref r) = resolved_runtime_ref {
             obs_params.insert("ref".to_string(), Value::String(r.clone()));
         }
         if let Some(ref c) = component {
@@ -434,13 +518,26 @@ impl McpBridge {
             obs_params.insert("section".to_string(), Value::String(s.clone()));
         }
 
-        let sub_resp = wait_client
-            .send(&IpcRequest::new(
-                next_req_id(),
-                "observe",
-                Value::Object(obs_params),
-            ))
-            .map_err(|err| format!("IPC `observe` failed: {err}"))?;
+        let sub_resp = match wait_client.send(&IpcRequest::new(
+            next_req_id(),
+            "observe",
+            Value::Object(obs_params),
+        )) {
+            Ok(r) => r,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(json!({
+                    "matched": false,
+                    "timedOut": true,
+                    "changes": []
+                }));
+            }
+            Err(err) => return Err(format!("IPC `observe` failed: {err}")),
+        };
         if !sub_resp.ok {
             return Err(format!("IPC `observe` rejected: {:?}", sub_resp.error));
         }
@@ -452,56 +549,89 @@ impl McpBridge {
             .ok_or_else(|| "IPC `observe` response missing `subscriptionId`".to_string())?
             .to_string();
 
-        let check_expect =
-            |client: &mut IpcClient, req_id: IpcId, r: &str, exp: &Value| -> Result<bool, String> {
-                let resp = client
-                    .send(&IpcRequest::new(
-                        req_id,
-                        "act",
-                        json!({
-                            "steps": [{
-                                "ref": r,
-                                "action": "expect",
-                                "args": [exp]
-                            }]
-                        }),
-                    ))
-                    .map_err(|err| format!("IPC `act` expect check failed: {err}"))?;
-                Ok(resp.ok
-                    && resp
-                        .result
-                        .as_ref()
-                        .and_then(|v| v.get("ok"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false))
+        let check_expect = |client: &mut IpcClient,
+                            req_id: IpcId,
+                            r: &str,
+                            exp: &Value,
+                            deadline: Instant|
+         -> Result<Option<bool>, String> {
+            let Some(rem) = remaining_budget(deadline) else {
+                return Ok(None);
             };
-
-        let unobserve = |client: &mut IpcClient, req_id: IpcId| {
-            let _ = client.set_read_timeout(Some(Duration::from_millis(500)));
-            let _ = client.send(&IpcRequest::new(
+            let _ = client.set_read_timeout(Some(rem));
+            let resp = match client.send(&IpcRequest::new(
                 req_id,
-                "unobserve",
-                json!({ "subscriptionId": sub_id }),
-            ));
+                "act",
+                json!({
+                    "steps": [{
+                        "ref": r,
+                        "action": "expect",
+                        "args": [exp]
+                    }]
+                }),
+            )) {
+                Ok(r) => r,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(err) => return Err(format!("IPC `act` expect check failed: {err}")),
+            };
+            if Instant::now() > deadline {
+                return Ok(None);
+            }
+            let matched = resp.ok
+                && resp
+                    .result
+                    .as_ref()
+                    .and_then(|v| v.get("ok"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            Ok(Some(matched))
+        };
+
+        // Only send `unobserve` if time remains inside the deadline; otherwise dropping
+        // the dedicated `wait_client` closes the socket and triggers server cleanup immediately.
+        let unobserve_within_budget = |client: &mut IpcClient, req_id: IpcId, deadline: Instant| {
+            if let Some(rem) = remaining_budget(deadline) {
+                let _ = client.set_read_timeout(Some(rem.min(Duration::from_millis(200))));
+                let _ = client.send(&IpcRequest::new(
+                    req_id,
+                    "unobserve",
+                    json!({ "subscriptionId": sub_id }),
+                ));
+            }
         };
 
         // Check immediately after subscribing to close subscribe-before-event races.
-        if let (Some(r), Some(exp)) = (target_ref.as_deref(), expected.as_ref()) {
+        let expect_target = resolved_runtime_ref.as_deref().or(target_ref.as_deref());
+        if let (Some(r), Some(exp)) = (expect_target, expected.as_ref()) {
             let id = next_req_id();
-            match check_expect(&mut wait_client, id, r, exp) {
-                Ok(true) => {
+            match check_expect(&mut wait_client, id, r, exp, deadline) {
+                Ok(Some(true)) => {
                     let unsub_id = next_req_id();
-                    unobserve(&mut wait_client, unsub_id);
+                    unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                     return Ok(json!({
                         "matched": true,
                         "alreadySatisfied": true,
                         "changes": []
                     }));
                 }
-                Ok(false) => {}
+                Ok(None) => {
+                    return Ok(json!({
+                        "matched": false,
+                        "timedOut": true,
+                        "changes": []
+                    }));
+                }
+                Ok(Some(false)) => {}
                 Err(err) => {
                     let unsub_id = next_req_id();
-                    unobserve(&mut wait_client, unsub_id);
+                    unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                     return Err(err);
                 }
             }
@@ -509,59 +639,66 @@ impl McpBridge {
 
         let mut changes = Vec::new();
         loop {
-            let now = Instant::now();
-            if now >= deadline {
-                let unsub_id = next_req_id();
-                unobserve(&mut wait_client, unsub_id);
+            let Some(rem) = remaining_budget(deadline) else {
+                // Deadline expired: drop connection immediately (server prunes subscription).
                 return Ok(json!({
                     "matched": false,
                     "timedOut": true,
                     "changes": changes
                 }));
-            }
-            let remaining = (deadline - now).min(Duration::from_millis(250));
-            let _ = wait_client.set_read_timeout(Some(remaining));
+            };
+            let _ = wait_client.set_read_timeout(Some(rem.min(Duration::from_millis(250))));
             match wait_client.read_event() {
                 Ok(ev) => {
                     if ev.subscription_id != sub_id {
                         continue;
                     }
+                    if Instant::now() > deadline {
+                        return Ok(json!({
+                            "matched": false,
+                            "timedOut": true,
+                            "changes": changes
+                        }));
+                    }
                     let change_data = ev.data;
-                    let matches_target = match target_ref.as_deref() {
-                        None => true,
-                        Some(r) => {
-                            change_data.r#ref == r
-                                || change_data.id == r
-                                || change_data
-                                    .label
-                                    .as_deref()
-                                    .is_some_and(|l| l.eq_ignore_ascii_case(r))
-                        }
-                    };
+                    let matches_target =
+                        match (resolved_runtime_ref.as_deref(), target_ref.as_deref()) {
+                            (Some(canon), _) => change_data.r#ref == canon,
+                            (None, None) => true,
+                            (None, Some(raw_target)) => {
+                                matches_change_target(&change_data, raw_target)
+                            }
+                        };
                     changes.push(change_data.clone());
-                    if let (Some(r), Some(exp)) = (target_ref.as_deref(), expected.as_ref()) {
-                        let _ = wait_client.set_read_timeout(Some(self.config.timeout));
+                    if let (Some(r), Some(exp)) = (expect_target, expected.as_ref()) {
                         let id = next_req_id();
-                        match check_expect(&mut wait_client, id, r, exp) {
-                            Ok(true) => {
+                        match check_expect(&mut wait_client, id, r, exp, deadline) {
+                            Ok(Some(true)) => {
                                 let unsub_id = next_req_id();
-                                unobserve(&mut wait_client, unsub_id);
+                                unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                                 return Ok(json!({
                                     "matched": true,
                                     "change": change_data,
                                     "changes": changes
                                 }));
                             }
-                            Ok(false) => {}
+                            Ok(None) => {
+                                return Ok(json!({
+                                    "matched": false,
+                                    "timedOut": true,
+                                    "changes": changes
+                                }));
+                            }
+                            Ok(Some(false)) => {}
                             Err(err) => {
                                 let unsub_id = next_req_id();
-                                unobserve(&mut wait_client, unsub_id);
+                                unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                                 return Err(err);
                             }
                         }
                     } else if matches_target {
                         let unsub_id = next_req_id();
-                        unobserve(&mut wait_client, unsub_id);
+                        unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                         return Ok(json!({
                             "matched": true,
                             "change": change_data,
@@ -579,7 +716,7 @@ impl McpBridge {
                 }
                 Err(err) => {
                     let unsub_id = next_req_id();
-                    unobserve(&mut wait_client, unsub_id);
+                    unobserve_within_budget(&mut wait_client, unsub_id, deadline);
                     return Err(format!("IPC `observe` stream failed while waiting: {err}"));
                 }
             }
@@ -675,6 +812,31 @@ fn is_runtime_ref(s: &str) -> bool {
         return false;
     };
     !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn matches_change_target(change: &nsh_ui_agent::ObservedChange, raw_target: &str) -> bool {
+    if change.r#ref == raw_target || change.id == raw_target {
+        return true;
+    }
+    if let Some((sec_part, label_part)) = raw_target.rsplit_once('>') {
+        let sec_needle = sec_part.trim().to_lowercase();
+        let label_needle = label_part.trim().to_lowercase();
+        if !sec_needle.is_empty() && !label_needle.is_empty() {
+            let label_ok = change
+                .label
+                .as_deref()
+                .is_some_and(|l| l.trim().to_lowercase() == label_needle);
+            let sec_ok = change
+                .section
+                .as_deref()
+                .is_some_and(|s| s.to_lowercase().contains(&sec_needle));
+            return label_ok && sec_ok;
+        }
+    }
+    change
+        .label
+        .as_deref()
+        .is_some_and(|l| l.trim().eq_ignore_ascii_case(raw_target.trim()))
 }
 
 fn jsonrpc_ok(id: Value, result: Value) -> Value {

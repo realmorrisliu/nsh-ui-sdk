@@ -183,8 +183,9 @@ impl ListParts {
         }
     }
 
-    pub fn bind_list<V: Accessible>(&self, view: V) -> V {
+    pub fn bind_list<V: Accessible + Interactive>(&self, view: V) -> V {
         view.role(AccessibilityRole::List)
+            .test_id(&self.id)
             .accessibility_orientation(axis_for_orientation(self.orientation))
     }
 

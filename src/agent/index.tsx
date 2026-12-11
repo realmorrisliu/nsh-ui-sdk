@@ -130,6 +130,7 @@ export {
   mintConfirmToken,
   mintConfirmTokenAt,
   resolveActionSynonym,
+  setSecureRandomProvider,
   sha256,
   verifyConfirmToken,
   verifyConfirmTokenAt,

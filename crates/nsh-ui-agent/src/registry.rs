@@ -205,6 +205,9 @@ pub struct ComponentDescriptor {
     pub secret: bool,
     pub closed: bool,
     pub reveals: bool,
+    /// Explicit host opt-in allowing `query({ closed: true })` to transiently probe and
+    /// restore this revealer (fail-closed `false` by default).
+    pub probe_closed: bool,
     pub auto_observe: bool,
     pub confirm: Option<String>,
     pub scope: AgentScopeMeta,
@@ -232,6 +235,7 @@ impl ComponentDescriptor {
             secret: false,
             closed: false,
             reveals: false,
+            probe_closed: false,
             auto_observe: false,
             confirm: None,
             scope: AgentScopeMeta::default(),
@@ -425,6 +429,13 @@ impl ComponentDescriptor {
 
     pub fn reveals(mut self, reveals: bool) -> Self {
         self.reveals = reveals;
+        self
+    }
+
+    /// Explicitly opts this `reveals: true` control into reversible `query({ closed: true })`
+    /// probing. Host controls must guarantee that restoring the original state succeeds cleanly.
+    pub fn probe_closed(mut self, probe_closed: bool) -> Self {
+        self.probe_closed = probe_closed;
         self
     }
 
@@ -679,6 +690,7 @@ struct LiveEntry {
     secret: bool,
     closed: bool,
     reveals: bool,
+    probe_closed: bool,
     auto_observe: bool,
     confirm: Option<String>,
     version: Option<VersionFn>,
@@ -1151,6 +1163,7 @@ impl AgentRegistry {
             secret: descriptor.secret,
             closed: descriptor.closed,
             reveals: descriptor.reveals,
+            probe_closed: descriptor.probe_closed,
             auto_observe: descriptor.auto_observe,
             confirm: descriptor.confirm,
             version: descriptor.version,
@@ -1802,13 +1815,24 @@ impl AgentRegistry {
 
     /// Queries registered components or performs uncapped item search when `options.within` is set.
     ///
-    /// When `options.closed == Some(true)`, invokes any registered closed-probe hook and safely
-    /// probes non-confirm, non-disabled `reveals: true` controls (temporarily mounting inactive
-    /// tabs/disclosures and immediately restoring their prior state) so cold-start subtrees
-    /// become retained `offPage: true` entries without bypassing any guardrails.
+    /// When `options.closed == Some(true)`, invokes any registered host closed-probe hook and
+    /// probes explicitly opted-in (`probe_closed(true)`), non-confirm, non-disabled `reveals: true`
+    /// controls so cold-start subtrees become retained `offPage: true` entries without bypassing
+    /// guardrails.
     pub fn query(&self, options: &AgentQueryOptions) -> AgentQueryResult {
+        self.query_with_allow(options, None, None)
+    }
+
+    /// Queries registered components while enforcing optional host `allow` / `allow_decision`
+    /// authorization policies on any `options.closed == Some(true)` revealer probe operations.
+    pub fn query_with_allow(
+        &self,
+        options: &AgentQueryOptions,
+        allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
+        allow_decision: Option<&dyn Fn(&AgentActionRequest) -> AllowDecision>,
+    ) -> AgentQueryResult {
         if options.closed == Some(true) {
-            self.probe_closed_revealers();
+            self.probe_closed_revealers(allow, allow_decision);
         }
         if let Some(within) = options.within.as_deref().filter(|s| !s.is_empty()) {
             let include_off_page = options.include_off_page_or_default();
@@ -1960,15 +1984,17 @@ impl AgentRegistry {
             let auto_entries = inner
                 .snapshot_live_entries()
                 .into_iter()
-                .filter(|e| e.auto_observe && !is_hidden(e))
+                .filter(|e| e.auto_observe)
                 .map(|e| {
                     let seq = inner.last_change_by_id.get(&e.id).copied().unwrap_or(0);
                     (e, seq)
                 })
                 .collect::<Vec<_>>();
             drop(inner);
+            // Evaluate host visibility & state callbacks strictly outside `self.inner` lock.
             let snapshots: Vec<_> = auto_entries
                 .into_iter()
+                .filter(|(e, _)| !is_hidden(e))
                 .map(|(e, seq)| {
                     let st = read_raw_state(&e);
                     (e, st, seq)
@@ -2043,13 +2069,18 @@ impl AgentRegistry {
         }
     }
 
-    fn probe_closed_revealers(&self) {
+    fn probe_closed_revealers(
+        &self,
+        allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
+        allow_decision: Option<&dyn Fn(&AgentActionRequest) -> AllowDecision>,
+    ) {
+        // Collect candidates under lock, then drop lock before invoking ANY host callbacks.
         let (probe_hook, revealers) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let revealers: Vec<Arc<LiveEntry>> = inner
                 .snapshot_live_entries()
                 .into_iter()
-                .filter(|e| e.reveals && !is_hidden(e))
+                .filter(|e| e.reveals && e.probe_closed)
                 .collect();
             (inner.closed_probe_hook.clone(), revealers)
         };
@@ -2058,10 +2089,29 @@ impl AgentRegistry {
             hook(self);
         }
 
+        let is_probe_authorized = |rev: &LiveEntry, action: &str, args: &[Value]| -> bool {
+            let req = AgentActionRequest {
+                r#ref: rev.r#ref.clone(),
+                component: rev.component.clone(),
+                label: read_label(rev),
+                section: rev.scope.section.clone(),
+                action: action.to_string(),
+                args: args.to_vec(),
+                confirm: effective_confirm(rev),
+            };
+            if let Some(decider) = allow_decision {
+                return matches!(decider(&req), AllowDecision::Allow);
+            }
+            if let Some(cb) = allow {
+                return cb(&req);
+            }
+            true
+        };
+
         let no_opts = ActOptions::default();
         for rev in revealers {
             let raw_state = read_raw_state(&rev);
-            // Strictly fail-closed: never probe disabled, hidden, or confirm-gated revealers.
+            // Strictly fail-closed: never probe hidden, disabled, or confirm-gated revealers.
             if is_hidden(&rev) || is_disabled(&rev, &raw_state) || effective_confirm(&rev).is_some()
             {
                 continue;
@@ -2072,29 +2122,45 @@ impl AgentRegistry {
                 id: rev.id.clone(),
             };
 
-            // 1. Boolean open/close revealer (disclosure, dialog, collapsible) currently closed.
+            // 1. Opt-in boolean open/close revealer currently closed.
             if raw_state.get("open") == Some(&Value::Bool(false))
                 && let Some((_, set_open)) = rev.actions.iter().find(|(n, _)| n == "setOpen")
             {
+                let open_args = [Value::Bool(true)];
+                let close_args = [Value::Bool(false)];
+                if !is_probe_authorized(&rev, "setOpen", &open_args)
+                    || !is_probe_authorized(&rev, "setOpen", &close_args)
+                {
+                    continue;
+                }
                 let opened = with_source(ChangeSource::Programmatic, || {
-                    set_open.invoke(&ctx, &[Value::Bool(true)])
+                    set_open.invoke(&ctx, &open_args)
                 });
                 if matches!(opened, ActionOutcome::Ok) {
                     self.run_settle(&no_opts);
-                    let _ = with_source(ChangeSource::Programmatic, || {
-                        set_open.invoke(&ctx, &[Value::Bool(false)])
+                    let restored = with_source(ChangeSource::Programmatic, || {
+                        set_open.invoke(&ctx, &close_args)
                     });
+                    debug_assert!(
+                        matches!(restored, ActionOutcome::Ok),
+                        "probe_closed revealer `{}` failed to restore closed state",
+                        rev.id
+                    );
                     self.run_settle(&no_opts);
                 }
                 continue;
             }
 
-            // 2. Multi-panel collection revealer (tabs, segmented panel) with inactive items.
+            // 2. Opt-in multi-panel collection revealer with inactive items.
             if let Some(items) = read_items(&rev)
                 && let Some((_, set_value)) = rev.actions.iter().find(|(n, _)| n == "setValue")
                 && let Some(original) = raw_state.get("value").cloned()
                 && !original.is_null()
             {
+                let restore_args = [original.clone()];
+                if !is_probe_authorized(&rev, "setValue", &restore_args) {
+                    continue;
+                }
                 let mut switched = false;
                 for item in items {
                     if item.is_disabled() {
@@ -2104,8 +2170,12 @@ impl AgentRegistry {
                     if next_val == original {
                         continue;
                     }
+                    let next_args = [next_val];
+                    if !is_probe_authorized(&rev, "setValue", &next_args) {
+                        continue;
+                    }
                     let res = with_source(ChangeSource::Programmatic, || {
-                        set_value.invoke(&ctx, &[next_val])
+                        set_value.invoke(&ctx, &next_args)
                     });
                     if matches!(res, ActionOutcome::Ok) {
                         switched = true;
@@ -2113,9 +2183,14 @@ impl AgentRegistry {
                     }
                 }
                 if switched {
-                    let _ = with_source(ChangeSource::Programmatic, || {
-                        set_value.invoke(&ctx, &[original])
+                    let restored = with_source(ChangeSource::Programmatic, || {
+                        set_value.invoke(&ctx, &restore_args)
                     });
+                    debug_assert!(
+                        matches!(restored, ActionOutcome::Ok),
+                        "probe_closed revealer `{}` failed to restore original value",
+                        rev.id
+                    );
                     self.run_settle(&no_opts);
                 }
             }

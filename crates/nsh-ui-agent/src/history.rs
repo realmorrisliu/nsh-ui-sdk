@@ -4,7 +4,7 @@
 //! reversible `ChangeSource::Agent` transitions (strictly ignoring non-agent changes and
 //! `[redacted]` secrets), and replays inverse setter actions in reverse order on demand.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -30,6 +30,9 @@ pub struct UndoBatchResult {
     pub ok: bool,
     pub applied: usize,
     pub skipped: usize,
+    /// Number of keys skipped because the live value changed after the agent batch
+    /// (preserving subsequent user or application edits).
+    pub conflicts: usize,
     pub results: Vec<AgentStepResult>,
 }
 
@@ -171,26 +174,55 @@ impl AgentHistory {
             st.batches.pop_back()?
         };
 
-        // For each (ref, key), find the earliest `previous` value recorded in the batch
-        // and build inverse steps in reverse order of appearance.
-        let mut earliest_prev: Vec<(String, String, Value)> = Vec::new();
-        let mut seen = HashSet::<(String, String)>::new();
+        // For each (ref, key), record the earliest `previous` value AND the final
+        // agent-written `value` so undo never overwrites later user/app edits.
+        let mut earliest_prev: Vec<(String, String, Value, Value)> = Vec::new();
+        let mut index_by_pair: std::collections::HashMap<(String, String), usize> =
+            std::collections::HashMap::new();
         for ch in &batch.changes {
             let pair = (ch.r#ref.clone(), ch.key.clone());
-            if seen.insert(pair) {
-                earliest_prev.push((ch.r#ref.clone(), ch.key.clone(), ch.previous.clone()));
+            if let Some(&idx) = index_by_pair.get(&pair) {
+                earliest_prev[idx].3 = ch.value.clone();
+            } else {
+                let idx = earliest_prev.len();
+                index_by_pair.insert(pair, idx);
+                earliest_prev.push((
+                    ch.r#ref.clone(),
+                    ch.key.clone(),
+                    ch.previous.clone(),
+                    ch.value.clone(),
+                ));
             }
         }
         earliest_prev.reverse();
 
+        let live_snapshot = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
+            include_off_page: Some(true),
+            limit: Some(0),
+            ..Default::default()
+        });
+        let live_by_ref: std::collections::HashMap<&str, &crate::types::AgentComponent> =
+            live_snapshot
+                .iter()
+                .map(|c| (c.r#ref.as_str(), c))
+                .collect();
+
         let mut steps = Vec::new();
         let mut skipped = 0usize;
-        for (ref_id, key, prev) in earliest_prev {
-            if let Some(action) = inverse_action_for_key(&key) {
-                steps.push(AgentStep::new(ref_id, action).with_arg(prev));
-            } else {
+        let mut conflicts = 0usize;
+        for (ref_id, key, prev, expected_current) in earliest_prev {
+            let Some(action) = inverse_action_for_key(&key) else {
                 skipped += 1;
+                continue;
+            };
+            if let Some(comp) = live_by_ref.get(ref_id.as_str()) {
+                let current_val = comp.state.get(&key).cloned().unwrap_or(Value::Null);
+                if current_val != expected_current {
+                    conflicts += 1;
+                    continue;
+                }
             }
+            steps.push(AgentStep::new(ref_id, action).with_arg(prev));
         }
 
         if steps.is_empty() {
@@ -198,6 +230,7 @@ impl AgentHistory {
                 ok: true,
                 applied: 0,
                 skipped,
+                conflicts,
                 results: Vec::new(),
             });
         }
@@ -227,6 +260,7 @@ impl AgentHistory {
             ok: act_res.ok,
             applied,
             skipped,
+            conflicts,
             results: act_res.results,
         })
     }
@@ -364,10 +398,32 @@ mod tests {
         assert!(undone.ok);
         assert_eq!(undone.applied, 2);
         assert_eq!(undone.skipped, 0);
+        assert_eq!(undone.conflicts, 0);
         assert_eq!(*theme.lock().unwrap(), "light");
         assert!(!*sync.lock().unwrap());
         assert_eq!(*token.lock().unwrap(), "s1");
         assert!(history.is_empty());
+
+        // 3b. Conflict preservation: if the user edits a control after the agent mutated it,
+        // `undo_last_batch` preserves the user's edit and reports `conflicts == 1`.
+        history.record_batch(|| {
+            let res = registry.act_batch(
+                &[
+                    AgentStep::new("theme", "setValue").with_arg(json!("ocean")),
+                    AgentStep::new("sync", "setChecked").with_arg(json!(true)),
+                ],
+                ActOptions::default(),
+            );
+            assert!(res.ok);
+        });
+        // User manually overrides `theme` to "solarized" afterward.
+        *theme.lock().unwrap() = "solarized".to_string();
+        let conflict_undo = history.undo_last_batch().expect("conflict batch");
+        assert!(conflict_undo.ok);
+        assert_eq!(conflict_undo.applied, 1); // `sync` restored
+        assert_eq!(conflict_undo.conflicts, 1); // `theme` preserved
+        assert_eq!(*theme.lock().unwrap(), "solarized");
+        assert!(!*sync.lock().unwrap());
 
         // 4. Bounded max_batches=2 evicts oldest batch.
         registry.act(

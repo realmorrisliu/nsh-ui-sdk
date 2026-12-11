@@ -228,9 +228,10 @@ impl TabsParts {
         Ok(())
     }
 
-    /// Attaches tablist ARIA role and orientation to the tab group container.
-    pub fn bind_list<V: Accessible>(&self, view: V) -> V {
+    /// Attaches tablist ARIA role, stable `test_id`, and orientation to the tab group container.
+    pub fn bind_list<V: Accessible + Interactive>(&self, view: V) -> V {
         view.role(AccessibilityRole::Tablist)
+            .test_id(&self.id)
             .accessibility_orientation(axis_for_orientation(self.orientation))
     }
 

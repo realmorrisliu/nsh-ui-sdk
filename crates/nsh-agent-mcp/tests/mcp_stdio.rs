@@ -67,12 +67,30 @@ fn cli_arg_parsing_and_generic_socket_discovery() {
     // Stale regular file with .sock extension must be ignored.
     std::fs::write(dir.join("stale-9999.sock"), b"not a socket").unwrap();
 
+    // Incompatible protocol server must be skipped by discovery.
+    let bad_proto_sock = dir.join("m3-9998.sock");
+    let bad_proto_srv = IpcServer::bind_with_dispatcher(&bad_proto_sock, |req| {
+        nsh_ui_agent::ipc::IpcResponse::ok(
+            req.id.clone(),
+            json!({
+                "protocol": "nsh-agent/9.9",
+                "runtime": "rust",
+                "pid": 9998,
+                "app": "m3",
+                "capabilities": []
+            }),
+        )
+    })
+    .unwrap();
+
     let discovered = list_live_sockets_in(&dir);
     assert_eq!(discovered.len(), 2);
     assert_eq!(discovered[0].app.as_deref(), Some("m3"));
     assert_eq!(discovered[0].windows, vec!["Workspace"]);
     assert_eq!(discovered[1].app.as_deref(), Some("slowpage"));
     assert_eq!(discovered[1].windows, vec!["Library", "Reader"]);
+
+    bad_proto_srv.shutdown();
 
     // --app discovers any live app generically (no hardcoded preset!)
     match parse_cli_args(["--app", "slowpage", "--socket-dir", dir.to_str().unwrap()]).unwrap() {
@@ -367,6 +385,72 @@ fn mcp_wait_matches_async_change_handles_already_satisfied_and_cleans_up_on_time
         serde_json::from_str(resp3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(body3["matched"], true);
     assert_eq!(body3["alreadySatisfied"], true);
+
+    // 4. Event-only wait with "Section > Label" disambiguates identical labels across sections.
+    let _g_sec_a = registry.register(
+        ComponentDescriptor::new("status")
+            .id("sec-a.state")
+            .label("State")
+            .scope(nsh_ui_agent::AgentScopeMeta {
+                section: Some("Billing".to_string()),
+                ..Default::default()
+            }),
+    );
+    let _g_sec_b = registry.register(
+        ComponentDescriptor::new("status")
+            .id("sec-b.state")
+            .label("State")
+            .scope(nsh_ui_agent::AgentScopeMeta {
+                section: Some("Security".to_string()),
+                ..Default::default()
+            }),
+    );
+    let reg_sec = registry.clone();
+    let bg_sec = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        reg_sec.emit_change(
+            "sec-a.state",
+            "value",
+            json!("paid"),
+            json!("due"),
+            "update",
+            ChangeSource::Programmatic,
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        reg_sec.emit_change(
+            "sec-b.state",
+            "value",
+            json!("verified"),
+            json!("pending"),
+            "update",
+            ChangeSource::Programmatic,
+        );
+    });
+    let sec_wait_req = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "nsh_wait",
+            "arguments": {
+                "ref": "Security > State",
+                "timeoutMs": 2000
+            }
+        }
+    })
+    .to_string()
+        + "\n";
+    let mut out4 = Vec::new();
+    bridge
+        .run_stdio(&mut Cursor::new(sec_wait_req.as_bytes()), &mut out4)
+        .unwrap();
+    bg_sec.join().unwrap();
+    let resp4: Value = serde_json::from_str(String::from_utf8(out4).unwrap().trim()).unwrap();
+    assert_eq!(resp4["result"]["isError"], false);
+    let body4: Value =
+        serde_json::from_str(resp4["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body4["matched"], true);
+    assert_eq!(body4["change"]["id"], "sec-b.state");
 
     server.shutdown();
 }

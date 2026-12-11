@@ -1,6 +1,4 @@
 use std::collections::BTreeMap;
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -223,43 +221,45 @@ fn current_unix_secs() -> u64 {
         .as_secs()
 }
 
-fn fill_os_random(out: &mut [u8]) -> bool {
-    #[cfg(unix)]
+fn fill_csprng(out: &mut [u8]) {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
     {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
-            && f.read_exact(out).is_ok()
-        {
-            return true;
+        unsafe extern "C" {
+            fn arc4random_buf(buf: *mut std::ffi::c_void, nbytes: usize);
+        }
+        // SAFETY: `out` is a valid mutable byte slice of length `out.len()`.
+        unsafe {
+            arc4random_buf(out.as_mut_ptr().cast(), out.len());
         }
     }
-    false
-}
 
-fn fallback_entropy_bytes(out: &mut [u8], counter: u64) {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64;
-    let pid = std::process::id();
-    let mut seed = Vec::with_capacity(64);
-    for round in 0u64..4 {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u32(pid);
-        h.write_u64(nanos);
-        h.write_u64(counter);
-        h.write_u64(round);
-        seed.extend_from_slice(&h.finish().to_be_bytes());
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))
+    ))]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")
+            .expect("OS CSPRNG (/dev/urandom) is required to mint confirmation credentials");
+        f.read_exact(out)
+            .expect("failed to read secure random bytes from /dev/urandom");
     }
-    let mut offset = 0;
-    let mut block_idx = 0u64;
-    while offset < out.len() {
-        seed.extend_from_slice(&block_idx.to_be_bytes());
-        let digest = sha256(&seed);
-        let take = (out.len() - offset).min(32);
-        out[offset..offset + take].copy_from_slice(&digest[..take]);
-        offset += take;
-        block_idx += 1;
+
+    #[cfg(not(unix))]
+    {
+        panic!("OS CSPRNG is required to mint confirmation credentials on this platform");
     }
 }
 
@@ -267,9 +267,7 @@ fn next_confirm_nonce_hex() -> String {
     static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
     let seq = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut raw = [0u8; 16];
-    if !fill_os_random(&mut raw) {
-        fallback_entropy_bytes(&mut raw, seq);
-    }
+    fill_csprng(&mut raw);
     // Mix monotonic counter into the last 8 bytes so even simultaneous calls cannot collide.
     let seq_bytes = seq.to_be_bytes();
     for i in 0..8 {
@@ -333,9 +331,7 @@ fn process_confirm_key() -> &'static [u8; 32] {
     static KEY: OnceLock<[u8; 32]> = OnceLock::new();
     KEY.get_or_init(|| {
         let mut key = [0u8; 32];
-        if !fill_os_random(&mut key) {
-            fallback_entropy_bytes(&mut key, 0);
-        }
+        fill_csprng(&mut key);
         key
     })
 }

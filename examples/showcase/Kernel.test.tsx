@@ -1327,40 +1327,61 @@ test("nsh-agent/0.3 fail-fast, expect, Section > Label + row + ambiguous, confir
   expect(ct1Check.ok).toBe(false);
   if (!ct1Check.ok) expect(ct1Check.reason).toBe("malformed");
 
-  // 4b. Host Out-of-Band Approval (no confirmToken leaked; caller cannot self-approve; single-use)
+  // 4b. Host Out-of-Band Approval (no confirmToken leaked; caller cannot self-approve; immutable nested args; single-use)
   const hostHooks: string[] = [];
-  const oob1 = await agent.act([{ ref: "Reset Account", action: "press" }], {
-    allow: () => "require-host-approval",
-    onHostApprovalRequest: (id, req) => hostHooks.push(`${id}:${req.action}`),
-  });
+  const mutablePayload = { target: "staging", nested: { force: false } };
+  const oob1 = await agent.act(
+    [{ ref: "Reset Account", action: "press", args: [mutablePayload] }],
+    {
+      allow: () => "require-host-approval",
+      onHostApprovalRequest: (id, req) => {
+        hostHooks.push(`${id}:${req.action}`);
+        // Mutating the hook's request arg MUST NOT corrupt the stored immutable snapshot.
+        (req.args[0] as { target: string }).target = "hook-tampered";
+      },
+    }
+  );
   expect(oob1[0].ok).toBe(false);
   expect(oob1[0].error).toBe("pending-approval");
   expect(oob1[0].confirmToken).toBe(undefined);
   const aprId = oob1[0].approvalId!;
   expect(aprId.startsWith("apr_")).toBe(true);
   expect(hostHooks.length).toBe(1);
-  expect(agent.pendingApprovals().length).toBe(1);
+  const pendingList = agent.pendingApprovals();
+  expect(pendingList.length).toBe(1);
+  // Mutating pendingApprovals() return value MUST NOT corrupt stored snapshot.
+  (pendingList[0].request.args[0] as { target: string }).target = "list-tampered";
 
   // Self-approval retry stays pending-approval
   const oobSelf = await agent.act(
-    [{ ref: "Reset Account", action: "press", approvalId: aprId }],
+    [{ ref: "Reset Account", action: "press", args: [{ target: "staging", nested: { force: false } }], approvalId: aprId }],
     { allow: () => "require-host-approval" }
   );
   expect(oobSelf[0].ok).toBe(false);
   expect(oobSelf[0].error).toBe("pending-approval");
   expect(resetCalls).toBe(1);
 
-  // Host approves in-process -> executes once, replay denied
+  // Host approves in-process; mutating caller's nested object after challenge MUST fail mismatch check!
   expect(agent.approveRequest(aprId)).toBe(true);
+  mutablePayload.nested.force = true;
+  const oobMutated = await agent.act(
+    [{ ref: "Reset Account", action: "press", args: [mutablePayload], approvalId: aprId }],
+    { allow: () => "require-host-approval" }
+  );
+  expect(oobMutated[0].ok).toBe(false);
+  expect(oobMutated[0].error).toBe("confirmation-denied");
+  expect(resetCalls).toBe(1);
+
+  // Original exact immutable args execute once, then replay is denied.
   const oobOk = await agent.act(
-    [{ ref: "Reset Account", action: "press", approvalId: aprId }],
+    [{ ref: "Reset Account", action: "press", args: [{ target: "staging", nested: { force: false } }], approvalId: aprId }],
     { allow: () => "require-host-approval" }
   );
   expect(oobOk[0].ok).toBe(true);
   expect(resetCalls).toBe(2);
 
   const oobReplay = await agent.act(
-    [{ ref: "Reset Account", action: "press", approvalId: aprId }],
+    [{ ref: "Reset Account", action: "press", args: [{ target: "staging", nested: { force: false } }], approvalId: aprId }],
     { allow: () => "require-host-approval" }
   );
   expect(oobReplay[0].ok).toBe(false);
@@ -1470,6 +1491,7 @@ test("nsh-agent/0.3 fail-fast, expect, Section > Label + row + ambiguous, confir
     component: "disclosure",
     label: () => "Advanced Panel",
     reveals: true,
+    probeClosed: true,
     state: () => ({ open: probeOpen }),
     actions: {
       setOpen: (v: boolean) => {
@@ -1498,6 +1520,7 @@ test("nsh-agent/0.3 fail-fast, expect, Section > Label + row + ambiguous, confir
     component: "disclosure",
     label: () => "Danger Zone",
     reveals: true,
+    probeClosed: true,
     confirm: "Unlock danger zone?",
     state: () => ({ open: dangerProbed }),
     actions: {

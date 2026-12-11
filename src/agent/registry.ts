@@ -125,6 +125,8 @@ export interface ExternalAgentTarget {
   items?: () => AgentItem[];
   closed?: boolean;
   reveals?: boolean;
+  /** Explicit host opt-in allowing `query({ closed: true })` to transiently probe and restore this revealer (default `false`). */
+  probeClosed?: boolean;
   secret?: boolean;
   hidden?: boolean;
   confirm?: string;
@@ -1602,8 +1604,10 @@ export interface AgentQueryOptions {
   component?: string;
   section?: string;
   includeOffPage?: boolean;
-  /** When `true`, safely probes non-confirm, non-disabled closed revealers to discover cold-start `offPage` controls. */
+  /** When `true`, invokes host closed-probe hooks and probes explicitly opt-in (`probeClosed: true`) non-confirm, non-disabled revealers. */
   closed?: boolean;
+  /** Optional synchronous host authorization predicate checked before probing any `probeClosed` revealer. */
+  allow?: (action: AgentActionRequest) => boolean;
 }
 
 export interface AgentQueryResult {
@@ -1672,11 +1676,35 @@ export function createAgentRegistryApi(): Agent {
   let hostApprovalHook: HostApprovalHook | undefined;
   let closedProbeHook: (() => void) | undefined;
   const consumedConfirmNonces = new Map<string, number>();
-  const hostApprovals = new Map<string, PendingApprovalInfo>();
+  interface HostApprovalRecord {
+    info: PendingApprovalInfo;
+    argsJson: string;
+  }
+  const hostApprovals = new Map<string, HostApprovalRecord>();
+
+  function deepCloneActionRequest(req: AgentActionRequest): {
+    cloned: AgentActionRequest;
+    argsJson: string;
+  } {
+    const argsJson = JSON.stringify(req.args ?? []);
+    const clonedArgs = JSON.parse(argsJson) as unknown[];
+    return {
+      cloned: {
+        ref: req.ref,
+        component: req.component,
+        ...(req.label !== undefined ? { label: req.label } : {}),
+        ...(req.section !== undefined ? { section: req.section } : {}),
+        action: req.action,
+        args: clonedArgs,
+        ...(req.confirm !== undefined ? { confirm: req.confirm } : {}),
+      },
+      argsJson,
+    };
+  }
 
   function pruneExpiredApprovals(nowSecs: number): void {
-    for (const [id, info] of hostApprovals) {
-      if (info.expiresAtSecs < nowSecs) hostApprovals.delete(id);
+    for (const [id, rec] of hostApprovals) {
+      if (rec.info.expiresAtSecs < nowSecs) hostApprovals.delete(id);
     }
   }
 
@@ -1858,8 +1886,8 @@ export function createAgentRegistryApi(): Agent {
         pruneExpiredApprovals(nowSecs);
         const prompt = authReq.confirm ?? "Host approval required";
         if (step.approvalId !== undefined) {
-          const entry = hostApprovals.get(step.approvalId);
-          if (!entry) {
+          const rec = hostApprovals.get(step.approvalId);
+          if (!rec) {
             return {
               ok: false,
               ref: targetRef,
@@ -1868,11 +1896,12 @@ export function createAgentRegistryApi(): Agent {
               detail: "Approval request not found, expired, or already used",
             };
           }
+          const incomingArgsJson = JSON.stringify(authReq.args ?? []);
           if (
-            entry.request.ref !== authReq.ref ||
-            entry.request.action !== authReq.action ||
-            JSON.stringify(entry.request.args) !== JSON.stringify(authReq.args) ||
-            entry.request.confirm !== authReq.confirm
+            rec.info.request.ref !== authReq.ref ||
+            rec.info.request.action !== authReq.action ||
+            rec.argsJson !== incomingArgsJson ||
+            rec.info.request.confirm !== authReq.confirm
           ) {
             return {
               ok: false,
@@ -1883,7 +1912,7 @@ export function createAgentRegistryApi(): Agent {
                 "Approval request does not match requested action or arguments",
             };
           }
-          if (entry.status === "pending") {
+          if (rec.info.status === "pending") {
             return {
               ok: false,
               ref: targetRef,
@@ -1893,7 +1922,7 @@ export function createAgentRegistryApi(): Agent {
               detail: prompt,
             };
           }
-          if (entry.status === "denied") {
+          if (rec.info.status === "denied") {
             hostApprovals.delete(step.approvalId);
             return {
               ok: false,
@@ -1907,13 +1936,17 @@ export function createAgentRegistryApi(): Agent {
         } else {
           const approvalId = generateApprovalId();
           const ttlSecs = Math.max(1, Math.ceil(effectiveTtl / 1000));
+          const { cloned, argsJson } = deepCloneActionRequest(authReq);
           hostApprovals.set(approvalId, {
-            id: approvalId,
-            request: { ...authReq, args: [...authReq.args] },
-            expiresAtSecs: nowSecs + ttlSecs,
-            status: "pending",
+            info: {
+              id: approvalId,
+              request: cloned,
+              expiresAtSecs: nowSecs + ttlSecs,
+              status: "pending",
+            },
+            argsJson,
           });
-          effectiveHostHook?.(approvalId, authReq);
+          effectiveHostHook?.(approvalId, deepCloneActionRequest(cloned).cloned);
           return {
             ok: false,
             ref: targetRef,
@@ -2254,11 +2287,38 @@ export function createAgentRegistryApi(): Agent {
     return ok;
   }
 
-  function probeClosedRevealers(): void {
+  function isProbeClosedOptIn(entry: RegistryEntry): boolean {
+    if (entry.external?.probeClosed === true) return true;
+    const opts = entry.instance?.options() as Record<string, unknown> | undefined;
+    return opts?.probeClosed === true;
+  }
+
+  function probeClosedRevealers(
+    allow?: (action: AgentActionRequest) => boolean
+  ): void {
     closedProbeHook?.();
     const revealers = Array.from(entriesByRef.values()).filter(
-      (e) => isRevealer(e) && !isHidden(e)
+      (e) => isRevealer(e) && isProbeClosedOptIn(e) && !isHidden(e)
     );
+    const isAuthorized = (
+      rev: RegistryEntry,
+      action: string,
+      args: unknown[]
+    ): boolean => {
+      if (!allow) return true;
+      return Boolean(
+        allow({
+          ref: rev.ref,
+          component: rev.component,
+          label: readLabel(rev),
+          section: rev.scope.section,
+          action,
+          args,
+          confirm: rev.scope.confirm,
+        })
+      );
+    };
+
     for (const rev of revealers) {
       if (isHidden(rev) || isDisabled(rev) || rev.scope.confirm) {
         continue;
@@ -2267,6 +2327,12 @@ export function createAgentRegistryApi(): Agent {
       const actions = listActions(rev);
 
       if (rawState.open === false && actions.includes("setOpen")) {
+        if (
+          !isAuthorized(rev, "setOpen", [true]) ||
+          !isAuthorized(rev, "setOpen", [false])
+        ) {
+          continue;
+        }
         if (invokeEntryMethod(rev, "setOpen", [true])) {
           invokeEntryMethod(rev, "setOpen", [false]);
         }
@@ -2282,9 +2348,13 @@ export function createAgentRegistryApi(): Agent {
         original !== undefined &&
         original !== null
       ) {
+        if (!isAuthorized(rev, "setValue", [original])) {
+          continue;
+        }
         let switched = false;
         for (const item of items) {
           if (item.disabled || item.value === original) continue;
+          if (!isAuthorized(rev, "setValue", [item.value])) continue;
           if (invokeEntryMethod(rev, "setValue", [item.value])) {
             switched = true;
           }
@@ -2336,7 +2406,7 @@ export function createAgentRegistryApi(): Agent {
 
     query(options = {}) {
       if (options.closed === true) {
-        probeClosedRevealers();
+        probeClosedRevealers(options.allow);
       }
       if (options.within) {
         const liveMatch = resolveLiveTarget(options.within);
@@ -2480,18 +2550,18 @@ export function createAgentRegistryApi(): Agent {
     approveRequest(approvalId) {
       const nowSecs = Math.floor(Date.now() / 1000);
       pruneExpiredApprovals(nowSecs);
-      const entry = hostApprovals.get(approvalId);
-      if (!entry || entry.status !== "pending") return false;
-      entry.status = "approved";
+      const rec = hostApprovals.get(approvalId);
+      if (!rec || rec.info.status !== "pending") return false;
+      rec.info.status = "approved";
       return true;
     },
 
     denyRequest(approvalId) {
       const nowSecs = Math.floor(Date.now() / 1000);
       pruneExpiredApprovals(nowSecs);
-      const entry = hostApprovals.get(approvalId);
-      if (!entry || entry.status !== "pending") return false;
-      entry.status = "denied";
+      const rec = hostApprovals.get(approvalId);
+      if (!rec || rec.info.status !== "pending") return false;
+      rec.info.status = "denied";
       return true;
     },
 
@@ -2499,11 +2569,11 @@ export function createAgentRegistryApi(): Agent {
       const nowSecs = Math.floor(Date.now() / 1000);
       pruneExpiredApprovals(nowSecs);
       const out: PendingApprovalInfo[] = [];
-      for (const info of hostApprovals.values()) {
-        if (info.status === "pending") {
+      for (const rec of hostApprovals.values()) {
+        if (rec.info.status === "pending") {
           out.push({
-            ...info,
-            request: { ...info.request, args: [...info.request.args] },
+            ...rec.info,
+            request: deepCloneActionRequest(rec.info.request).cloned,
           });
         }
       }

@@ -60,6 +60,7 @@ export function WithAgent(props: WithAgentProps): JSX.Element {
     items: props.items,
     closed: props.closed,
     reveals: props.reveals,
+    probeClosed: props.probeClosed,
     secret: props.secret,
     hidden: props.hidden,
     confirm: props.confirm,
