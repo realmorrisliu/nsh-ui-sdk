@@ -1687,6 +1687,25 @@ impl AgentRegistry {
         inner.closed_probe_hook = Some(Arc::new(hook));
     }
 
+    /// Returns whether the live component identified by `ref_id` is currently secret/masked.
+    pub(crate) fn is_control_secret(&self, ref_id: &str) -> bool {
+        let entry = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.entries_by_ref.get(ref_id).cloned()
+        };
+        let Some(entry) = entry else {
+            return false;
+        };
+        let raw = read_raw_state(&entry);
+        is_secret(&entry, &raw)
+    }
+
+    /// Returns whether the live component identified by `ref_id` enforces `closed: true` options.
+    pub(crate) fn is_control_closed(&self, ref_id: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.entries_by_ref.get(ref_id).is_some_and(|e| e.closed)
+    }
+
     /// Clears any previously installed closed-subtree probe hook.
     pub fn clear_closed_probe_hook(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());

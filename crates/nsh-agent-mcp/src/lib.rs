@@ -749,7 +749,11 @@ impl McpBridge {
         }
 
         let mut obs_params = serde_json::Map::new();
-        if let Some(ref r) = resolved_runtime_ref {
+        // Pin the `observe` subscription to an ephemeral ref ONLY when the caller passed a
+        // literal runtime ref; for named selectors (label / "Section > Label" / id), keep
+        // the subscription open so remounted controls under a new ref are still observed.
+        let target_is_literal_ref = target_ref.as_deref().is_some_and(is_runtime_ref);
+        if target_is_literal_ref && let Some(ref r) = resolved_runtime_ref {
             obs_params.insert("ref".to_string(), Value::String(r.clone()));
         }
         if let Some(ref c) = component {
@@ -863,11 +867,15 @@ impl McpBridge {
             }
         };
 
+        // For named selectors, pass the original selector to `expect` so remounted controls
+        // under a new ephemeral ref are resolved automatically on every check.
+        let expect_selector: Option<String> = if target_is_literal_ref {
+            resolved_runtime_ref.clone().or_else(|| target_ref.clone())
+        } else {
+            target_ref.clone()
+        };
         // Check immediately after subscribing to close subscribe-before-event races.
-        if let (Some(r), Some(exp)) = (
-            resolved_runtime_ref.as_deref().or(target_ref.as_deref()),
-            expected.as_ref(),
-        ) {
+        if let (Some(r), Some(exp)) = (expect_selector.as_deref(), expected.as_ref()) {
             let id = next_req_id();
             match check_expect(&mut wait_client, id, r, exp, deadline) {
                 Ok(Some(true)) => {
@@ -909,10 +917,8 @@ impl McpBridge {
             // When waiting on an `expect` predicate in the tail window, check the predicate
             // without returning early on false; keep waiting for events or rechecks until
             // the actual deadline expires.
-            if let (Some(r), Some(exp)) = (
-                resolved_runtime_ref.as_deref().or(target_ref.as_deref()),
-                expected.as_ref(),
-            ) && rem <= PREDICATE_RESERVE
+            if let (Some(r), Some(exp)) = (expect_selector.as_deref(), expected.as_ref())
+                && rem <= PREDICATE_RESERVE
             {
                 let id = next_req_id();
                 match check_expect(&mut wait_client, id, r, exp, deadline) {
@@ -1000,22 +1006,27 @@ impl McpBridge {
                         }));
                     }
                     let change_data = ev.data;
-                    let matches_target =
-                        match (resolved_runtime_ref.as_deref(), target_ref.as_deref()) {
-                            (Some(canon), _) => change_data.r#ref == canon,
-                            (None, None) => true,
-                            (None, Some(raw_target)) => {
-                                matches_change_target(&change_data, raw_target)
-                            }
-                        };
+                    let matches_target = match (
+                        target_is_literal_ref,
+                        resolved_runtime_ref.as_deref(),
+                        target_ref.as_deref(),
+                    ) {
+                        (true, Some(canon), _) => change_data.r#ref == canon,
+                        (false, Some(canon), Some(raw_target)) => {
+                            change_data.r#ref == canon
+                                || matches_change_target(&change_data, raw_target)
+                        }
+                        (_, None, None) => true,
+                        (_, None, Some(raw_target)) => {
+                            matches_change_target(&change_data, raw_target)
+                        }
+                        _ => true,
+                    };
                     if !matches_target {
                         continue;
                     }
                     changes.push(change_data.clone());
-                    if let (Some(r), Some(exp)) = (
-                        resolved_runtime_ref.as_deref().or(target_ref.as_deref()),
-                        expected.as_ref(),
-                    ) {
+                    if let (Some(r), Some(exp)) = (expect_selector.as_deref(), expected.as_ref()) {
                         let id = next_req_id();
                         match check_expect(&mut wait_client, id, r, exp, deadline) {
                             Ok(Some(true)) => {
@@ -1042,12 +1053,13 @@ impl McpBridge {
                             }
                         }
                     } else if matches_target {
-                        // If the target was initially unresolved (late-mounted control), run
-                        // canonical target resolution before accepting the match so ambiguous
-                        // labels behave identically whether controls mounted before or after wait.
-                        if resolved_runtime_ref.is_none()
-                            && let Some(raw_target) = target_ref.as_deref()
-                        {
+                        // For named selectors that were unresolved or may have remounted under
+                        // a new ref, verify canonical resolution before accepting the match.
+                        let needs_re_resolve = !target_is_literal_ref
+                            && (resolved_runtime_ref.is_none()
+                                || resolved_runtime_ref.as_deref()
+                                    != Some(change_data.r#ref.as_str()));
+                        if needs_re_resolve && let Some(raw_target) = target_ref.as_deref() {
                             let resolve_id = next_req_id();
                             match wait_client.send_until(
                                 &IpcRequest::new(
@@ -1138,10 +1150,7 @@ impl McpBridge {
                     // On idle read slice, re-evaluate `expect` predicates so async status
                     // closures (`pending_fn` / `error_fn`) that update without emitting an
                     // explicit observe event still wake `nsh_wait` promptly.
-                    if let (Some(r), Some(exp)) = (
-                        resolved_runtime_ref.as_deref().or(target_ref.as_deref()),
-                        expected.as_ref(),
-                    ) {
+                    if let (Some(r), Some(exp)) = (expect_selector.as_deref(), expected.as_ref()) {
                         let id = next_req_id();
                         match check_expect(&mut wait_client, id, r, exp, deadline) {
                             Ok(Some(true)) => {

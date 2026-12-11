@@ -1499,15 +1499,15 @@ function finalizeTsxInvokeChanges(
           : key in after.state
             ? after.state[key]
             : null;
-      const serPrev = key in before.state ? before.state[key] : null;
-      const serNext = key in after.state ? after.state[key] : null;
-      const normRawPrev = rawPrev === undefined ? null : rawPrev;
-      const normRawNext = rawNext === undefined ? null : rawNext;
-      const nextVal = secretEvent
-        ? REDACTED
-        : key in after.state
-          ? (after.state[key] === undefined ? null : after.state[key])
-          : normRawNext;
+      const serPrev =
+        key in before.state && before.state[key] !== undefined
+          ? before.state[key]
+          : null;
+      const serNext =
+        key in after.state && after.state[key] !== undefined
+          ? after.state[key]
+          : null;
+      const nextVal = secretEvent ? REDACTED : serNext;
       let lastReported: ObservedChange | undefined;
       for (let i = batchChanges.length - 1; i >= invokeChangeStart; i--) {
         const c = batchChanges[i];
@@ -1527,18 +1527,28 @@ function finalizeTsxInvokeChanges(
           ...(after.comp.section ? { section: after.comp.section } : {}),
           key,
           value: nextVal,
-          previous: secretEvent ? REDACTED : (lastReported.value === undefined ? null : lastReported.value),
+          previous: secretEvent
+            ? REDACTED
+            : lastReported.value === undefined
+              ? null
+              : lastReported.value,
           reason: "agent-action",
           source: "agent",
         });
       } else {
-        if (sameValue(normRawPrev, normRawNext) && sameValue(serPrev, serNext)) continue;
+        const rawChangedForSecret =
+          secretEvent &&
+          !sameValue(
+            key in before.raw && before.raw[key] !== undefined
+              ? before.raw[key]
+              : null,
+            key in after.raw && after.raw[key] !== undefined
+              ? after.raw[key]
+              : null
+          );
+        if (sameValue(serPrev, serNext) && !rawChangedForSecret) continue;
         entryMutated = true;
-        const prevVal = secretEvent
-          ? REDACTED
-          : key in before.state
-            ? (before.state[key] === undefined ? null : before.state[key])
-            : normRawPrev;
+        const prevVal = secretEvent ? REDACTED : serPrev;
         batchChanges.push({
           ref,
           component: after.comp.component,
@@ -2612,15 +2622,14 @@ export function createAgentRegistryApi(): Agent {
                   ? afterState[key]
                   : null;
             const serPrev =
-              key in beforeTarget.state ? beforeTarget.state[key] : null;
-            const serNext = key in afterState ? afterState[key] : null;
-            const normRawPrev = rawPrev === undefined ? null : rawPrev;
-            const normRawNext = rawNext === undefined ? null : rawNext;
-            const nextVal = secretEvent
-              ? REDACTED
-              : key in afterState
-                ? (afterState[key] === undefined ? null : afterState[key])
-                : normRawNext;
+              key in beforeTarget.state && beforeTarget.state[key] !== undefined
+                ? beforeTarget.state[key]
+                : null;
+            const serNext =
+              key in afterState && afterState[key] !== undefined
+                ? afterState[key]
+                : null;
+            const nextVal = secretEvent ? REDACTED : serNext;
             let lastReported: ObservedChange | undefined;
             for (let i = batchChanges.length - 1; i >= invokeChangeStart; i--) {
               const c = batchChanges[i];
@@ -2641,19 +2650,29 @@ export function createAgentRegistryApi(): Agent {
                 ...(afterComp.section ? { section: afterComp.section } : {}),
                 key,
                 value: nextVal,
-                previous: secretEvent ? REDACTED : (lastReported.value === undefined ? null : lastReported.value),
+                previous: secretEvent
+                  ? REDACTED
+                  : lastReported.value === undefined
+                    ? null
+                    : lastReported.value,
                 reason: "agent-action",
                 source: "agent",
               });
             } else {
-              if (sameValue(normRawPrev, normRawNext) && sameValue(serPrev, serNext)) {
+              const rawChangedForSecret =
+                secretEvent &&
+                !sameValue(
+                  key in beforeTarget.raw && beforeTarget.raw[key] !== undefined
+                    ? beforeTarget.raw[key]
+                    : null,
+                  key in afterRaw && afterRaw[key] !== undefined
+                    ? afterRaw[key]
+                    : null
+                );
+              if (sameValue(serPrev, serNext) && !rawChangedForSecret) {
                 continue;
               }
-              const prevVal = secretEvent
-                ? REDACTED
-                : key in beforeTarget.state
-                  ? (beforeTarget.state[key] === undefined ? null : beforeTarget.state[key])
-                  : normRawPrev;
+              const prevVal = secretEvent ? REDACTED : serPrev;
               batchChanges.push({
                 ref: entry.ref,
                 component: afterComp.component,
