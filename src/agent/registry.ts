@@ -803,16 +803,30 @@ export function captureScopeFor(
 let nextWriteToken = 1;
 let activeInvokeWriteToken: number | undefined;
 let activeBatchCollector: ObservedChange[] | undefined;
+const activeSettleCollectors: Array<{
+  collector: ObservedChange[];
+  writeToken: number;
+}> = [];
 
 function dispatchObservedChange(change: ObservedChange) {
   // Stamp the entry's write token on writes from outside the currently settling agent
   // invocation (any active invocation stamps its own token; non-agent writes stamp a
-  // fresh token; deferred `source === "agent"` events emitted during microtask settle
-  // preserve the settling invocation's write token so they are reconciled cleanly).
+  // fresh token; uniquely attributable `source === "agent"` events emitted during
+  // microtask settle adopt the settling invocation's write token so they are captured
+  // and reconciled cleanly).
+  const settleTarget =
+    !activeBatchCollector &&
+    activeSettleCollectors.length === 1 &&
+    activeTsxBatchCount === 1 &&
+    change.source === "agent"
+      ? activeSettleCollectors[0]
+      : undefined;
   const entry = entriesByRef.get(change.ref);
   if (entry) {
     if (activeInvokeWriteToken !== undefined) {
       entry.lastWriteToken = activeInvokeWriteToken;
+    } else if (settleTarget) {
+      entry.lastWriteToken = settleTarget.writeToken;
     } else if (change.source !== "agent") {
       entry.lastWriteToken = ++nextWriteToken;
     }
@@ -820,7 +834,8 @@ function dispatchObservedChange(change: ObservedChange) {
   // Capture an independent snapshot into any active batch collector BEFORE invoking
   // public observers so observer mutations cannot alter `actBatch().changes`, while
   // isolating snapshot failures from action execution and preserving observer delivery.
-  if (activeBatchCollector) {
+  const targetCollector = activeBatchCollector ?? settleTarget?.collector;
+  if (targetCollector) {
     let clonedVal: unknown;
     let clonedPrev: unknown;
     try {
@@ -833,7 +848,7 @@ function dispatchObservedChange(change: ObservedChange) {
     } catch {
       clonedPrev = change.previous;
     }
-    activeBatchCollector.push({
+    targetCollector.push({
       ...change,
       value: clonedVal,
       previous: clonedPrev,
@@ -1833,8 +1848,12 @@ function finalizeTsxInvokeChanges(
   batchChanges: ObservedChange[],
   writeToken: number,
   reconcileReported = false
-): void {
+): Map<string, Set<string>> {
   const afterVisibleStates = snapshotVisibleRedactedStates();
+  const observedPublicKeys = new Map<string, Set<string>>();
+  for (const [ref, after] of afterVisibleStates) {
+    observedPublicKeys.set(ref, new Set(Object.keys(after.state)));
+  }
   const preSecretRefs = new Set<string>();
   for (const [ref, before] of beforeVisibleStates) {
     if (before.secret) preSecretRefs.add(ref);
@@ -1934,6 +1953,7 @@ function finalizeTsxInvokeChanges(
       after.entry.lastWriteToken = writeToken;
     }
   }
+  return observedPublicKeys;
 }
 
 function reconcileSettledEntryChanges(
@@ -1941,7 +1961,8 @@ function reconcileSettledEntryChanges(
   beforeVisibleStates: Map<string, VisibleInvokeSnapshot>,
   myWriteToken: number,
   invokeChangeStart: number,
-  batchChanges: ObservedChange[]
+  batchChanges: ObservedChange[],
+  observedPublicKeys?: ReadonlyMap<string, ReadonlySet<string>>
 ): void {
   if (
     entry.lastWriteToken !== myWriteToken ||
@@ -1977,16 +1998,16 @@ function reconcileSettledEntryChanges(
       ...Object.keys(beforeTarget.state),
       ...Object.keys(afterState),
     ]);
-    // Include canonical transient snapshot keys whose falsy/empty value is omitted at both
-    // endpoints (e.g. `pending: true` set synchronously and cleared during settle), without
-    // fabricating `val -> null` for custom non-snapshot keys emitted by action handlers.
-    for (let i = invokeChangeStart; i < batchChanges.length; i++) {
-      const ev = batchChanges[i];
-      if (
-        ev.ref === entry.ref &&
-        (ev.key === "pending" || ev.key === "error" || ev.key === "disabled")
-      ) {
-        keys.add(ev.key);
+    // Include any public snapshot key observed in the intermediate post-invoke snapshot
+    // (e.g. transient `pending: true` or temporary `value` that cleared during settle),
+    // without inventing removals for custom event-only keys not backed by snapshots.
+    const observedForRef = observedPublicKeys?.get(entry.ref);
+    if (observedForRef) {
+      for (let i = invokeChangeStart; i < batchChanges.length; i++) {
+        const ev = batchChanges[i];
+        if (ev.ref === entry.ref && observedForRef.has(ev.key)) {
+          keys.add(ev.key);
+        }
       }
     }
     for (const key of keys) {
@@ -2237,8 +2258,9 @@ async function expandRevealChain(
         activeInvokeWriteToken = prevToken;
         activeBatchCollector = prevCollector;
       }
+      let revealObservedPublicKeys: Map<string, Set<string>> | undefined;
       if (batchChanges && revealBefore) {
-        finalizeTsxInvokeChanges(
+        revealObservedPublicKeys = finalizeTsxInvokeChanges(
           revealBefore,
           revealChangeStart,
           batchChanges,
@@ -2247,7 +2269,21 @@ async function expandRevealChain(
         );
       }
       if (!ok) return false;
-      await settleTick();
+      if (batchChanges) {
+        const settleEntry = {
+          collector: batchChanges,
+          writeToken: revealWriteToken,
+        };
+        activeSettleCollectors.push(settleEntry);
+        try {
+          await settleTick();
+        } finally {
+          const idx = activeSettleCollectors.lastIndexOf(settleEntry);
+          if (idx >= 0) activeSettleCollectors.splice(idx, 1);
+        }
+      } else {
+        await settleTick();
+      }
       if (batchChanges && revealBefore) {
         const reconciledRefs = new Set<string>([revealer.ref]);
         reconcileSettledEntryChanges(
@@ -2255,7 +2291,8 @@ async function expandRevealChain(
           revealBefore,
           revealWriteToken,
           revealChangeStart,
-          batchChanges
+          batchChanges,
+          revealObservedPublicKeys
         );
         for (let i = revealChangeStart; i < batchChanges.length; i++) {
           const sibRef = batchChanges[i].ref;
@@ -2268,7 +2305,8 @@ async function expandRevealChain(
               revealBefore,
               revealWriteToken,
               revealChangeStart,
-              batchChanges
+              batchChanges,
+              revealObservedPublicKeys
             );
           }
         }
@@ -3286,8 +3324,9 @@ export function createAgentRegistryApi(): Agent {
 
     // Diff synchronous invocation effects immediately (BEFORE async `settleTick` timers)
     // and scrub both endpoints of any event on controls that were secret before or after.
+    let observedPublicKeys: Map<string, Set<string>> | undefined;
     if (batchChanges && beforeVisibleStates) {
-      finalizeTsxInvokeChanges(
+      observedPublicKeys = finalizeTsxInvokeChanges(
         beforeVisibleStates,
         invokeChangeStart,
         batchChanges,
@@ -3297,7 +3336,21 @@ export function createAgentRegistryApi(): Agent {
     }
 
     if (ok) {
-      await settleTick();
+      if (batchChanges) {
+        const settleEntry = {
+          collector: batchChanges,
+          writeToken: myWriteToken,
+        };
+        activeSettleCollectors.push(settleEntry);
+        try {
+          await settleTick();
+        } finally {
+          const idx = activeSettleCollectors.lastIndexOf(settleEntry);
+          if (idx >= 0) activeSettleCollectors.splice(idx, 1);
+        }
+      } else {
+        await settleTick();
+      }
 
       // Re-scrub ALL captured refs after settle (e.g. if settle masked a sibling).
       if (batchChanges && beforeVisibleStates) {
@@ -3372,7 +3425,8 @@ export function createAgentRegistryApi(): Agent {
           beforeVisibleStates,
           myWriteToken,
           invokeChangeStart,
-          batchChanges
+          batchChanges,
+          observedPublicKeys
         );
         for (let i = invokeChangeStart; i < batchChanges.length; i++) {
           const sibRef = batchChanges[i].ref;
@@ -3385,7 +3439,8 @@ export function createAgentRegistryApi(): Agent {
               beforeVisibleStates,
               myWriteToken,
               invokeChangeStart,
-              batchChanges
+              batchChanges,
+              observedPublicKeys
             );
           }
         }

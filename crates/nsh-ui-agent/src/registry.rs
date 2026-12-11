@@ -46,6 +46,11 @@ struct ActiveBatchCollector {
     changes: Vec<ObservedChange>,
     unmounted_secret_refs: HashSet<String>,
     unmounted_hidden_refs: HashSet<String>,
+    /// Public snapshot keys observed in intermediate post-invoke snapshots `(ref, key)`
+    /// so post-settle reconciliation accurately detects transient public keys that disappear
+    /// during settle (e.g. `pending: true -> omitted` or `value: "x" -> omitted`) without
+    /// fabricating removals for custom event-only keys not backed by snapshots.
+    observed_public_keys: HashSet<(String, String)>,
     track_sync_cascades: bool,
     sync_touched: HashMap<(String, String), Value>,
     /// Deferred observer notifications held across `run_settle` so pre-settle auto-observe
@@ -2399,6 +2404,7 @@ impl AgentRegistry {
                         changes: Vec::new(),
                         unmounted_secret_refs: HashSet::new(),
                         unmounted_hidden_refs: HashSet::new(),
+                        observed_public_keys: HashSet::new(),
                         track_sync_cascades,
                         sync_touched: HashMap::new(),
                         pending_observer_deliveries: Vec::new(),
@@ -3841,22 +3847,27 @@ impl AgentRegistry {
         if pending.is_empty() {
             return;
         }
-        let (live_entries, registry_unmounted_secrets, subs) = {
+        let (live_entries, registry_unmounted_secrets, registry_unmounted_hiddens, subs) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             (
                 inner.snapshot_live_entries(),
                 inner.active_batch_unmounted_secret_refs.clone(),
+                inner.active_batch_unmounted_hidden_refs.clone(),
                 inner.subscriptions.clone(),
             )
         };
         let mut secret_refs = secret_refs_before.clone();
         secret_refs.extend(registry_unmounted_secrets);
+        let mut hidden_refs = registry_unmounted_hiddens;
         ACTIVE_BATCH_CHANGES.with(|slot| {
             if let Some(col) = slot.borrow().as_ref()
                 && col.registry_id == registry_id
             {
                 for r in &col.unmounted_secret_refs {
                     secret_refs.insert(r.clone());
+                }
+                for r in &col.unmounted_hidden_refs {
+                    hidden_refs.insert(r.clone());
                 }
             }
         });
@@ -3867,7 +3878,7 @@ impl AgentRegistry {
             }
         }
         for (entry, mut change, from_invoke) in pending {
-            let (still_same_reg, reg_unmounted_secret) = {
+            let (still_same_reg, reg_unmounted_secret, reg_unmounted_hidden) = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let same = inner
                     .entries_by_id
@@ -3876,9 +3887,18 @@ impl AgentRegistry {
                 let unmounted_sec = inner
                     .active_batch_unmounted_secret_refs
                     .contains(&change.r#ref);
-                (same, unmounted_sec)
+                let unmounted_hid = inner
+                    .active_batch_unmounted_hidden_refs
+                    .contains(&change.r#ref);
+                (same, unmounted_sec, unmounted_hid)
             };
-            if from_invoke && (!still_same_reg || is_hidden(&entry)) {
+            // Recheck visibility at delivery time for ALL queued events (both invoke and
+            // settle-queued) so hidden controls never leak to subscribers or IPC observers.
+            if hidden_refs.contains(&change.r#ref)
+                || reg_unmounted_hidden
+                || (still_same_reg && is_hidden(&entry))
+                || (from_invoke && !still_same_reg)
+            {
                 continue;
             }
             // Recheck secrecy right before delivering each event so an earlier synchronous
@@ -3932,6 +3952,19 @@ impl AgentRegistry {
             let Some(col) = guard.as_mut() else {
                 return;
             };
+            // Record public keys observed in the intermediate post-invoke snapshot so
+            // post-settle reconciliation detects any transient public state key that later
+            // clears/disappears without inventing removals for custom event-only keys.
+            if !reconcile_reported {
+                for k in after_comp.state.keys() {
+                    col.observed_public_keys
+                        .insert((entry.r#ref.clone(), k.clone()));
+                }
+                if after_comp.text.is_some() {
+                    col.observed_public_keys
+                        .insert((entry.r#ref.clone(), "text".to_string()));
+                }
+            }
             let captured = &mut col.changes;
             let mut keys: Vec<String> = before_raw
                 .keys()
@@ -3940,13 +3973,12 @@ impl AgentRegistry {
                 .chain(after_comp.state.keys())
                 .cloned()
                 .collect();
-            // Include canonical transient snapshot keys whose falsy/empty value is omitted
-            // at both endpoints (e.g. `pending: true` set during invoke and cleared during
-            // settle), without fabricating `val -> null` for custom non-snapshot keys.
             if reconcile_reported {
                 for ev in &captured[change_start..] {
                     if ev.r#ref == entry.r#ref
-                        && matches!(ev.key.as_str(), "pending" | "error" | "disabled")
+                        && col
+                            .observed_public_keys
+                            .contains(&(entry.r#ref.clone(), ev.key.clone()))
                     {
                         keys.push(ev.key.clone());
                     }
