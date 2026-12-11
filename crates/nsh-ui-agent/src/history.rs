@@ -773,11 +773,10 @@ impl AgentHistory {
                     .enumerate()
                     .filter_map(|(idx, (ref_id, key, preserved_val, _))| {
                         // Only treat a protected key as clobbered if an inverse step actually
-                        // wrote to it; independent programmatic updates to untouched controls
-                        // are preserved.
-                        if !touched.contains_key(&(ref_id.clone(), key.clone())) {
-                            return None;
-                        }
+                        // wrote to it AND the current value still matches what undo wrote
+                        // (if a settle-time/external write superseded undo's value, it was
+                        // intentionally preserved and is NOT an undo clobber).
+                        let last_undo_val = touched.get(&(ref_id.clone(), key.clone()))?;
                         // A control legitimately unmounted or retained `offPage` by undo
                         // (e.g. closing a dialog retains its children off-page) must not
                         // trigger repair, which would auto-reveal and reopen the dialog.
@@ -786,7 +785,7 @@ impl AgentHistory {
                             return None;
                         }
                         let current = comp.state.get(key).cloned().unwrap_or(Value::Null);
-                        if &current != preserved_val {
+                        if &current == last_undo_val && &current != preserved_val {
                             Some(idx)
                         } else {
                             None

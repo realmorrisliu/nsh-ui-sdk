@@ -1851,11 +1851,14 @@ impl McpBridge {
                                         ));
                                     }
                                     if err_code == Some("not-found") {
-                                        // If this event came from the already-resolved ref and the
-                                        // control unmounted/closed right after emitting its final
-                                        // change, accept the event instead of discarding it.
+                                        // Accept an event from the already-resolved ref ONLY if
+                                        // the event itself still matches the named selector (so
+                                        // a control that emitted a matching final change and then
+                                        // unmounted succeeds, while a renamed control whose label
+                                        // no longer matches `raw_target` is rejected).
                                         if resolved_runtime_ref.as_deref()
                                             != Some(change_data.r#ref.as_str())
+                                            || !matches_change_target(&change_data, raw_target)
                                         {
                                             resolved_runtime_ref = None;
                                             continue;
