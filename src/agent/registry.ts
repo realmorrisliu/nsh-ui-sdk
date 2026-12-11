@@ -970,9 +970,9 @@ function dispatchObservedChange(change: ObservedChange) {
   const settleTarget =
     deliveringToObservers === 0 &&
     !activeBatchCollector &&
-    activeSettleCollectors.length === 1 &&
+    activeSettleCollectors.length > 0 &&
     change.source === "agent"
-      ? activeSettleCollectors[0]
+      ? activeSettleCollectors[activeSettleCollectors.length - 1]
       : undefined;
   const entry = entriesByRef.get(change.ref);
   if (entry) {
