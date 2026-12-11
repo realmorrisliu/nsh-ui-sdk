@@ -148,6 +148,8 @@ interface RegistryEntry {
   external?: ExternalAgentTarget;
   /** Monotonic write token tying settle reconciliation to the owning invocation (reclaimed on unmount). */
   lastWriteToken: number;
+  /** Per-key external/observer write tokens so an independent status event (e.g. `pending`) never blocks reconciliation of other keys (e.g. `value`). */
+  externalWriteTokenByKey?: Map<string, number>;
 }
 
 interface ResolvedRevealLink {
@@ -1000,13 +1002,19 @@ function dispatchObservedChange(change: ObservedChange) {
   const entry = entriesByRef.get(change.ref);
   if (entry) {
     if (deliveringToObservers > 0) {
-      entry.lastWriteToken = ++nextWriteToken;
+      if (!entry.externalWriteTokenByKey) {
+        entry.externalWriteTokenByKey = new Map();
+      }
+      entry.externalWriteTokenByKey.set(change.key, ++nextWriteToken);
     } else if (activeInvokeWriteToken !== undefined) {
       entry.lastWriteToken = activeInvokeWriteToken;
     } else if (settleTarget) {
       entry.lastWriteToken = settleTarget.writeToken;
     } else if (change.source !== "agent") {
-      entry.lastWriteToken = ++nextWriteToken;
+      if (!entry.externalWriteTokenByKey) {
+        entry.externalWriteTokenByKey = new Map();
+      }
+      entry.externalWriteTokenByKey.set(change.key, ++nextWriteToken);
     }
   }
   // Capture an independent snapshot into any active batch collector / shared FIFO
@@ -2048,6 +2056,9 @@ function finalizeTsxInvokeChanges(
     let entryMutated = false;
     for (const key of keys) {
       if (RESERVED_COMPONENT_FIELDS.has(key) && key !== "text") continue;
+      if ((after.entry.externalWriteTokenByKey?.get(key) ?? 0) > writeToken) {
+        continue;
+      }
       const rawPrev =
         key in before.raw
           ? before.raw[key]
@@ -2200,6 +2211,9 @@ function reconcileSettledEntryChanges(
     }
     for (const key of keys) {
       if (RESERVED_COMPONENT_FIELDS.has(key) && key !== "text") continue;
+      if ((entry.externalWriteTokenByKey?.get(key) ?? 0) > myWriteToken) {
+        continue;
+      }
       const rawPrev =
         key in beforeTarget.raw
           ? beforeTarget.raw[key]
@@ -2672,6 +2686,7 @@ interface MutationCheck {
   verifiable: boolean;
   key?: string;
   isIdempotent: boolean;
+  expectCleared?: boolean;
 }
 
 function inferStateMutation(
@@ -2714,6 +2729,7 @@ function inferStateMutation(
       verifiable: true,
       key: "value",
       isIdempotent: cur === null || cur === undefined,
+      expectCleared: true,
     };
   }
 
@@ -3856,11 +3872,18 @@ export function createAgentRegistryApi(): Agent {
                 await settleTick();
 
                 // Post-action settle & key-specific verification (with bounded async patience).
-                if (mutation.verifiable && !mutation.isIdempotent) {
+                if (
+                  mutation.verifiable &&
+                  (!mutation.isIdempotent || mutation.expectCleared)
+                ) {
                   const checkTook = (): boolean => {
                     const stillMounted = entriesById.get(entry.id) === entry;
                     if (!stillMounted) return true;
                     const afterState = readRawState(entry);
+                    if (mutation.expectCleared) {
+                      const v = afterState.value;
+                      return v === null || v === undefined;
+                    }
                     const mutationKeyChanged = mutation.key
                       ? !sameSlotState(
                           beforeState[mutation.key],

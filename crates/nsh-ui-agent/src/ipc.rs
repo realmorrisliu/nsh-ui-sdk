@@ -1710,16 +1710,35 @@ impl<W: Write + Send + 'static> IpcSession<W> {
 
     /// Flushes all previously queued observe frames through the event-writer thread before
     /// returning so an `unobserve` acknowledgement acts as a FIFO drain barrier.
-    fn flush_event_writer_barrier(&self) {
+    /// Returns `true` ONLY when the writer confirmed all prior frames were flushed.
+    fn flush_event_writer_barrier(&self) -> bool {
         if self.writer_broken.load(Ordering::SeqCst) {
-            return;
+            return false;
         }
-        if let Some(tx) = &self.event_tx {
-            let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
-            if tx.try_send(EventWriterItem::Barrier(ack_tx)).is_ok() {
-                let _ = ack_rx.recv_timeout(Duration::from_millis(50));
+        let Some(tx) = &self.event_tx else {
+            return true;
+        };
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+        let mut pending = EventWriterItem::Barrier(ack_tx);
+        loop {
+            match tx.try_send(pending) {
+                Ok(()) => break,
+                Err(TrySendError::Full(item)) => {
+                    if self.writer_broken.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                        return false;
+                    }
+                    pending = item;
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
             }
         }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return ack_rx.try_recv().is_ok();
+        }
+        ack_rx.recv_timeout(rem).is_ok()
     }
 
     /// Removes any `observe` subscriptions that overflowed the bounded event buffer
@@ -1876,8 +1895,16 @@ impl<W: Write + Send + 'static> IpcSession<W> {
                         drop(removed.guard);
                         // Drain queued event frames on the writer thread BEFORE writing the
                         // `unobserve` reply so clients can rely on `unobserve` as a barrier.
-                        self.flush_event_writer_barrier();
-                        IpcResponse::ok(req.id.clone(), json!({ "unsubscribed": true }))
+                        // Report `"drained": false` if the writer could not flush within budget.
+                        let drained = self.flush_event_writer_barrier();
+                        if drained {
+                            IpcResponse::ok(req.id.clone(), json!({ "unsubscribed": true }))
+                        } else {
+                            IpcResponse::ok(
+                                req.id.clone(),
+                                json!({ "unsubscribed": true, "drained": false }),
+                            )
+                        }
                     } else {
                         IpcResponse::err(
                             req.id.clone(),

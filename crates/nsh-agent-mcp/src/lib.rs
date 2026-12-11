@@ -1407,15 +1407,26 @@ impl McpBridge {
 
         // Only send `unobserve` if time remains inside the deadline; otherwise dropping
         // the dedicated `wait_client` closes the socket and triggers server cleanup immediately.
-        let unobserve_within_budget = |client: &mut IpcClient, req_id: IpcId, deadline: Instant| {
-            if let Some(rem) = remaining_budget(deadline) {
+        let unobserve_within_budget =
+            |client: &mut IpcClient, req_id: IpcId, deadline: Instant| -> bool {
+                let Some(rem) = remaining_budget(deadline) else {
+                    return false;
+                };
                 let cleanup_deadline = Instant::now() + rem.min(Duration::from_millis(200));
-                let _ = client.send_until(
+                match client.send_until(
                     &IpcRequest::new(req_id, "unobserve", json!({ "subscriptionId": sub_id })),
                     cleanup_deadline,
-                );
-            }
-        };
+                ) {
+                    Ok(resp) if resp.ok => {
+                        resp.result
+                            .as_ref()
+                            .and_then(|v| v.get("drained"))
+                            .and_then(Value::as_bool)
+                            != Some(false)
+                    }
+                    _ => false,
+                }
+            };
 
         // For named selectors, pass the original selector to `expect` so remounted controls
         // under a new ephemeral ref are resolved automatically on every check.
@@ -1530,7 +1541,9 @@ impl McpBridge {
                         verified_named_refs.insert(c.clone());
                     }
                     let unsub_id = next_req_id();
-                    unobserve_within_budget(&mut wait_client, unsub_id, deadline);
+                    if !unobserve_within_budget(&mut wait_client, unsub_id, deadline) {
+                        changes_truncated = true;
+                    }
                     // For named waits where the target is absent (`canon == None`, e.g.
                     // `expect: { visible: false }`), pass `None` so buffered events are
                     // filtered by emit-time selector metadata rather than a stale cached ref.
@@ -1551,6 +1564,7 @@ impl McpBridge {
                         &mut changes_truncated,
                     )?;
                     if changes.is_empty()
+                        && !changes_truncated
                         && let Some(obj) = payload.as_object_mut()
                     {
                         obj.insert("alreadySatisfied".to_string(), json!(true));
@@ -1623,7 +1637,9 @@ impl McpBridge {
                             verified_named_refs.insert(c.clone());
                         }
                         let unsub_id = next_req_id();
-                        unobserve_within_budget(&mut wait_client, unsub_id, deadline);
+                        if !unobserve_within_budget(&mut wait_client, unsub_id, deadline) {
+                            changes_truncated = true;
+                        }
                         let payload_canon = if target_is_literal_ref {
                             canon.as_deref().or(resolved_runtime_ref.as_deref())
                         } else {
@@ -1683,7 +1699,9 @@ impl McpBridge {
                             verified_named_refs.insert(c.clone());
                         }
                         let unsub_id = next_req_id();
-                        unobserve_within_budget(&mut wait_client, unsub_id, deadline);
+                        if !unobserve_within_budget(&mut wait_client, unsub_id, deadline) {
+                            changes_truncated = true;
+                        }
                         let payload_canon = if target_is_literal_ref {
                             canon.as_deref().or(resolved_runtime_ref.as_deref())
                         } else {
@@ -1790,11 +1808,13 @@ impl McpBridge {
                                         }
                                         if is_ok {
                                             let unsub_id = next_req_id();
-                                            unobserve_within_budget(
+                                            if !unobserve_within_budget(
                                                 &mut wait_client,
                                                 unsub_id,
                                                 deadline,
-                                            );
+                                            ) {
+                                                changes_truncated = true;
+                                            }
                                             let payload_canon = if target_is_literal_ref {
                                                 new_canon
                                                     .as_deref()
@@ -1917,7 +1937,9 @@ impl McpBridge {
                                     }),
                                 };
                                 let unsub_id = next_req_id();
-                                unobserve_within_budget(&mut wait_client, unsub_id, deadline);
+                                if !unobserve_within_budget(&mut wait_client, unsub_id, deadline) {
+                                    changes_truncated = true;
+                                }
                                 let payload_canon = if target_is_literal_ref {
                                     canon_ref.as_deref().or(resolved_runtime_ref.as_deref())
                                 } else {
@@ -2142,7 +2164,9 @@ impl McpBridge {
                             change_data.clone(),
                         );
                         let unsub_id = next_req_id();
-                        unobserve_within_budget(&mut wait_client, unsub_id, deadline);
+                        if !unobserve_within_budget(&mut wait_client, unsub_id, deadline) {
+                            changes_truncated = true;
+                        }
                         return build_wait_payload(
                             &mut wait_client,
                             true,
