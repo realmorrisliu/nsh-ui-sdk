@@ -817,6 +817,11 @@ struct RegistryInner {
     host_approvals: HashMap<String, PendingApprovalInfo>,
     next_secret_unmount_id: u64,
     secret_unmount_listeners: Vec<(u64, SecretUnmountHook)>,
+    /// Count of active `act_batch` executions across all threads; while > 0, secret
+    /// unmounts from ANY thread are recorded in `active_batch_unmounted_secret_refs`
+    /// and cleared automatically once the last active batch completes.
+    active_batch_count: usize,
+    active_batch_unmounted_secret_refs: HashSet<String>,
 }
 
 impl RegistryInner {
@@ -855,6 +860,8 @@ impl RegistryInner {
             host_approvals: HashMap::new(),
             next_secret_unmount_id: 1,
             secret_unmount_listeners: Vec::new(),
+            active_batch_count: 0,
+            active_batch_unmounted_secret_refs: HashSet::new(),
         }
     }
 
@@ -1469,7 +1476,7 @@ impl AgentRegistry {
     }
 
     fn unregister_entry(&self, token: u64, id: &str, ref_id: &str) {
-        let (entry, live_snapshot, off_page_snapshot, secret_unmount_listeners) = {
+        let (entry, live_snapshot, off_page_snapshot, secret_unmount_listeners, any_active_batch) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(existing) = inner.entries_by_ref.get(ref_id) else {
                 return;
@@ -1498,11 +1505,13 @@ impl AgentRegistry {
                 .iter()
                 .map(|(_, cb)| Arc::clone(cb))
                 .collect();
+            let any_active_batch = inner.active_batch_count > 0;
             (
                 entry,
                 live_snapshot,
                 off_page_snapshot,
                 secret_unmount_listeners,
+                any_active_batch,
             )
         };
 
@@ -1518,7 +1527,7 @@ impl AgentRegistry {
         let has_secret_listeners = !secret_unmount_listeners.is_empty();
         let was_secret = entry.secret
             || entry.scope.secret.unwrap_or(false)
-            || ((in_active_batch || has_secret_listeners)
+            || ((in_active_batch || any_active_batch || has_secret_listeners)
                 && !std::thread::panicking()
                 && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let raw = read_raw_state(&entry);
@@ -1528,6 +1537,14 @@ impl AgentRegistry {
         if was_secret {
             for cb in &secret_unmount_listeners {
                 cb(&entry.r#ref);
+            }
+            if any_active_batch {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.active_batch_count > 0 {
+                    inner
+                        .active_batch_unmounted_secret_refs
+                        .insert(entry.r#ref.clone());
+                }
             }
             if in_active_batch {
                 ACTIVE_BATCH_CHANGES.with(|slot| {
@@ -2256,11 +2273,17 @@ impl AgentRegistry {
         };
 
         struct BatchCollectorGuard {
+            registry: AgentRegistry,
             prev: Option<ActiveBatchCollector>,
             finished: bool,
         }
         impl BatchCollectorGuard {
-            fn enter(registry_id: u64, track_sync_cascades: bool) -> Self {
+            fn enter(registry: AgentRegistry, track_sync_cascades: bool) -> Self {
+                let registry_id = registry.instance_id();
+                {
+                    let mut inner = registry.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.active_batch_count += 1;
+                }
                 let prev = ACTIVE_BATCH_CHANGES.with(|slot| {
                     slot.borrow_mut().replace(ActiveBatchCollector {
                         registry_id,
@@ -2272,8 +2295,20 @@ impl AgentRegistry {
                     })
                 });
                 Self {
+                    registry,
                     prev,
                     finished: false,
+                }
+            }
+            fn release_registry_batch(&self) {
+                let mut inner = self
+                    .registry
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                inner.active_batch_count = inner.active_batch_count.saturating_sub(1);
+                if inner.active_batch_count == 0 {
+                    inner.active_batch_unmounted_secret_refs.clear();
                 }
             }
             fn finish(mut self) -> (Vec<ObservedChange>, HashMap<(String, String), Value>) {
@@ -2292,6 +2327,7 @@ impl AgentRegistry {
                     *guard = prev;
                     cur
                 });
+                self.release_registry_batch();
                 taken
                     .map(|col| (col.changes, col.sync_touched))
                     .unwrap_or_default()
@@ -2314,10 +2350,11 @@ impl AgentRegistry {
                     }
                     *guard = prev;
                 });
+                self.release_registry_batch();
             }
         }
 
-        let collector = BatchCollectorGuard::enter(self.instance_id(), track_sync_cascades);
+        let collector = BatchCollectorGuard::enter(self.clone(), track_sync_cascades);
         let mut results = Vec::with_capacity(steps.len());
         let mut stopped_at = None;
 
@@ -3302,6 +3339,31 @@ impl AgentRegistry {
                     let _cap = CaptureScopeGuard::enter(self.instance_id());
                     let out = with_source(exec_source, || handler.invoke(&ctx, &resolved.args));
                     self.scrub_captured_secret_events(&rev_secret_refs_before, reveal_change_start);
+                    if !matches!(out, ActionOutcome::Ok) {
+                        let rev_still_mounted = {
+                            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            inner
+                                .entries_by_id
+                                .get(&revealer.id)
+                                .is_some_and(|e| e.token == revealer.token)
+                        };
+                        if rev_still_mounted && !is_hidden(&revealer) {
+                            let rev_was_secret = is_secret(&revealer, &rev_before_state);
+                            let rev_after_raw = read_raw_state(&revealer);
+                            let rev_secret = rev_was_secret || is_secret(&revealer, &rev_after_raw);
+                            let rev_after_comp = serialize_entry(&revealer);
+                            self.append_diff_into_batch(
+                                &revealer,
+                                &rev_before_state,
+                                &rev_before_comp,
+                                &rev_after_raw,
+                                &rev_after_comp,
+                                rev_secret,
+                                reveal_change_start,
+                                exec_source,
+                            );
+                        }
+                    }
                     out
                 };
                 if !matches!(outcome, ActionOutcome::Ok) {
@@ -3412,11 +3474,15 @@ impl AgentRegistry {
         if !has_captured {
             return;
         }
-        let live_entries = {
+        let (live_entries, registry_unmounted_secrets) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.snapshot_live_entries()
+            (
+                inner.snapshot_live_entries(),
+                inner.active_batch_unmounted_secret_refs.clone(),
+            )
         };
         let mut secret_refs = secret_refs_before.clone();
+        secret_refs.extend(registry_unmounted_secrets);
         // Check secrecy across live entries (regardless of visibility) and any newly
         // masked controls that unmounted during this batch.
         for e in live_entries {

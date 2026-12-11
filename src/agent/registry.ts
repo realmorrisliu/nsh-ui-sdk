@@ -2366,6 +2366,9 @@ export function createAgentRegistryApi(): Agent {
       args: authArgs,
       confirm: targetConfirm,
     };
+    // Immutable serialized snapshot of the exact approved arguments so caller mutations
+    // to nested objects during async `allow` or `expandRevealChain` are caught post-reveal.
+    const approvedArgsJson = JSON.stringify(authArgs);
 
     const effectiveTwoPhase = options.twoPhaseConfirm ?? twoPhaseConfirm;
     const effectiveTtl = options.confirmTokenTtlMs ?? confirmTokenTtlMs;
@@ -2725,7 +2728,7 @@ export function createAgentRegistryApi(): Agent {
       approvalBound &&
       (entry.ref !== authReq.ref ||
         resolved.action !== authReq.action ||
-        JSON.stringify(finalArgs) !== JSON.stringify(authReq.args ?? []) ||
+        JSON.stringify(finalArgs) !== approvedArgsJson ||
         entry.scope.confirm !== authReq.confirm)
     ) {
       return {
