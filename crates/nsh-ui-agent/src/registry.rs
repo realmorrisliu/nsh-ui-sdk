@@ -3628,15 +3628,33 @@ impl AgentRegistry {
             keys.sort();
             keys.dedup();
             for key in keys {
-                if is_reserved_component_field(key) {
+                if is_reserved_component_field(key) && key != "text" {
                     continue;
                 }
                 let raw_prev = before_raw.get(key).cloned().unwrap_or(Value::Null);
                 let raw_next = after_raw.get(key).cloned().unwrap_or(Value::Null);
-                let ser_prev = before_comp.state.get(key).cloned().unwrap_or(Value::Null);
-                let ser_next = after_comp.state.get(key).cloned().unwrap_or(Value::Null);
+                let (ser_prev, ser_next) = if key == "text" {
+                    let prev_text = before_comp
+                        .text
+                        .as_ref()
+                        .map(|t| serde_json::to_value(t).unwrap_or(Value::Null))
+                        .unwrap_or_else(|| raw_prev.clone());
+                    let next_text = after_comp
+                        .text
+                        .as_ref()
+                        .map(|t| serde_json::to_value(t).unwrap_or(Value::Null))
+                        .unwrap_or_else(|| raw_next.clone());
+                    (prev_text, next_text)
+                } else {
+                    (
+                        before_comp.state.get(key).cloned().unwrap_or(Value::Null),
+                        after_comp.state.get(key).cloned().unwrap_or(Value::Null),
+                    )
+                };
                 let next_val = if secret_event {
                     Value::String(REDACTED.to_string())
+                } else if key == "text" {
+                    ser_next.clone()
                 } else {
                     after_comp
                         .state
@@ -3685,6 +3703,8 @@ impl AgentRegistry {
                     }
                     let prev_val = if secret_event {
                         Value::String(REDACTED.to_string())
+                    } else if key == "text" {
+                        ser_prev
                     } else {
                         before_comp.state.get(key).cloned().unwrap_or(raw_prev)
                     };

@@ -1194,44 +1194,6 @@ impl McpBridge {
         } else {
             target_ref.clone()
         };
-        // Check immediately after subscribing to close subscribe-before-event races.
-        if let (Some(r), Some(exp)) = (expect_selector.as_deref(), expected.as_ref()) {
-            let id = next_req_id();
-            match check_expect(&mut wait_client, id, r, exp, deadline) {
-                Ok(Some((true, _))) => {
-                    let unsub_id = next_req_id();
-                    unobserve_within_budget(&mut wait_client, unsub_id, deadline);
-                    let mut obj = serde_json::Map::new();
-                    obj.insert("matched".to_string(), json!(true));
-                    obj.insert("alreadySatisfied".to_string(), json!(true));
-                    obj.insert("changes".to_string(), json!([]));
-                    if wait_client.take_dropped_events_flag() {
-                        obj.insert("changesTruncated".to_string(), json!(true));
-                    }
-                    return Ok(Value::Object(obj));
-                }
-                Ok(None) => {
-                    let mut obj = serde_json::Map::new();
-                    obj.insert("matched".to_string(), json!(false));
-                    obj.insert("timedOut".to_string(), json!(true));
-                    obj.insert("changes".to_string(), json!([]));
-                    if wait_client.take_dropped_events_flag() {
-                        obj.insert("changesTruncated".to_string(), json!(true));
-                    }
-                    return Ok(Value::Object(obj));
-                }
-                Ok(Some((false, Some(canon)))) if !target_is_literal_ref => {
-                    resolved_runtime_ref = Some(canon);
-                }
-                Ok(Some((false, _))) => {}
-                Err(err) => {
-                    let unsub_id = next_req_id();
-                    unobserve_within_budget(&mut wait_client, unsub_id, deadline);
-                    return Err(err);
-                }
-            }
-        }
-
         let mut changes = Vec::new();
         let mut changes_bytes: usize = 0;
         let mut changes_truncated = false;
@@ -1253,7 +1215,6 @@ impl McpBridge {
                                        list: &mut Vec<nsh_ui_agent::ObservedChange>,
                                        bytes: &mut usize,
                                        truncated: &mut bool| {
-            let mut last_matched: Option<nsh_ui_agent::ObservedChange> = None;
             for ev in client.drain_buffered_events() {
                 if ev.subscription_id != sub_id {
                     continue;
@@ -1266,11 +1227,9 @@ impl McpBridge {
                     }
                 };
                 if matches {
-                    last_matched = Some(ev.data.clone());
                     push_wait_change(list, bytes, truncated, ev.data);
                 }
             }
-            last_matched
         };
         let build_wait_payload = |client: &mut IpcClient,
                                   matched: bool,
@@ -1280,9 +1239,18 @@ impl McpBridge {
                                   list: &mut Vec<nsh_ui_agent::ObservedChange>,
                                   bytes: &mut usize,
                                   truncated: &mut bool| {
-            let drained_last = drain_buffered_matching(client, canon_ref, list, bytes, truncated);
+            drain_buffered_matching(client, canon_ref, list, bytes, truncated);
             if matched && change.is_none() {
-                change = drained_last;
+                change = list.last().cloned();
+            }
+            if let Some(ch) = change.as_ref() {
+                let ch_len = serde_json::to_vec(ch)
+                    .map(|v| v.len())
+                    .unwrap_or(usize::MAX);
+                if ch_len > MAX_WAIT_CHANGES_BYTES {
+                    change = None;
+                    *truncated = true;
+                }
             }
             let final_truncated = *truncated || client.take_dropped_events_flag();
             let mut obj = serde_json::Map::new();
@@ -1299,6 +1267,54 @@ impl McpBridge {
             }
             Value::Object(obj)
         };
+
+        // Check immediately after subscribing to close subscribe-before-event races.
+        if let (Some(r), Some(exp)) = (expect_selector.as_deref(), expected.as_ref()) {
+            let id = next_req_id();
+            match check_expect(&mut wait_client, id, r, exp, deadline) {
+                Ok(Some((true, canon))) => {
+                    let unsub_id = next_req_id();
+                    unobserve_within_budget(&mut wait_client, unsub_id, deadline);
+                    let mut payload = build_wait_payload(
+                        &mut wait_client,
+                        true,
+                        false,
+                        None,
+                        canon.as_deref().or(resolved_runtime_ref.as_deref()),
+                        &mut changes,
+                        &mut changes_bytes,
+                        &mut changes_truncated,
+                    );
+                    if changes.is_empty()
+                        && let Some(obj) = payload.as_object_mut()
+                    {
+                        obj.insert("alreadySatisfied".to_string(), json!(true));
+                    }
+                    return Ok(payload);
+                }
+                Ok(None) => {
+                    return Ok(build_wait_payload(
+                        &mut wait_client,
+                        false,
+                        true,
+                        None,
+                        resolved_runtime_ref.as_deref(),
+                        &mut changes,
+                        &mut changes_bytes,
+                        &mut changes_truncated,
+                    ));
+                }
+                Ok(Some((false, Some(canon)))) if !target_is_literal_ref => {
+                    resolved_runtime_ref = Some(canon);
+                }
+                Ok(Some((false, _))) => {}
+                Err(err) => {
+                    let unsub_id = next_req_id();
+                    unobserve_within_budget(&mut wait_client, unsub_id, deadline);
+                    return Err(err);
+                }
+            }
+        }
         const PREDICATE_RESERVE: Duration = Duration::from_millis(25);
         const PREDICATE_POLL_INTERVAL: Duration = Duration::from_millis(50);
         let mut next_predicate_poll = Instant::now() + PREDICATE_POLL_INTERVAL;

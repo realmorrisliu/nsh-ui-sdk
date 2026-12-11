@@ -1846,24 +1846,10 @@ function finalizeTsxInvokeChanges(
         }
       }
       if (lastReported) {
-        if (deepSameValue(lastReported.value, nextVal)) continue;
-        entryMutated = true;
-        batchChanges.push({
-          ref,
-          component: after.comp.component,
-          id: after.entry.id,
-          ...(after.comp.label ? { label: after.comp.label } : {}),
-          ...(after.comp.section ? { section: after.comp.section } : {}),
-          key,
-          value: nextVal,
-          previous: secretEvent
-            ? REDACTED
-            : lastReported.value === undefined
-              ? null
-              : lastReported.value,
-          reason: "agent-action",
-          source: "agent",
-        });
+        // Defer reconciliation of explicitly emitted keys until after `settleTick()` so
+        // controlled primitives applying updates in a microtask don't emit a bogus
+        // pre-settle reversal (`false -> true -> false -> true`).
+        continue;
       } else {
         const rawChangedForSecret =
           secretEvent && !deepSameValue(rawPrev ?? null, rawNext ?? null);

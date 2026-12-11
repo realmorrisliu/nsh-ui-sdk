@@ -662,7 +662,13 @@ fn infer_app_from_filename(path: &Path) -> Option<String> {
         && !suffix.is_empty()
         && suffix.bytes().all(|b| b.is_ascii_digit())
     {
+        if prefix.eq_ignore_ascii_case("nsh-agent") {
+            return None;
+        }
         return Some(prefix.to_string());
+    }
+    if stem.eq_ignore_ascii_case("nsh-agent") {
+        return None;
     }
     Some(stem.to_string())
 }
