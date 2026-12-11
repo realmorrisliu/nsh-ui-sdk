@@ -1683,7 +1683,14 @@ function snapshotJsonNativeValue(
     for (const key of Object.keys(rec)) {
       const child = snapshotJsonNativeValue(rec[key], seen);
       if (!child.ok) return { ok: false };
-      out[key] = child.value;
+      // Define as an own data property so own keys named `"__proto__"` are copied
+      // verbatim rather than invoking `Object.prototype.__proto__`'s setter.
+      Object.defineProperty(out, key, {
+        value: child.value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return { ok: true, value: out };
   } finally {
@@ -2870,6 +2877,7 @@ function tokenErrorDetail(reason: ConfirmTokenError): string {
 interface HostApprovalRecord {
   info: PendingApprovalInfo;
   argsJson: string;
+  originalArgsJson: string;
 }
 
 // Shared across all `createAgent()` handles because they share the same target registry
@@ -2880,9 +2888,11 @@ const sharedHostApprovals = new Map<string, HostApprovalRecord>();
 function deepCloneActionRequest(req: AgentActionRequest): {
   cloned: AgentActionRequest;
   argsJson: string;
+  originalArgsJson: string;
 } {
   const argsJson = canonicalJsonStringify(req.args ?? []);
-  const clonedArgs = JSON.parse(argsJson) as unknown[];
+  const originalArgsJson = JSON.stringify(req.args ?? []);
+  const clonedArgs = JSON.parse(originalArgsJson) as unknown[];
   return {
     cloned: {
       ref: req.ref,
@@ -2894,6 +2904,7 @@ function deepCloneActionRequest(req: AgentActionRequest): {
       ...(req.confirm !== undefined ? { confirm: req.confirm } : {}),
     },
     argsJson,
+    originalArgsJson,
   };
 }
 
@@ -3186,9 +3197,10 @@ export function createAgentRegistryApi(): Agent {
           }
           sharedHostApprovals.delete(step.approvalId);
           approvalBound = true;
-          approvedValidatedArgs = JSON.parse(
-            approvedOriginalArgsJson!
-          ) as unknown[];
+          // Execute with the exact original-order argument snapshot stored when the
+          // host approved the request (never letting a retry's property order diverge
+          // from what the host approval hook reviewed).
+          approvedValidatedArgs = JSON.parse(rec.originalArgsJson) as unknown[];
         } else {
           const MAX_PENDING_HOST_APPROVALS = 64;
           const MAX_APPROVAL_ARGS_BYTES = 64 * 1024;
@@ -3254,7 +3266,8 @@ export function createAgentRegistryApi(): Agent {
             };
           }
           const ttlSecs = Math.max(1, Math.ceil(effectiveTtl / 1000));
-          const { cloned, argsJson } = deepCloneActionRequest(authSnapshotReq);
+          const { cloned, argsJson, originalArgsJson } =
+            deepCloneActionRequest(authSnapshotReq);
           sharedHostApprovals.set(approvalId, {
             info: {
               id: approvalId,
@@ -3263,6 +3276,7 @@ export function createAgentRegistryApi(): Agent {
               status: "pending",
             },
             argsJson,
+            originalArgsJson,
           });
           effectiveHostHook?.(approvalId, deepCloneActionRequest(cloned).cloned);
           return {

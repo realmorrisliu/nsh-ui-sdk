@@ -1638,12 +1638,18 @@ impl McpBridge {
                         match wait_client.read_event_until(Instant::now() + poll_slice) {
                             Ok(ev) if ev.subscription_id == sub_id => {
                                 let matches_tail = match (
+                                    target_is_literal_ref,
                                     resolved_runtime_ref.as_deref(),
                                     target_ref.as_deref(),
                                 ) {
-                                    (Some(canon_ref), _) => ev.data.r#ref == canon_ref,
-                                    (None, None) => true,
-                                    (None, Some(raw_target)) => {
+                                    (true, Some(canon_ref), _) => ev.data.r#ref == canon_ref,
+                                    (false, Some(canon_ref), Some(raw_target)) => {
+                                        ev.data.r#ref == canon_ref
+                                            || matches_change_target(&ev.data, raw_target)
+                                    }
+                                    (_, Some(canon_ref), None) => ev.data.r#ref == canon_ref,
+                                    (_, None, None) => true,
+                                    (_, None, Some(raw_target)) => {
                                         !target_is_literal_ref
                                             && matches_change_target(&ev.data, raw_target)
                                     }
