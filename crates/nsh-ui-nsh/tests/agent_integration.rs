@@ -1439,7 +1439,13 @@ fn base_extended_primitives_cover_form_and_disclosure_controls() {
             let challenge = reg_phase2.act_batch(
                 &[AgentStep::new("test.menu.item.delete", "click")],
                 ActOptions {
-                    allow_decision: Some(&|_| AllowDecision::RequireConfirmation),
+                    allow_decision: Some(&|req| {
+                        if req.confirm.is_some() {
+                            AllowDecision::RequireConfirmation
+                        } else {
+                            AllowDecision::Allow
+                        }
+                    }),
                     ..Default::default()
                 },
             );
@@ -1453,7 +1459,13 @@ fn base_extended_primitives_cover_form_and_disclosure_controls() {
             let confirmed = reg_phase2.act_batch(
                 &[AgentStep::new("test.menu.item.delete", "click").with_confirm_token(token)],
                 ActOptions {
-                    allow_decision: Some(&|_| AllowDecision::RequireConfirmation),
+                    allow_decision: Some(&|req| {
+                        if req.confirm.is_some() {
+                            AllowDecision::RequireConfirmation
+                        } else {
+                            AllowDecision::Allow
+                        }
+                    }),
                     ..Default::default()
                 },
             );

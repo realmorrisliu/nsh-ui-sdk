@@ -498,8 +498,7 @@ impl AgentHistory {
                 newly_clobbered_keys.insert(k_pair.clone());
             }
             for k_pair in &newly_clobbered_keys {
-                if !touched_by_undo_steps.contains_key(k_pair)
-                    && let Some(comp_before) = pre_step_by_ref.get(k_pair.0.as_str())
+                if let Some(comp_before) = pre_step_by_ref.get(k_pair.0.as_str())
                     && let Some(slot) = protected_conflicts
                         .iter_mut()
                         .find(|(r, k, _, _)| r == &k_pair.0 && k == &k_pair.1)
@@ -509,7 +508,11 @@ impl AgentHistory {
                         .get(&k_pair.1)
                         .cloned()
                         .unwrap_or(Value::Null);
-                    if live_before != slot.2 {
+                    let changed_externally = match touched_by_undo_steps.get(k_pair) {
+                        None => live_before != slot.2,
+                        Some(last_undo_val) => live_before != *last_undo_val,
+                    };
+                    if changed_externally {
                         slot.2 = live_before.clone();
                         slot.3 = resolve_inverse_step(
                             &self.registry,
@@ -813,8 +816,7 @@ impl AgentHistory {
                         repair_cascades.insert(k_pair.clone());
                     }
                     for k_pair in &repair_cascades {
-                        if !touched_by_undo_steps.contains_key(k_pair)
-                            && let Some(comp_before) = pre_repair_by_ref.get(k_pair.0.as_str())
+                        if let Some(comp_before) = pre_repair_by_ref.get(k_pair.0.as_str())
                             && let Some(slot) = protected_conflicts
                                 .iter_mut()
                                 .find(|(r, k, _, _)| r == &k_pair.0 && k == &k_pair.1)
@@ -824,7 +826,11 @@ impl AgentHistory {
                                 .get(&k_pair.1)
                                 .cloned()
                                 .unwrap_or(Value::Null);
-                            if live_before != slot.2 {
+                            let changed_externally = match touched_by_undo_steps.get(k_pair) {
+                                None => live_before != slot.2,
+                                Some(last_undo_val) => live_before != *last_undo_val,
+                            };
+                            if changed_externally {
                                 slot.2 = live_before.clone();
                                 slot.3 = resolve_inverse_step(
                                     &self.registry,

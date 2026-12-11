@@ -1677,7 +1677,13 @@ fn host_approval_rejects_post_reveal_live_action_drift_and_per_step_auto_observe
         }
     });
 
-    let decider = |_: &nsh_ui_agent::AgentActionRequest| AllowDecision::RequireHostApproval;
+    let decider = |req: &nsh_ui_agent::AgentActionRequest| {
+        if req.component == "switch" {
+            AllowDecision::RequireHostApproval
+        } else {
+            AllowDecision::Allow
+        }
+    };
     let step = AgentStep::new("sec.lock", "toggle");
     let r1 = registry.act_batch(
         std::slice::from_ref(&step),

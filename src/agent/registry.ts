@@ -1785,7 +1785,6 @@ function reconcileSettledEntryChanges(
 async function expandRevealChain(
   chain: readonly ResolvedRevealLink[],
   options: AgentActOptions,
-  targetExplicitlyApproved: boolean,
   batchChanges?: ObservedChange[]
 ): Promise<boolean> {
   for (const link of chain) {
@@ -1802,7 +1801,7 @@ async function expandRevealChain(
       link.action ?? (typeof link.value === "boolean" ? "setOpen" : "setValue");
     const available = listActions(revealer);
     const currentState = readRawState(revealer);
-    const resolved = resolveActionSynonym(
+    let resolved = resolveActionSynonym(
       revealAction,
       [link.value],
       available,
@@ -1824,15 +1823,15 @@ async function expandRevealChain(
       sameValue(currentState[stateKey], resolved.args[0]);
 
     if (!alreadyRevealed) {
-      // Enforce confirm & host authorization policy on automatic reveal mutations:
+      // Authorize EVERY automatic reveal mutation independently:
       // - Confirm-gated revealers NEVER auto-expand silently.
-      // - When the off-page target was allowed without explicit approval/confirmation,
-      //   refuse automatic expansion if policy denies or requires confirmation/host approval.
+      // - Any host `allow` policy MUST explicitly allow the revealer's own action
+      //   (child credentials never bypass revealer policy).
       const revConfirm = revealer.scope.confirm;
       if (revConfirm) {
         return false;
       }
-      if (!targetExplicitlyApproved && options.allow) {
+      if (options.allow) {
         const revReq: AgentActionRequest = {
           ref: revealer.ref,
           component: revealer.component,
@@ -1846,6 +1845,28 @@ async function expandRevealChain(
         if (decision !== true) {
           return false;
         }
+        // Revalidate the revealer after awaiting async `allow` so an unmounted,
+        // hidden, disabled, or confirm-gated revealer is never invoked post-await.
+        if (
+          entriesById.get(revealer.id) !== revealer ||
+          isHidden(revealer) ||
+          isDisabled(revealer) ||
+          revealer.scope.confirm
+        ) {
+          return false;
+        }
+        const freshActions = listActions(revealer);
+        const freshState = readRawState(revealer);
+        const freshResolved = resolveActionSynonym(
+          revealAction,
+          [link.value],
+          freshActions,
+          freshState
+        );
+        if (!freshResolved) {
+          return false;
+        }
+        resolved = freshResolved;
       }
       let ok = true;
       const revealWriteToken = ++nextWriteToken;
@@ -1858,18 +1879,19 @@ async function expandRevealChain(
       const prevToken = activeInvokeWriteToken;
       activeInvokeWriteToken = revealWriteToken;
       revealer.lastWriteToken = revealWriteToken;
+      const finalResolved = resolved;
       try {
         withSource("agent", () => {
           try {
             if (revealer.external) {
-              const fn = revealer.external.actions[resolved.action];
-              if (fn(...resolved.args) === false) ok = false;
+              const fn = revealer.external.actions[finalResolved.action];
+              if (fn(...finalResolved.args) === false) ok = false;
             } else if (revealer.instance) {
               const api = revealer.instance.api as Record<
                 string,
                 (...a: any[]) => unknown
               >;
-              if (api[resolved.action](...resolved.args) === false) ok = false;
+              if (api[finalResolved.action](...finalResolved.args) === false) ok = false;
             }
           } catch {
             ok = false;
@@ -2580,14 +2602,10 @@ export function createAgentRegistryApi(): Agent {
     }
 
     // If target was offPage, expand its revealer chain outermost -> innermost.
-    const targetExplicitlyApproved = Boolean(
-      step.confirmToken || step.approvalId
-    );
     if (!liveEntry && offPageEntry) {
       const expanded = await expandRevealChain(
         offPageEntry.revealChain,
         options,
-        targetExplicitlyApproved,
         batchChanges
       );
       if (!expanded) {
@@ -2821,8 +2839,13 @@ export function createAgentRegistryApi(): Agent {
       }
 
       // Reconcile ONLY the target control's settled state if no overlapping invocation
-      // or external/pointer write modified this control during our async settle window.
-      if (ok && batchChanges && beforeVisibleStates) {
+      // or external/pointer write modified this control during our async settle window
+      // (including `did-not-take` so validation errors set during settle appear in `changes`).
+      if (
+        (ok || error === "did-not-take") &&
+        batchChanges &&
+        beforeVisibleStates
+      ) {
         reconcileSettledEntryChanges(
           entry,
           beforeVisibleStates,

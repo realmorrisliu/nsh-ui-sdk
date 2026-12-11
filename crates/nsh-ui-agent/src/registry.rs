@@ -2752,11 +2752,10 @@ impl AgentRegistry {
         }
 
         // Stage 6: Auto-expand offPage revealer chain outermost -> innermost.
-        let target_explicitly_approved = step.confirm_token.is_some() || step.approval_id.is_some();
         if live_entry.is_none()
             && let Some(off) = &off_page_entry
         {
-            if !self.expand_reveal_chain(&off.reveal_chain, options, target_explicitly_approved) {
+            if !self.expand_reveal_chain(&off.reveal_chain, options) {
                 return AgentStepResult::failure(
                     &off.r#ref,
                     &step.action,
@@ -3007,9 +3006,12 @@ impl AgentRegistry {
 
         // Stage 8: Settle, verify & auto-observe.
         if ok {
+            // Preserve the causal source of settle callbacks (do not override `ACTIVE_SOURCE`
+            // with `exec_source`, so independent settle updates emitted via `emit_change_auto`
+            // keep their own source and are never misrecorded by `AgentHistory` as agent edits).
             if exec_source == ChangeSource::Agent {
                 let _settle_cap = CaptureScopeGuard::enter_settle(self.instance_id(), exec_source);
-                with_source(exec_source, || self.run_settle(options));
+                self.run_settle(options);
             } else {
                 self.run_settle(options);
             }
@@ -3126,12 +3128,7 @@ impl AgentRegistry {
         }
     }
 
-    fn expand_reveal_chain(
-        &self,
-        chain: &[ResolvedRevealLink],
-        options: &ActOptions<'_>,
-        target_explicitly_approved: bool,
-    ) -> bool {
+    fn expand_reveal_chain(&self, chain: &[ResolvedRevealLink], options: &ActOptions<'_>) -> bool {
         for link in chain {
             let live_entries = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -3181,33 +3178,31 @@ impl AgentRegistry {
             });
 
             if !already_revealed {
-                // Enforce confirm & host authorization policy on automatic reveal mutations:
+                // Authorize EVERY automatic reveal mutation independently:
                 // - Confirm-gated revealers NEVER auto-expand silently.
-                // - When the off-page target was allowed without explicit approval/confirmation,
-                //   refuse automatic expansion if policy denies or requires confirmation/host approval.
+                // - Any host `allow_decision` / `allow` policy MUST explicitly allow the
+                //   revealer's own action (child credentials never bypass revealer policy).
                 let rev_confirm = effective_confirm(&revealer);
                 if rev_confirm.is_some() {
                     return false;
                 }
-                if !target_explicitly_approved {
-                    let rev_req = AgentActionRequest {
-                        r#ref: revealer.r#ref.clone(),
-                        component: revealer.component.clone(),
-                        label: read_label(&revealer),
-                        section: non_empty_opt(revealer.scope.section.as_deref()),
-                        action: resolved.action.clone(),
-                        args: resolved.args.clone(),
-                        confirm: rev_confirm,
-                    };
-                    if let Some(decider) = options.allow_decision {
-                        if decider(&rev_req) != AllowDecision::Allow {
-                            return false;
-                        }
-                    } else if let Some(allow_fn) = options.allow
-                        && !allow_fn(&rev_req)
-                    {
+                let rev_req = AgentActionRequest {
+                    r#ref: revealer.r#ref.clone(),
+                    component: revealer.component.clone(),
+                    label: read_label(&revealer),
+                    section: non_empty_opt(revealer.scope.section.as_deref()),
+                    action: resolved.action.clone(),
+                    args: resolved.args.clone(),
+                    confirm: rev_confirm,
+                };
+                if let Some(decider) = options.allow_decision {
+                    if decider(&rev_req) != AllowDecision::Allow {
                         return false;
                     }
+                } else if let Some(allow_fn) = options.allow
+                    && !allow_fn(&rev_req)
+                {
+                    return false;
                 }
                 let Some(handler) = revealer
                     .actions
