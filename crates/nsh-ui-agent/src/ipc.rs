@@ -582,48 +582,49 @@ pub type IpcDispatcher = Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync>;
 /// Thread-safe host authorization policy for IPC `act` requests.
 pub type AllowPolicy = Arc<dyn Fn(&AgentActionRequest) -> bool + Send + Sync>;
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
+
+fn try_private_socket_dir(candidate: PathBuf, euid: u32, max_dir_len: usize) -> Option<PathBuf> {
+    if candidate.as_os_str().len() > max_dir_len {
+        return None;
+    }
+    let mut builder = DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    if builder.create(&candidate).is_ok()
+        && let Ok(meta) = fs::symlink_metadata(&candidate)
+        && meta.file_type().is_dir()
+        && meta.uid() == euid
+    {
+        let _ = fs::set_permissions(&candidate, Permissions::from_mode(0o700));
+        return Some(candidate);
+    }
+    None
+}
+
 /// Returns the per-user directory used for `nsh-agent/0.3` Unix domain sockets:
 /// `$XDG_RUNTIME_DIR` if set, otherwise a `0o700` per-UID subdirectory under
 /// `$TMPDIR` / `std::env::temp_dir()`.
 pub fn default_socket_dir() -> PathBuf {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    const MAX_SUN_PATH: usize = 103;
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    const MAX_SUN_PATH: usize = 107;
     // Reserve space for `/nsh-agent-4294967295.sock` (26 bytes) so `default_socket_path()`
     // always fits within the OS `sockaddr_un.sun_path` limit.
-    const MAX_DIR_LEN: usize = MAX_SUN_PATH - 26;
-
-    let try_private_dir = |candidate: PathBuf, euid: u32| -> Option<PathBuf> {
-        if candidate.as_os_str().len() > MAX_DIR_LEN {
-            return None;
-        }
-        let mut builder = DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        if builder.create(&candidate).is_ok()
-            && let Ok(meta) = fs::symlink_metadata(&candidate)
-            && meta.file_type().is_dir()
-            && meta.uid() == euid
-        {
-            let _ = fs::set_permissions(&candidate, Permissions::from_mode(0o700));
-            return Some(candidate);
-        }
-        None
-    };
+    const MAX_DIR_LEN: usize = MAX_UNIX_SOCKET_PATH_BYTES - 26;
 
     if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(runtime_dir);
@@ -637,10 +638,18 @@ pub fn default_socket_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let euid = current_euid();
-    if let Some(dir) = try_private_dir(base.join(format!("nsh-agent-uid-{euid}")), euid) {
+    if let Some(dir) = try_private_socket_dir(
+        base.join(format!("nsh-agent-uid-{euid}")),
+        euid,
+        MAX_DIR_LEN,
+    ) {
         return dir;
     }
-    if let Some(dir) = try_private_dir(PathBuf::from(format!("/tmp/nsh-uid-{euid}")), euid) {
+    if let Some(dir) = try_private_socket_dir(
+        PathBuf::from(format!("/tmp/nsh-uid-{euid}")),
+        euid,
+        MAX_DIR_LEN,
+    ) {
         return dir;
     }
     if base.as_os_str().len() <= MAX_DIR_LEN {
@@ -675,7 +684,34 @@ pub fn app_socket_path(app: &str) -> PathBuf {
     } else {
         sanitized
     };
-    default_socket_dir().join(format!("{prefix}-{}.sock", std::process::id()))
+    let pid_suffix = format!("-{}.sock", std::process::id());
+    let dir = default_socket_dir();
+    let max_prefix_len =
+        MAX_UNIX_SOCKET_PATH_BYTES.saturating_sub(dir.as_os_str().len() + 1 + pid_suffix.len());
+    let bounded_prefix = if prefix.len() <= max_prefix_len {
+        prefix
+    } else {
+        // Stable FNV-1a 32-bit suffix so long app names always fit within `SUN_LEN`
+        // without colliding in `default_socket_dir()`.
+        let mut h: u32 = 0x811c_9dc5;
+        for b in prefix.as_bytes() {
+            h ^= u32::from(*b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        let hash_suffix = format!("-{h:08x}");
+        let keep = max_prefix_len.saturating_sub(hash_suffix.len());
+        if keep > 0 {
+            let trimmed = prefix[..keep].trim_end_matches('-');
+            if trimmed.is_empty() {
+                format!("app{hash_suffix}")
+            } else {
+                format!("{trimmed}{hash_suffix}")
+            }
+        } else {
+            format!("{h:08x}")
+        }
+    };
+    dir.join(format!("{bounded_prefix}{pid_suffix}"))
 }
 
 /// Live `nsh-agent/0.3` Unix domain socket discovered by probing a socket directory.
@@ -1824,6 +1860,7 @@ pub struct IpcClient {
     buffered_event_bytes: usize,
     buffered_events_dropped: bool,
     dropped_subscriptions: HashSet<String>,
+    last_send_wrote_zero_bytes: bool,
     partial_line: Vec<u8>,
     partial_overflow: bool,
 }
@@ -1847,6 +1884,7 @@ impl IpcClient {
             buffered_event_bytes: 0,
             buffered_events_dropped: false,
             dropped_subscriptions: HashSet::new(),
+            last_send_wrote_zero_bytes: false,
             partial_line: Vec::new(),
             partial_overflow: false,
         })
@@ -1880,9 +1918,16 @@ impl IpcClient {
             buffered_event_bytes: 0,
             buffered_events_dropped: false,
             dropped_subscriptions: HashSet::new(),
+            last_send_wrote_zero_bytes: false,
             partial_line: Vec::new(),
             partial_overflow: false,
         })
+    }
+
+    /// Returns `true` if the immediately preceding [`Self::send`] / [`Self::send_until`]
+    /// failed before writing a single byte to the socket (e.g. peer closed an idle socket).
+    pub fn last_send_wrote_zero_bytes(&self) -> bool {
+        self.last_send_wrote_zero_bytes
     }
 
     /// Returns `true` (and clears the flag) if one or more buffered observe events were
@@ -2003,34 +2048,44 @@ impl IpcClient {
         req: &IpcRequest,
         deadline: Option<Instant>,
     ) -> io::Result<IpcResponse> {
+        self.last_send_wrote_zero_bytes = false;
         let mut bytes = serde_json::to_vec(req)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         bytes.push(b'\n');
-        if let Some(dl) = deadline {
-            let mut written = 0usize;
-            while written < bytes.len() {
+        let mut written = 0usize;
+        while written < bytes.len() {
+            if let Some(dl) = deadline {
                 let rem = dl.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
+                    if written == 0 {
+                        self.last_send_wrote_zero_bytes = true;
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "IPC request exceeded deadline during write",
                     ));
                 }
                 self.writer.set_write_timeout(Some(rem))?;
-                match self.writer.write(&bytes[written..]) {
-                    Ok(0) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "IPC socket closed during write",
-                        ));
+            }
+            match self.writer.write(&bytes[written..]) {
+                Ok(0) => {
+                    if written == 0 {
+                        self.last_send_wrote_zero_bytes = true;
                     }
-                    Ok(n) => written += n,
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) => return Err(err),
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "IPC socket closed during write",
+                    ));
+                }
+                Ok(n) => written += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    if written == 0 {
+                        self.last_send_wrote_zero_bytes = true;
+                    }
+                    return Err(err);
                 }
             }
-        } else {
-            self.writer.write_all(&bytes)?;
         }
         self.writer.flush()?;
 

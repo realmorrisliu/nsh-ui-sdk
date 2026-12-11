@@ -486,6 +486,7 @@ where
 pub struct McpBridge {
     config: BridgeConfig,
     client: Option<IpcClient>,
+    connected_pid: Option<u32>,
     next_ipc_id: i64,
 }
 
@@ -494,8 +495,29 @@ impl McpBridge {
         Self {
             config,
             client: None,
+            connected_pid: None,
             next_ipc_id: 1,
         }
+    }
+
+    fn probe_server_pid(client: &mut IpcClient, deadline: Instant) -> io::Result<u32> {
+        let ping_req = IpcRequest::new(IpcId::Number(0), "ping", json!({}));
+        let resp = client.send_until(&ping_req, deadline)?;
+        if !resp.ok {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "IPC `ping` rejected during reconnect verification",
+            ));
+        }
+        let ping: PingResult = serde_json::from_value(resp.result.unwrap_or(Value::Null))
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        if ping.protocol != PROTOCOL_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Incompatible IPC protocol `{}`", ping.protocol),
+            ));
+        }
+        Ok(ping.pid)
     }
 
     /// Validates that a freshly connected IPC client matches `expected_app`:
@@ -812,17 +834,24 @@ impl McpBridge {
 
         let had_existing = self.client.is_some();
         if self.client.is_none() {
-            let client = self.connect_client(Some(deadline)).map_err(|err| {
+            let mut client = self.connect_client(Some(deadline)).map_err(|err| {
                 format!(
                     "Failed to connect to NSH agent socket `{}`: {err}",
                     self.config.socket_path.display()
                 )
             })?;
+            if let Ok(pid) = Self::probe_server_pid(&mut client, deadline) {
+                self.connected_pid = Some(pid);
+            }
             self.client = Some(client);
         }
 
-        let first_attempt = match self.client.as_mut() {
-            Some(client) => client.send_until(&req, deadline),
+        let (first_attempt, wrote_zero_bytes) = match self.client.as_mut() {
+            Some(client) => {
+                let res = client.send_until(&req, deadline);
+                let zero = client.last_send_wrote_zero_bytes();
+                (res, zero)
+            }
             None => unreachable!(),
         };
 
@@ -831,9 +860,12 @@ impl McpBridge {
             Err(first_err) if had_existing => {
                 // Drop stale socket handle.
                 self.client = None;
-                // Never replay an in-flight `act` mutation on reconnect: the original
-                // process may have executed it and a new PID may assign different refs.
-                if method == "act" {
+                let prev_pid = self.connected_pid;
+                // Never replay an `act` mutation when any bytes were already written (the
+                // server may have executed it); only reconnect & send when 0 bytes left the
+                // client (e.g. idle server closed socket) AND the reconnected server is the
+                // exact same PID (so ephemeral refs like `c1` cannot target a restarted app).
+                if method == "act" && !wrote_zero_bytes {
                     return Err(format!(
                         "Lost IPC connection during in-flight `act` ({first_err}); refusing to replay mutation automatically — inspect state via `nsh_snapshot` before retrying"
                     ));
@@ -844,6 +876,23 @@ impl McpBridge {
                         self.config.socket_path.display()
                     )
                 })?;
+                if method == "act" {
+                    let fresh_pid = Self::probe_server_pid(&mut fresh, deadline).map_err(|err| {
+                        format!(
+                            "Lost IPC connection before sending `act` ({first_err}) and failed to verify reconnected server PID: {err}"
+                        )
+                    })?;
+                    if prev_pid.is_some_and(|p| p != fresh_pid) {
+                        self.connected_pid = Some(fresh_pid);
+                        self.client = Some(fresh);
+                        return Err(format!(
+                            "App restarted with new PID ({fresh_pid}) before `act` was sent; refusing to send stale refs — inspect state via `nsh_snapshot` first"
+                        ));
+                    }
+                    self.connected_pid = Some(fresh_pid);
+                } else if let Ok(pid) = Self::probe_server_pid(&mut fresh, deadline) {
+                    self.connected_pid = Some(pid);
+                }
                 let retry = fresh.send_until(&req, deadline).map_err(|retry_err| {
                     format!("IPC `{method}` failed after reconnect: {retry_err}")
                 })?;

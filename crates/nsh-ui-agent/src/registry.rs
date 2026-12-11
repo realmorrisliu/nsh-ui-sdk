@@ -55,10 +55,30 @@ struct ActiveBatchCollector {
 
 thread_local! {
     static ACTIVE_SOURCE: Cell<Option<ChangeSource>> = const { Cell::new(None) };
+    // Set strictly while delivering a single deferred pre-settle/settled invoke notification
+    // to observers (and cleared immediately on entry to `emit_change_with_redaction`) so
+    // `AgentHistory` recognizes our own undo writes without pulling observer-emitted writes
+    // into `ActResult.changes` or undo attribution.
+    static DELIVERING_OWN_INVOKE_EVENT: Cell<Option<u64>> = const { Cell::new(None) };
     // Per-thread active batch change collector keyed by registry instance_id, with
     // `capture_mode` distinguishing synchronous handler invocation (`Invoke`) from
     // source-filtered reactive settle flushes (`Settle(ChangeSource)`).
     static ACTIVE_BATCH_CHANGES: RefCell<Option<ActiveBatchCollector>> = const { RefCell::new(None) };
+}
+
+struct OwnInvokeDeliveryGuard(Option<u64>);
+
+impl OwnInvokeDeliveryGuard {
+    fn set(val: Option<u64>) -> Self {
+        let prev = DELIVERING_OWN_INVOKE_EVENT.with(|c| c.replace(val));
+        Self(prev)
+    }
+}
+
+impl Drop for OwnInvokeDeliveryGuard {
+    fn drop(&mut self) {
+        DELIVERING_OWN_INVOKE_EVENT.with(|c| c.set(self.0));
+    }
 }
 
 struct CaptureScopeGuard {
@@ -1675,6 +1695,11 @@ impl AgentRegistry {
             source,
         };
 
+        // Any nested `emit_change` triggered inside an observer callback is NOT the
+        // deferred invoke event being delivered; clear `DELIVERING_OWN_INVOKE_EVENT`
+        // for the duration of this nested emission.
+        let _clear_own_delivery = OwnInvokeDeliveryGuard::set(None);
+
         let registry_id = self.instance_id();
         let captured_in_batch = ACTIVE_BATCH_CHANGES.with(|slot| {
             let mut guard = slot.borrow_mut();
@@ -1838,9 +1863,13 @@ impl AgentRegistry {
     }
 
     /// Returns `true` while an `act_batch` action invocation is actively capturing writes
-    /// for this registry on the current thread (excluding settle callbacks and other threads).
+    /// for this registry on the current thread (or delivering its own deferred invoke event
+    /// to observers, excluding nested observer writes and independent settle callbacks).
     pub(crate) fn is_capturing_invoke_on_current_thread(&self) -> bool {
         let registry_id = self.instance_id();
+        if DELIVERING_OWN_INVOKE_EVENT.with(|c| c.get() == Some(registry_id)) {
+            return true;
+        }
         ACTIVE_BATCH_CHANGES.with(|slot| {
             slot.borrow().as_ref().is_some_and(|col| {
                 col.registry_id == registry_id && col.capture_mode == CaptureMode::Invoke
@@ -3777,7 +3806,10 @@ impl AgentRegistry {
                 change.previous = Value::String(REDACTED.to_string());
             }
             if from_invoke {
-                let _cap = CaptureScopeGuard::enter(registry_id);
+                // Deliver outside `CaptureScopeGuard` so observer-emitted writes are NEVER
+                // captured into `ActResult.changes`, while marking this specific delivery
+                // as our own invoke write for `AgentHistory`'s undo observer.
+                let _own = OwnInvokeDeliveryGuard::set(Some(registry_id));
                 for sub in &subs {
                     if matches_observe_options(&change, &sub.options) {
                         (sub.listener)(&change);
