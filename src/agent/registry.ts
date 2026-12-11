@@ -1566,6 +1566,16 @@ function scrubTsxBatchSecrets(
   }
 }
 
+function cloneSeenPairs(
+  seen: Map<object, Set<object>>
+): Map<object, Set<object>> {
+  const copy = new Map<object, Set<object>>();
+  for (const [k, v] of seen.entries()) {
+    copy.set(k, new Set(v));
+  }
+  return copy;
+}
+
 function deepSameValue(
   a: unknown,
   b: unknown,
@@ -1601,10 +1611,11 @@ function deepSameValue(
     for (const [ak, av] of a.entries()) {
       let found = false;
       for (let i = 0; i < bEntries.length; i++) {
+        if (matched[i]) continue;
+        const candidateSeen = cloneSeenPairs(seen);
         if (
-          !matched[i] &&
-          deepSameValue(ak, bEntries[i][0], seen) &&
-          deepSameValue(av, bEntries[i][1], seen)
+          deepSameValue(ak, bEntries[i][0], candidateSeen) &&
+          deepSameValue(av, bEntries[i][1], candidateSeen)
         ) {
           matched[i] = true;
           found = true;
@@ -1624,7 +1635,9 @@ function deepSameValue(
     for (const av of a.values()) {
       let found = false;
       for (let i = 0; i < bVals.length; i++) {
-        if (!matched[i] && deepSameValue(av, bVals[i], seen)) {
+        if (matched[i]) continue;
+        const candidateSeen = cloneSeenPairs(seen);
+        if (deepSameValue(av, bVals[i], candidateSeen)) {
           matched[i] = true;
           found = true;
           break;

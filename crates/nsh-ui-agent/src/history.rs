@@ -945,6 +945,18 @@ impl AgentHistory {
                         repair_cascades.insert(k_pair.clone());
                     }
                     for k_pair in &repair_cascades {
+                        if let Some((other_c_idx, _)) =
+                            protected_conflicts
+                                .iter()
+                                .enumerate()
+                                .find(|(i, (r, k, _, _))| {
+                                    *i != c_idx && r == &k_pair.0 && k == &k_pair.1
+                                })
+                        {
+                            // A later repair overwrote an earlier-repaired sibling; make it
+                            // eligible again within the bounded pass limit.
+                            repaired_conflict_indices.remove(&other_c_idx);
+                        }
                         if let Some(comp_before) = pre_repair_by_ref.get(k_pair.0.as_str()) {
                             let live_before = comp_before
                                 .state

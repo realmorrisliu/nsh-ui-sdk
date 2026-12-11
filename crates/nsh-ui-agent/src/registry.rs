@@ -3015,13 +3015,11 @@ impl AgentRegistry {
                     .get(&entry.id)
                     .is_some_and(|e| e.token == entry.token)
             };
-            if still_mounted_after_invoke
-                && matches!(
-                    out,
-                    ActionOutcome::Pending | ActionOutcome::Error(_) | ActionOutcome::Canceled
-                )
-                && !is_hidden(&entry)
-            {
+            // Always capture synchronous target transitions BEFORE `run_settle` (including
+            // `ActionOutcome::Ok`) so an unrelated programmatic settle event on another key of
+            // the same control cannot suppress the action's synchronous target write; Stage 8
+            // reconciles any further settled normalizations without duplicating captured keys.
+            if still_mounted_after_invoke && !is_hidden(&entry) {
                 let was_secret = is_secret(&entry, &before_state);
                 let after_raw = read_raw_state(&entry);
                 let secret_event = was_secret || is_secret(&entry, &after_raw);
