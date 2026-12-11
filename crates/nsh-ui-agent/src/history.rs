@@ -4,8 +4,7 @@
 //! reversible `ChangeSource::Agent` transitions (strictly ignoring non-agent changes and
 //! `[redacted]` secrets), and replays inverse setter actions in reverse order on demand.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
@@ -67,7 +66,7 @@ impl HistoryState {
 pub struct AgentHistory {
     registry: AgentRegistry,
     state: Arc<Mutex<HistoryState>>,
-    undoing: Arc<AtomicBool>,
+    undoing_threads: Arc<Mutex<HashSet<ThreadId>>>,
     _guard: ObserveGuard,
 }
 
@@ -81,13 +80,18 @@ impl AgentHistory {
             batches: VecDeque::new(),
             active_batches: HashMap::new(),
         }));
-        let undoing = Arc::new(AtomicBool::new(false));
+        let undoing_threads = Arc::new(Mutex::new(HashSet::<ThreadId>::new()));
 
         let state_cb = Arc::clone(&state);
-        let undoing_cb = Arc::clone(&undoing);
+        let undoing_cb = Arc::clone(&undoing_threads);
         let guard = registry.observe(
             move |change| {
-                if undoing_cb.load(Ordering::Acquire) {
+                let tid = std::thread::current().id();
+                if undoing_cb
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&tid)
+                {
                     return;
                 }
                 if change.source != ChangeSource::Agent {
@@ -99,7 +103,6 @@ impl AgentHistory {
                 if is_redacted_value(&change.value) || is_redacted_value(&change.previous) {
                     return;
                 }
-                let tid = std::thread::current().id();
                 let mut st = state_cb.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some((_, active)) = st.active_batches.get_mut(&tid) {
                     active.push(change.clone());
@@ -113,7 +116,7 @@ impl AgentHistory {
         Self {
             registry: registry.clone(),
             state,
-            undoing,
+            undoing_threads,
             _guard: guard,
         }
     }
@@ -271,14 +274,27 @@ impl AgentHistory {
             });
         }
 
-        struct UndoReset<'a>(&'a AtomicBool);
+        struct UndoReset<'a> {
+            threads: &'a Mutex<HashSet<ThreadId>>,
+            tid: ThreadId,
+        }
         impl Drop for UndoReset<'_> {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
+                self.threads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.tid);
             }
         }
-        self.undoing.store(true, Ordering::Release);
-        let _reset = UndoReset(&self.undoing);
+        let tid = std::thread::current().id();
+        self.undoing_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tid);
+        let _reset = UndoReset {
+            threads: &self.undoing_threads,
+            tid,
+        };
 
         let allow_all = |_: &crate::guard::AgentActionRequest| true;
         let act_res = with_source(ChangeSource::Programmatic, || {

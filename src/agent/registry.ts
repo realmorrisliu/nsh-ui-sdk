@@ -2377,6 +2377,19 @@ export function createAgentRegistryApi(): Agent {
     }
 
     if (ok) {
+      // Flush reactive microtasks BEFORE detaching/finalizing batch changes so controlled
+      // TSX setters that update signals via microtasks are captured in `actBatch.changes`
+      // without widening the capture window across macrotask `setTimeout(0)` pointer timers.
+      await Promise.resolve();
+      await Promise.resolve();
+      if (batchChanges && beforeVisibleStates) {
+        finalizeTsxInvokeChanges(
+          beforeVisibleStates,
+          invokeChangeStart,
+          batchChanges
+        );
+      }
+
       await settleTick();
 
       // Post-action settle & key-specific verification (with bounded async patience).

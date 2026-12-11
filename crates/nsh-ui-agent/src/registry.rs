@@ -1800,6 +1800,35 @@ impl AgentRegistry {
         try_mint_confirm_token_with_key(auth_req, ttl, &key)
     }
 
+    /// Verifies a confirmation token issued by this registry (without consuming its nonce).
+    ///
+    /// Unlike the standalone [`crate::verify_confirm_token`] helper (which uses the process-wide
+    /// key), registry-issued tokens are signed with a per-registry CSPRNG key for isolation.
+    pub fn verify_confirm_token(
+        &self,
+        token: &str,
+        auth_req: &AgentActionRequest,
+    ) -> Result<(), ConfirmTokenError> {
+        let key = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.confirm_key.ok_or(ConfirmTokenError::Mismatch)?
+        };
+        let claims = verify_confirm_token_claims_with_key(token, auth_req, &key)?;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner
+            .consumed_confirm_nonces
+            .get(&claims.nonce)
+            .is_some_and(|&exp| exp >= now_secs)
+        {
+            return Err(ConfirmTokenError::Replayed);
+        }
+        Ok(())
+    }
+
     fn verify_and_consume_confirm_token(
         &self,
         token: &str,
@@ -2695,16 +2724,15 @@ impl AgentRegistry {
         let outcome = {
             let _cap = CaptureScopeGuard::enter(self.instance_id());
             let out = with_source(exec_source, || handler.invoke(&ctx, &final_args));
-            // Diff synchronous handler invocation effects BEFORE host `run_settle` callbacks
-            // (including `ActionOutcome::Pending` synchronous updates) and scrub both endpoints
-            // of any event on controls that were secret before or after.
-            if matches!(out, ActionOutcome::Ok | ActionOutcome::Pending) {
-                self.finalize_invoke_changes(
-                    invoke_visible_before,
-                    invoke_change_start,
-                    exec_source,
-                );
-            }
+            // Always scrub pre/post secret events (even when handler returns Canceled/Error),
+            // and synthesize state diffs for Ok | Pending outcomes before `run_settle`.
+            let emit_diffs = matches!(out, ActionOutcome::Ok | ActionOutcome::Pending);
+            self.finalize_invoke_changes(
+                invoke_visible_before,
+                invoke_change_start,
+                exec_source,
+                emit_diffs,
+            );
             out
         };
 
@@ -2765,12 +2793,33 @@ impl AgentRegistry {
 
             if ok && !is_pending && still_mounted {
                 let was_secret = is_secret(&entry, &before_state);
+                let before_comp = {
+                    let mut tmp = serialize_entry(&entry);
+                    tmp.state = before_state.clone();
+                    tmp
+                };
+                let _cap = CaptureScopeGuard::enter(self.instance_id());
                 self.emit_auto_observe_diff(
                     &entry,
                     &before_state,
                     before_change,
                     exec_source,
                     was_secret,
+                );
+                // Also capture settled controlled target updates into `ActResult.changes`
+                // even when `auto_observe` is false, without capturing unrelated settle events.
+                let after_raw = read_raw_state(&entry);
+                let secret_event = was_secret || is_secret(&entry, &after_raw);
+                let after_comp = serialize_entry(&entry);
+                self.append_diff_into_batch(
+                    &entry,
+                    &before_state,
+                    &before_comp,
+                    &after_raw,
+                    &after_comp,
+                    secret_event,
+                    invoke_change_start,
+                    exec_source,
                 );
             }
         }
@@ -2888,13 +2937,13 @@ impl AgentRegistry {
                 let outcome = {
                     let _cap = CaptureScopeGuard::enter(self.instance_id());
                     let out = with_source(exec_source, || handler.invoke(&ctx, &resolved.args));
-                    if matches!(out, ActionOutcome::Ok) {
-                        self.finalize_invoke_changes(
-                            reveal_before,
-                            reveal_change_start,
-                            exec_source,
-                        );
-                    }
+                    let emit_diffs = matches!(out, ActionOutcome::Ok);
+                    self.finalize_invoke_changes(
+                        reveal_before,
+                        reveal_change_start,
+                        exec_source,
+                        emit_diffs,
+                    );
                     out
                 };
                 if !matches!(outcome, ActionOutcome::Ok) {
@@ -2949,6 +2998,7 @@ impl AgentRegistry {
         visible_before: Vec<VisibleInvokeSnapshot>,
         change_start: usize,
         exec_source: ChangeSource,
+        emit_diffs: bool,
     ) {
         for snap in visible_before {
             let VisibleInvokeSnapshot {
@@ -2986,7 +3036,7 @@ impl AgentRegistry {
             let after_raw = read_raw_state(&entry);
             let now_secret = is_secret(&entry, &after_raw);
             let secret_event = was_secret || now_secret;
-            if entry.auto_observe {
+            if emit_diffs && entry.auto_observe {
                 self.emit_auto_observe_diff(
                     &entry,
                     &before_raw,
@@ -2997,69 +3047,104 @@ impl AgentRegistry {
             }
             let after_comp = serialize_entry(&entry);
 
-            ACTIVE_BATCH_CHANGES.with(|slot| {
-                let mut guard = slot.borrow_mut();
-                let Some(col) = guard.as_mut() else {
-                    return;
-                };
-                let captured = &mut col.changes;
-                // Scrub both endpoints of any already-captured event if the control was
-                // secret before OR after the invocation (e.g. unmasked mid-step).
-                if secret_event {
-                    for ev in &mut captured[change_start..] {
-                        if ev.r#ref == after_comp.r#ref {
-                            ev.value = Value::String(REDACTED.to_string());
-                            ev.previous = Value::String(REDACTED.to_string());
+            // Always scrub both endpoints of already-captured events if secret before or after
+            // (even when the action returned Canceled or Error).
+            if secret_event {
+                ACTIVE_BATCH_CHANGES.with(|slot| {
+                    let mut guard = slot.borrow_mut();
+                    if let Some(col) = guard.as_mut() {
+                        for ev in &mut col.changes[change_start..] {
+                            if ev.r#ref == after_comp.r#ref {
+                                ev.value = Value::String(REDACTED.to_string());
+                                ev.previous = Value::String(REDACTED.to_string());
+                            }
                         }
                     }
-                }
-                let mut keys: Vec<&String> = before_raw
-                    .keys()
-                    .chain(after_raw.keys())
-                    .chain(before_comp.state.keys())
-                    .chain(after_comp.state.keys())
-                    .collect();
-                keys.sort();
-                keys.dedup();
-                for key in keys {
-                    if is_reserved_component_field(key) {
-                        continue;
-                    }
-                    let raw_prev = before_raw.get(key).cloned().unwrap_or(Value::Null);
-                    let raw_next = after_raw.get(key).cloned().unwrap_or(Value::Null);
-                    if raw_prev == raw_next {
-                        continue;
-                    }
-                    let prev_val = if secret_event {
-                        Value::String(REDACTED.to_string())
-                    } else {
-                        before_comp.state.get(key).cloned().unwrap_or(raw_prev)
-                    };
-                    let next_val = if secret_event {
-                        Value::String(REDACTED.to_string())
-                    } else {
-                        after_comp.state.get(key).cloned().unwrap_or(raw_next)
-                    };
-                    let already_captured = captured[change_start..].iter().any(|c| {
-                        c.r#ref == after_comp.r#ref && c.key == *key && c.value == next_val
-                    });
-                    if !already_captured {
-                        captured.push(ObservedChange {
-                            r#ref: after_comp.r#ref.clone(),
-                            component: after_comp.component.clone(),
-                            id: entry.id.clone(),
-                            label: after_comp.label.clone(),
-                            section: after_comp.section.clone(),
-                            key: key.clone(),
-                            value: next_val,
-                            previous: prev_val,
-                            reason: "agent-action".to_string(),
-                            source: exec_source,
-                        });
-                    }
-                }
-            });
+                });
+            }
+
+            if emit_diffs {
+                self.append_diff_into_batch(
+                    &entry,
+                    &before_raw,
+                    &before_comp,
+                    &after_raw,
+                    &after_comp,
+                    secret_event,
+                    change_start,
+                    exec_source,
+                );
+            }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_diff_into_batch(
+        &self,
+        entry: &LiveEntry,
+        before_raw: &BTreeMap<String, Value>,
+        before_comp: &AgentComponent,
+        after_raw: &BTreeMap<String, Value>,
+        after_comp: &AgentComponent,
+        secret_event: bool,
+        change_start: usize,
+        exec_source: ChangeSource,
+    ) {
+        ACTIVE_BATCH_CHANGES.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let Some(col) = guard.as_mut() else {
+                return;
+            };
+            let captured = &mut col.changes;
+            let mut keys: Vec<&String> = before_raw
+                .keys()
+                .chain(after_raw.keys())
+                .chain(before_comp.state.keys())
+                .chain(after_comp.state.keys())
+                .collect();
+            keys.sort();
+            keys.dedup();
+            for key in keys {
+                if is_reserved_component_field(key) {
+                    continue;
+                }
+                let raw_prev = before_raw.get(key).cloned().unwrap_or(Value::Null);
+                let raw_next = after_raw.get(key).cloned().unwrap_or(Value::Null);
+                let ser_prev = before_comp.state.get(key).cloned().unwrap_or(Value::Null);
+                let ser_next = after_comp.state.get(key).cloned().unwrap_or(Value::Null);
+                // Detect changes in EITHER raw state OR predicate-derived serialized fields (e.g. `disabled`).
+                if raw_prev == raw_next && ser_prev == ser_next {
+                    continue;
+                }
+                let prev_val = if secret_event {
+                    Value::String(REDACTED.to_string())
+                } else {
+                    before_comp.state.get(key).cloned().unwrap_or(raw_prev)
+                };
+                let next_val = if secret_event {
+                    Value::String(REDACTED.to_string())
+                } else {
+                    after_comp.state.get(key).cloned().unwrap_or(raw_next)
+                };
+                let already_captured = captured[change_start..]
+                    .iter()
+                    .any(|c| c.r#ref == after_comp.r#ref && c.key == *key && c.value == next_val);
+                if !already_captured {
+                    captured.push(ObservedChange {
+                        r#ref: after_comp.r#ref.clone(),
+                        component: after_comp.component.clone(),
+                        id: entry.id.clone(),
+                        label: after_comp.label.clone(),
+                        section: after_comp.section.clone(),
+                        key: key.clone(),
+                        value: next_val,
+                        previous: prev_val,
+                        reason: "agent-action".to_string(),
+                        source: exec_source,
+                    });
+                }
+            }
+        });
     }
 
     fn emit_auto_observe_diff(

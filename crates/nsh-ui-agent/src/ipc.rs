@@ -96,6 +96,8 @@ impl Drop for OwnedRawFd {
 fn connect_unix_nonblocking_until(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     const AF_UNIX: std::ffi::c_int = 1;
     const SOCK_STREAM: std::ffi::c_int = 1;
+    const F_SETFD: std::ffi::c_int = 2;
+    const FD_CLOEXEC: std::ffi::c_int = 1;
     const F_GETFL: std::ffi::c_int = 3;
     const F_SETFL: std::ffi::c_int = 4;
     const POLLOUT: i16 = 0x0004;
@@ -213,12 +215,21 @@ fn connect_unix_nonblocking_until(path: &Path, deadline: Instant) -> io::Result<
         )
     };
 
-    // SAFETY: Standard POSIX AF_UNIX stream socket creation and non-blocking connect + poll.
+    // SAFETY: Standard POSIX AF_UNIX stream socket creation with FD_CLOEXEC and non-blocking connect.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let raw_fd = {
+        const SOCK_CLOEXEC: std::ffi::c_int = 0x80000;
+        unsafe { socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let raw_fd = unsafe { socket(AF_UNIX, SOCK_STREAM, 0) };
     if raw_fd < 0 {
         return Err(io::Error::last_os_error());
     }
     let fd = OwnedRawFd(raw_fd);
+    if unsafe { fcntl(fd.0, F_SETFD, FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
 
     let orig_flags = unsafe { fcntl(fd.0, F_GETFL, 0) };
     if orig_flags < 0 {

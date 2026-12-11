@@ -83,6 +83,14 @@ pub fn resolve_socket_path_in(
         return match matches.as_slice() {
             [only] => Ok(only.path.clone()),
             [] => {
+                // Generic convention fallback for existing desktop app installations that bind
+                // `<app_data_dir>/<app>/control.sock` outside `default_socket_dir()`.
+                if discovery_dir == default_socket_dir()
+                    && let Some(legacy_path) = conventional_app_control_socket(trimmed)
+                    && legacy_path.exists()
+                {
+                    return Ok(legacy_path);
+                }
                 if discovered.is_empty() {
                     Err(format!(
                         "no live nsh-agent socket found for app `{trimmed}` in `{}` (pass `--socket <path>` or set `{ENV_SOCKET_PATH}`)",
@@ -128,6 +136,40 @@ pub fn resolve_socket_path_in(
         return Ok(discovered[0].path.clone());
     }
     Ok(default_socket_path())
+}
+
+/// Conventional desktop app-data socket path (`<app_data_dir>/<app>/control.sock`)
+/// checked as a generic fallback when live directory discovery finds no match.
+fn conventional_app_control_socket(app: &str) -> Option<PathBuf> {
+    let sanitized: String = app
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if sanitized.is_empty() {
+        return None;
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)?;
+    #[cfg(target_os = "macos")]
+    {
+        Some(
+            home.join("Library")
+                .join("Application Support")
+                .join(sanitized)
+                .join("control.sock"),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let state_base = std::env::var_os("XDG_STATE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local").join("state"));
+        Some(state_base.join(sanitized).join("control.sock"))
+    }
 }
 
 /// Resolves the target Unix domain socket path using [`default_socket_dir()`] for discovery.
