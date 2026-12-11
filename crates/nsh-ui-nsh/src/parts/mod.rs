@@ -80,7 +80,8 @@ pub(super) fn outcome_from_result(res: Result<(), String>) -> ActionOutcome {
 }
 
 /// Subscribes reactive `pending_fn` / `error_fn` providers to emit normalized
-/// `pending` and `error` `ObservedChange` events whenever their backing signals change.
+/// `pending` and `error` `ObservedChange` events whenever their backing signals change,
+/// deduplicated against action-diff publications and bound to the original registration.
 pub(super) fn attach_status_observers(
     handle: &Option<AgentControlHandle>,
     pending_fn: Option<BoolPredicate>,
@@ -89,14 +90,97 @@ pub(super) fn attach_status_observers(
     let Some(handle) = handle else {
         return;
     };
+    if pending_fn.is_none() && error_fn.is_none() {
+        return;
+    }
+
+    struct ResetFlag<'a>(&'a AtomicBool);
+    impl Drop for ResetFlag<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    let last_pending: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+    let last_error: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
+    let in_managed_emit = Arc::new(AtomicBool::new(false));
+    let ext_pending_redacted = Arc::new(AtomicBool::new(false));
+    let ext_error_redacted = Arc::new(AtomicBool::new(false));
+
+    // Watch published `pending` / `error` transitions on this registration so reactive
+    // effects never duplicate transitions already emitted by an action diff.
+    {
+        let obs_handle = handle.clone();
+        let obs_pending = Arc::clone(&last_pending);
+        let obs_error = Arc::clone(&last_error);
+        let obs_managed = Arc::clone(&in_managed_emit);
+        let obs_pending_redacted = Arc::clone(&ext_pending_redacted);
+        let obs_error_redacted = Arc::clone(&ext_error_redacted);
+        let obs_guard = handle.registry().observe(
+            move |change| {
+                if obs_managed.load(Ordering::Acquire) || !obs_handle.is_live() {
+                    return;
+                }
+                if change.key == "pending" {
+                    if change.value == Value::String(REDACTED.to_string()) {
+                        obs_pending_redacted.store(true, Ordering::Release);
+                    } else if let Some(b) = change.value.as_bool() {
+                        *obs_pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(b);
+                        obs_pending_redacted.store(false, Ordering::Release);
+                    }
+                } else if change.key == "error" {
+                    if change.value == Value::String(REDACTED.to_string()) {
+                        obs_error_redacted.store(true, Ordering::Release);
+                    } else {
+                        let norm = change
+                            .value
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        *obs_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(norm);
+                        obs_error_redacted.store(false, Ordering::Release);
+                    }
+                }
+            },
+            nsh_ui_agent::ObserveOptions {
+                r#ref: Some(handle.ref_id().to_string()),
+                ..Default::default()
+            },
+        );
+        nsh_core::prelude::cleanup(move || drop(obs_guard));
+    }
+
     if let Some(pf) = pending_fn {
         let h = handle.clone();
-        let last: std::cell::Cell<Option<bool>> = std::cell::Cell::new(None);
+        let last = Arc::clone(&last_pending);
+        let managed = Arc::clone(&in_managed_emit);
+        let redacted_flag = Arc::clone(&ext_pending_redacted);
         nsh_core::prelude::effect(move || {
             let next = pf();
-            if let Some(prev) = last.replace(Some(next))
-                && prev != next
-            {
+            if !h.is_live() {
+                return;
+            }
+            let prior = {
+                let mut slot = last.lock().unwrap_or_else(|e| e.into_inner());
+                match *slot {
+                    None => {
+                        *slot = Some(next);
+                        return;
+                    }
+                    Some(existing) if existing == next => {
+                        redacted_flag.store(false, Ordering::Release);
+                        return;
+                    }
+                    Some(existing) => {
+                        *slot = Some(next);
+                        Some(existing)
+                    }
+                }
+            };
+            if redacted_flag.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            if let Some(prev) = prior {
                 let source = nsh_ui_agent::current_change_source()
                     .unwrap_or(AgentChangeSource::Programmatic);
                 let reason = if source == AgentChangeSource::Agent {
@@ -104,7 +188,9 @@ pub(super) fn attach_status_observers(
                 } else {
                     "status-change"
                 };
-                h.emit_change(
+                managed.store(true, Ordering::Release);
+                let _reset = ResetFlag(&managed);
+                h.emit_change_if_live(
                     "pending",
                     Value::Bool(next),
                     Value::Bool(prev),
@@ -116,20 +202,31 @@ pub(super) fn attach_status_observers(
     }
     if let Some(ef) = error_fn {
         let h = handle.clone();
-        let last: std::cell::RefCell<Option<Option<String>>> = std::cell::RefCell::new(None);
+        let last = Arc::clone(&last_error);
+        let managed = Arc::clone(&in_managed_emit);
+        let redacted_flag = Arc::clone(&ext_error_redacted);
         nsh_core::prelude::effect(move || {
             let next = ef().filter(|s| !s.is_empty());
+            if !h.is_live() {
+                return;
+            }
             let prior = {
-                let mut slot = last.borrow_mut();
+                let mut slot = last.lock().unwrap_or_else(|e| e.into_inner());
                 match slot.as_ref() {
                     None => {
                         *slot = Some(next);
                         return;
                     }
-                    Some(existing) if *existing == next => return,
+                    Some(existing) if *existing == next => {
+                        redacted_flag.store(false, Ordering::Release);
+                        return;
+                    }
                     Some(_) => slot.replace(next.clone()),
                 }
             };
+            if redacted_flag.swap(false, Ordering::AcqRel) {
+                return;
+            }
             if let Some(prev) = prior {
                 let source = nsh_ui_agent::current_change_source()
                     .unwrap_or(AgentChangeSource::Programmatic);
@@ -138,7 +235,9 @@ pub(super) fn attach_status_observers(
                 } else {
                     "status-change"
                 };
-                h.emit_change(
+                managed.store(true, Ordering::Release);
+                let _reset = ResetFlag(&managed);
+                h.emit_change_if_live(
                     "error",
                     next.map(Value::String).unwrap_or(Value::Null),
                     prev.map(Value::String).unwrap_or(Value::Null),

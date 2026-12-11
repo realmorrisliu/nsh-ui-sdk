@@ -1087,6 +1087,11 @@ impl RegistrationGuard {
         &self.id
     }
 
+    /// Returns the monotonic registration token uniquely identifying this mount instance.
+    pub fn registration_token(&self) -> u64 {
+        self.token
+    }
+
     /// Emits a state transition event for this component.
     pub fn emit_change(
         &self,
@@ -1853,13 +1858,50 @@ impl AgentRegistry {
         reason: impl Into<String>,
         source: ChangeSource,
     ) {
-        self.emit_change_with_redaction(id, key, value, previous, reason, source, false, true);
+        self.emit_change_with_redaction(
+            id, None, key, value, previous, reason, source, false, true,
+        );
+    }
+
+    /// Returns `true` if `id` is still live with the exact `token` from its registration.
+    pub fn is_registration_live(&self, id: &str, token: u64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .entries_by_id
+            .get(id)
+            .is_some_and(|entry| entry.token == token)
+    }
+
+    /// Emits a state transition event ONLY if `id` is still live with the exact registration `token`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_change_for_registration(
+        &self,
+        id: &str,
+        token: u64,
+        key: impl Into<String>,
+        value: Value,
+        previous: Value,
+        reason: impl Into<String>,
+        source: ChangeSource,
+    ) {
+        self.emit_change_with_redaction(
+            id,
+            Some(token),
+            key,
+            value,
+            previous,
+            reason,
+            source,
+            false,
+            true,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
     fn emit_change_with_redaction(
         &self,
         id: &str,
+        expected_token: Option<u64>,
         key: impl Into<String>,
         value: Value,
         previous: Value,
@@ -1873,6 +1915,11 @@ impl AgentRegistry {
             let Some(entry) = inner.entries_by_id.get(id).cloned() else {
                 return;
             };
+            if let Some(tok) = expected_token
+                && entry.token != tok
+            {
+                return;
+            }
             if count_as_domain_change {
                 inner.change_seq += 1;
                 let seq = inner.change_seq;
@@ -4681,6 +4728,7 @@ impl AgentRegistry {
                 }
                 self.emit_change_with_redaction(
                     &entry.id,
+                    Some(entry.token),
                     key,
                     next_val,
                     prev_val,

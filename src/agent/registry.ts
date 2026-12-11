@@ -870,12 +870,12 @@ function cloneObservedChange(change: ObservedChange): ObservedChange {
   let clonedVal: unknown;
   let clonedPrev: unknown;
   try {
-    clonedVal = cloneStateValue(change.value);
+    clonedVal = cloneStateValue(change.value, new Map(), true);
   } catch {
     clonedVal = change.value;
   }
   try {
-    clonedPrev = cloneStateValue(change.previous);
+    clonedPrev = cloneStateValue(change.previous, new Map(), true);
   } catch {
     clonedPrev = change.previous;
   }
@@ -1726,7 +1726,8 @@ function snapshotJsonNativeValue(
 
 function cloneStateValue(
   value: unknown,
-  seen: Map<object, unknown> = new Map()
+  seen: Map<object, unknown> = new Map(),
+  preserveDomainInstances = false
 ): unknown {
   if (value === null || typeof value !== "object") {
     return value;
@@ -1755,7 +1756,10 @@ function cloneStateValue(
     const out = new Map<unknown, unknown>();
     seen.set(value, out);
     for (const [k, v] of value.entries()) {
-      out.set(cloneStateValue(k, seen), cloneStateValue(v, seen));
+      out.set(
+        cloneStateValue(k, seen, preserveDomainInstances),
+        cloneStateValue(v, seen, preserveDomainInstances)
+      );
     }
     return out;
   }
@@ -1763,28 +1767,33 @@ function cloneStateValue(
     const out = new Set<unknown>();
     seen.set(value, out);
     for (const v of value.values()) {
-      out.add(cloneStateValue(v, seen));
+      out.add(cloneStateValue(v, seen, preserveDomainInstances));
     }
     return out;
-  }
-  if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
-    try {
-      const jsonVal = (value as { toJSON: () => unknown }).toJSON();
-      if (jsonVal === value) {
-        return undefined;
-      }
-      return cloneStateValue(jsonVal, seen);
-    } catch {
-      return undefined;
-    }
   }
   if (Array.isArray(value)) {
     const arr: unknown[] = [];
     seen.set(value, arr);
     for (let i = 0; i < value.length; i++) {
-      arr.push(cloneStateValue(value[i], seen));
+      arr.push(cloneStateValue(value[i], seen, preserveDomainInstances));
     }
     return arr;
+  }
+  if (preserveDomainInstances) {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== null && proto !== Object.prototype) {
+      return value;
+    }
+  } else if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
+    try {
+      const jsonVal = (value as { toJSON: () => unknown }).toJSON();
+      if (jsonVal === value) {
+        return undefined;
+      }
+      return cloneStateValue(jsonVal, seen, false);
+    } catch {
+      return undefined;
+    }
   }
   const out: Record<string, unknown> = {};
   seen.set(value, out);
@@ -1792,7 +1801,7 @@ function cloneStateValue(
     try {
       const v = (value as Record<string, unknown>)[k];
       Object.defineProperty(out, k, {
-        value: cloneStateValue(v, seen),
+        value: cloneStateValue(v, seen, preserveDomainInstances),
         enumerable: true,
         writable: true,
         configurable: true,
