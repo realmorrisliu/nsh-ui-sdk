@@ -343,12 +343,14 @@ impl AgentHistory {
             Arc::new(Mutex::new((0, HashMap::new())));
         let ext_writer = Arc::clone(&external_edited_during_undo);
         let reg_for_ext = self.registry.clone();
+        let undo_thread_id = std::thread::current().id();
         let _ext_guard = self.registry.observe(
             move |change| {
                 if !is_reversible_key(&change.key) {
                     return;
                 }
-                let is_undo_invocation = change.source == ChangeSource::Programmatic
+                let is_undo_invocation = std::thread::current().id() == undo_thread_id
+                    && change.source == ChangeSource::Programmatic
                     && reg_for_ext.is_capturing_invoke_on_current_thread();
                 if !is_undo_invocation {
                     let mut st = ext_writer.lock().unwrap_or_else(|e| e.into_inner());

@@ -450,6 +450,11 @@ export function definePrimitive<
               );
             });
           }
+          pendingSyncEvents.push(() => {
+            for (const listener of [...optionsListeners]) {
+              listener(next);
+            }
+          });
           if (!drainingSyncEvents) {
             drainingSyncEvents = true;
             try {
@@ -460,9 +465,6 @@ export function definePrimitive<
             } finally {
               drainingSyncEvents = false;
             }
-          }
-          for (const listener of [...optionsListeners]) {
-            listener(next);
           }
         },
         part<S extends SlotKey>(

@@ -78,6 +78,10 @@ thread_local! {
     // as external writes (advancing `last_external_change_by_id_key` regardless of ambient
     // `ChangeSource`) and never re-attributed to the action via post-invoke diffing.
     static DELIVERING_TO_OBSERVERS: Cell<usize> = const { Cell::new(0) };
+    // Thread-local nesting depth while `run_settle` hooks execute so nested programmatic
+    // `act()` calls triggered from settle hooks are treated as external edits rather than
+    // part of an enclosing undo step's own synchronous invocation.
+    static IN_RUN_SETTLE: Cell<usize> = const { Cell::new(0) };
     // Per-thread active batch change collector keyed by registry instance_id, with
     // `capture_mode` distinguishing synchronous handler invocation (`Invoke`) from
     // source-filtered reactive settle flushes (`Settle(ChangeSource)`).
@@ -2200,6 +2204,9 @@ impl AgentRegistry {
     /// for this registry on the current thread (or delivering its own deferred invoke event
     /// to observers, excluding nested observer writes and independent settle callbacks).
     pub(crate) fn is_capturing_invoke_on_current_thread(&self) -> bool {
+        if IN_RUN_SETTLE.with(|c| c.get() > 0) {
+            return false;
+        }
         let registry_id = self.instance_id();
         if DELIVERING_OWN_INVOKE_EVENT.with(|c| c.get() == Some(registry_id)) {
             return true;
@@ -2857,6 +2864,14 @@ impl AgentRegistry {
     }
 
     fn run_settle(&self, options: &ActOptions<'_>) {
+        struct RunSettleGuard;
+        impl Drop for RunSettleGuard {
+            fn drop(&mut self) {
+                IN_RUN_SETTLE.with(|c| c.set(c.get().saturating_sub(1)));
+            }
+        }
+        IN_RUN_SETTLE.with(|c| c.set(c.get() + 1));
+        let _settle_depth_guard = RunSettleGuard;
         if let Some(settle) = options.settle {
             settle();
         }
