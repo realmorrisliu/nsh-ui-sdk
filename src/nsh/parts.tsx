@@ -573,11 +573,26 @@ function createSlotRenderer<
     };
 
     const renderElement = (): JSX.Element => {
+      const rootOpts = instance.options() as Record<string, unknown>;
+      const rootTestId =
+        typeof rootOpts.testID === "string" && rootOpts.testID.trim()
+          ? rootOpts.testID.trim()
+          : undefined;
+      const explicitRestTestId = (rest as { testID?: string }).testID;
+      const derivedTestId =
+        explicitRestTestId ??
+        (slotName !== "root" &&
+        rootTestId &&
+        (typeof own.value === "string" || typeof own.value === "number")
+          ? `${rootTestId}.${own.value}`
+          : undefined);
+
       if (target === "input") {
         const inputRest = rest as Omit<InputProps, "children">;
         return (
           <Input
             {...inputRest}
+            testID={derivedTestId}
             ref={handleRef}
             role={own.role ?? bindingSig().role}
             accessibilityLabel={
@@ -644,6 +659,7 @@ function createSlotRenderer<
         return (
           <Overlay
             {...overlayRest}
+            testID={derivedTestId}
             ref={handleRef}
             anchor={own.anchor ?? bindingSig().anchor}
             placement={own.placement ?? bindingSig().placement}
@@ -726,6 +742,7 @@ function createSlotRenderer<
         return (
           <Scroll
             {...scrollRest}
+            testID={derivedTestId}
             ref={handleRef}
             horizontal={own.horizontal ?? bindingSig().horizontal}
             scrollable={own.scrollable ?? bindingSig().scrollable}
@@ -823,6 +840,7 @@ function createSlotRenderer<
         return (
           <CustomComponent
             {...rest}
+            testID={derivedTestId}
             ref={handleRef}
             role={own.role ?? bindingSig().role}
             accessibilityLabel={
@@ -934,18 +952,6 @@ function createSlotRenderer<
       }
 
       const viewRest = rest as ViewProps;
-      const rootOpts = instance.options() as Record<string, unknown>;
-      const rootTestId =
-        typeof rootOpts.testID === "string" && rootOpts.testID.trim()
-          ? rootOpts.testID.trim()
-          : undefined;
-      const derivedTestId =
-        viewRest.testID ??
-        (slotName !== "root" &&
-        rootTestId &&
-        (typeof own.value === "string" || typeof own.value === "number")
-          ? `${rootTestId}.${own.value}`
-          : undefined);
       return (
         <View
           {...viewRest}

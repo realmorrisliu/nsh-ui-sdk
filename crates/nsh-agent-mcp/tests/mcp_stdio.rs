@@ -452,11 +452,11 @@ fn mcp_wait_matches_async_change_handles_already_satisfied_and_cleans_up_on_time
     assert_eq!(body4["matched"], true);
     assert_eq!(body4["change"]["id"], "sec-b.state");
 
-    // 5. Predicate wait wakes when `pending_fn` flips WITHOUT emitting an observe event.
+    // 5. Predicate wait wakes on short budget (90ms) when `pending_fn` flips silently at 40ms.
     *pending.lock().unwrap() = true;
     let pending_silent = Arc::clone(&pending);
     let bg_silent = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(40));
         *pending_silent.lock().unwrap() = false;
     });
     let silent_req = json!({
@@ -468,7 +468,7 @@ fn mcp_wait_matches_async_change_handles_already_satisfied_and_cleans_up_on_time
             "arguments": {
                 "ref": "Build Status",
                 "expect": { "pending": false },
-                "timeoutMs": 1500
+                "timeoutMs": 90
             }
         }
     })

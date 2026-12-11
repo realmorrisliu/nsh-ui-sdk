@@ -1571,12 +1571,13 @@ test("nsh-agent/0.3 fail-fast, expect, Section > Label + row + ambiguous, confir
     silentBatch.changes?.some((c) => c.id === "silent-status" && c.key === "pending" && c.value === null)
   ).toBe(true);
 
-  // Unrelated background update during a denied async `allow` MUST NOT be attributed to agent.
+  // Unrelated pointer/background updates during a denied async `allow` MUST NOT leak into batch changes.
   const deniedBatch = await agent.actBatch(
     [{ ref: "Finish Silent", action: "press" }],
     {
       allow: async () => {
         silentPending = true;
+        emitExternalChange("silent-status", "value", "pointer-edit", "done", "pointer");
         return false;
       },
     }

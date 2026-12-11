@@ -410,16 +410,29 @@ impl McpBridge {
             if rem.is_zero() { None } else { Some(rem) }
         };
 
-        // Use a dedicated IPC connection bounded strictly by the wait deadline so
-        // slow servers cannot exceed `timeoutMs` or interfere with the main socket.
-        let connect_timeout = budget.min(self.config.timeout);
-        let mut wait_client = IpcClient::connect(&self.config.socket_path, connect_timeout)
-            .map_err(|err| {
-                format!(
+        // Use a dedicated IPC connection bounded strictly by the wait deadline
+        // (including socket connect) so slow/saturated servers cannot exceed `timeoutMs`.
+        let mut wait_client = match IpcClient::connect_until(&self.config.socket_path, deadline) {
+            Ok(client) => client,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(json!({
+                    "matched": false,
+                    "timedOut": true,
+                    "changes": []
+                }));
+            }
+            Err(err) => {
+                return Err(format!(
                     "Failed to connect to NSH agent socket `{}`: {err}",
                     self.config.socket_path.display()
-                )
-            })?;
+                ));
+            }
+        };
 
         let mut next_id = 1i64;
         let mut next_req_id = || {
@@ -617,6 +630,7 @@ impl McpBridge {
         }
 
         let mut changes = Vec::new();
+        const PREDICATE_RESERVE: Duration = Duration::from_millis(25);
         loop {
             let Some(rem) = remaining_budget(deadline) else {
                 // Deadline expired: drop connection immediately (server prunes subscription).
@@ -626,7 +640,43 @@ impl McpBridge {
                     "changes": changes
                 }));
             };
-            let slice_deadline = Instant::now() + rem.min(Duration::from_millis(100));
+            // When waiting on an `expect` predicate, reserve a small tail window so a
+            // silent `pending_fn`/`error_fn` transition can still be verified before timeout.
+            if let (Some(r), Some(exp)) = (expect_target, expected.as_ref())
+                && rem <= PREDICATE_RESERVE
+            {
+                let id = next_req_id();
+                match check_expect(&mut wait_client, id, r, exp, deadline) {
+                    Ok(Some(true)) => {
+                        let unsub_id = next_req_id();
+                        unobserve_within_budget(&mut wait_client, unsub_id, deadline);
+                        return Ok(json!({
+                            "matched": true,
+                            "changes": changes
+                        }));
+                    }
+                    Ok(Some(false)) | Ok(None) => {
+                        return Ok(json!({
+                            "matched": false,
+                            "timedOut": true,
+                            "changes": changes
+                        }));
+                    }
+                    Err(e) => {
+                        let unsub_id = next_req_id();
+                        unobserve_within_budget(&mut wait_client, unsub_id, deadline);
+                        return Err(e);
+                    }
+                }
+            }
+            let slice_cap = if expected.is_some() {
+                rem.saturating_sub(PREDICATE_RESERVE)
+                    .min(Duration::from_millis(50))
+                    .max(Duration::from_millis(1))
+            } else {
+                rem.min(Duration::from_millis(100))
+            };
+            let slice_deadline = Instant::now() + slice_cap;
             match wait_client.read_event_until(slice_deadline) {
                 Ok(ev) => {
                     if ev.subscription_id != sub_id {

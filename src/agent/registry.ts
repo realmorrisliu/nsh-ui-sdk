@@ -1397,7 +1397,8 @@ async function settleTick(): Promise<void> {
 }
 
 async function expandRevealChain(
-  chain: readonly ResolvedRevealLink[]
+  chain: readonly ResolvedRevealLink[],
+  batchChanges?: ObservedChange[]
 ): Promise<boolean> {
   for (const link of chain) {
     const revealer = resolveRevealerLive(
@@ -1436,22 +1437,31 @@ async function expandRevealChain(
 
     if (!alreadyRevealed) {
       let ok = true;
-      withSource("agent", () => {
-        try {
-          if (revealer.external) {
-            const fn = revealer.external.actions[resolved.action];
-            if (fn(...resolved.args) === false) ok = false;
-          } else if (revealer.instance) {
-            const api = revealer.instance.api as Record<
-              string,
-              (...a: any[]) => unknown
-            >;
-            if (api[resolved.action](...resolved.args) === false) ok = false;
+      const unsubReveal = batchChanges
+        ? addObserveListener((ch) => {
+            batchChanges.push(ch);
+          })
+        : undefined;
+      try {
+        withSource("agent", () => {
+          try {
+            if (revealer.external) {
+              const fn = revealer.external.actions[resolved.action];
+              if (fn(...resolved.args) === false) ok = false;
+            } else if (revealer.instance) {
+              const api = revealer.instance.api as Record<
+                string,
+                (...a: any[]) => unknown
+              >;
+              if (api[resolved.action](...resolved.args) === false) ok = false;
+            }
+          } catch {
+            ok = false;
           }
-        } catch {
-          ok = false;
-        }
-      });
+        });
+      } finally {
+        unsubReveal?.();
+      }
       if (!ok) return false;
       await settleTick();
     }
@@ -2094,7 +2104,10 @@ export function createAgentRegistryApi(): Agent {
 
     // If target was offPage, expand its revealer chain outermost -> innermost.
     if (!liveEntry && offPageEntry) {
-      const expanded = await expandRevealChain(offPageEntry.revealChain);
+      const expanded = await expandRevealChain(
+        offPageEntry.revealChain,
+        batchChanges
+      );
       if (!expanded) {
         return {
           ok: false,
@@ -2212,31 +2225,43 @@ export function createAgentRegistryApi(): Agent {
     let ok = true;
     let error: string | undefined;
 
-    withSource("agent", () => {
-      try {
-        if (entry.external) {
-          const fn = entry.external.actions[resolved!.action];
-          const res = fn(...finalArgs);
-          if (res === false) {
-            ok = false;
-            error = "canceled";
+    // Subscribe strictly during the synchronous `withSource("agent", ...)` invocation window
+    // so async `allow` waits or concurrent batches never leak unrelated pointer/agent events
+    // into this batch's `changes`.
+    const unsubInvoke = batchChanges
+      ? addObserveListener((ch) => {
+          batchChanges.push(ch);
+        })
+      : undefined;
+    try {
+      withSource("agent", () => {
+        try {
+          if (entry.external) {
+            const fn = entry.external.actions[resolved!.action];
+            const res = fn(...finalArgs);
+            if (res === false) {
+              ok = false;
+              error = "canceled";
+            }
+          } else if (entry.instance) {
+            const api = entry.instance.api as Record<
+              string,
+              (...a: any[]) => unknown
+            >;
+            const res = api[resolved!.action](...finalArgs);
+            if (res === false) {
+              ok = false;
+              error = "canceled";
+            }
           }
-        } else if (entry.instance) {
-          const api = entry.instance.api as Record<
-            string,
-            (...a: any[]) => unknown
-          >;
-          const res = api[resolved!.action](...finalArgs);
-          if (res === false) {
-            ok = false;
-            error = "canceled";
-          }
+        } catch (err) {
+          ok = false;
+          error = err instanceof Error ? err.message : String(err);
         }
-      } catch (err) {
-        ok = false;
-        error = err instanceof Error ? err.message : String(err);
-      }
-    });
+      });
+    } finally {
+      unsubInvoke?.();
+    }
 
     if (ok) {
       await settleTick();
@@ -2460,20 +2485,13 @@ export function createAgentRegistryApi(): Agent {
       const changes: ObservedChange[] = [];
       let stoppedAt: number | undefined;
 
-      const unsub = addObserveListener((ch) => {
-        changes.push(ch);
-      });
-      try {
-        for (let idx = 0; idx < steps.length; idx++) {
-          const res = await executeStep(steps[idx], options, changes);
-          results.push(res);
-          if (!res.ok && !options.continueOnError) {
-            stoppedAt = idx;
-            break;
-          }
+      for (let idx = 0; idx < steps.length; idx++) {
+        const res = await executeStep(steps[idx], options, changes);
+        results.push(res);
+        if (!res.ok && !options.continueOnError) {
+          stoppedAt = idx;
+          break;
         }
-      } finally {
-        unsub();
       }
 
       const appeared: string[] = [];

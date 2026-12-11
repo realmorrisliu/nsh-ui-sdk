@@ -1240,6 +1240,53 @@ impl IpcClient {
         })
     }
 
+    /// Connects to `socket_path` bounded by an absolute `deadline`, returning `TimedOut`
+    /// if the underlying OS connect cannot complete before `deadline` (e.g., on Linux with
+    /// a saturated accept queue).
+    pub fn connect_until(socket_path: impl AsRef<Path>, deadline: Instant) -> io::Result<Self> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "IPC connect exceeded deadline",
+            ));
+        }
+        let path = socket_path.as_ref().to_path_buf();
+        let (tx, rx) = mpsc::sync_channel::<io::Result<UnixStream>>(1);
+        thread::spawn(move || {
+            let _ = tx.send(UnixStream::connect(&path));
+        });
+        let stream = match rx.recv_timeout(rem) {
+            Ok(res) => res?,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "IPC connect exceeded deadline",
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("IPC connect worker disconnected"));
+            }
+        };
+        let post_rem = deadline.saturating_duration_since(Instant::now());
+        if post_rem.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "IPC connect exceeded deadline",
+            ));
+        }
+        stream.set_read_timeout(Some(post_rem))?;
+        stream.set_write_timeout(Some(post_rem))?;
+        let writer = stream.try_clone()?;
+        Ok(Self {
+            reader: BufReader::new(stream),
+            writer,
+            buffered_events: VecDeque::new(),
+            partial_line: Vec::new(),
+            partial_overflow: false,
+        })
+    }
+
     /// Updates the socket read timeout (useful for bounded event-wait loops).
     pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.reader.get_ref().set_read_timeout(timeout)

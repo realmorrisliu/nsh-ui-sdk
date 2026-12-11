@@ -219,16 +219,18 @@ impl AgentHistory {
         let mut skipped = 0usize;
         let mut conflicts = 0usize;
         for (ref_id, key, prev, expected_current) in earliest_prev {
-            let Some(action) = inverse_action_for_key(&key) else {
+            let Some(comp) = live_by_ref.get(ref_id.as_str()) else {
                 skipped += 1;
                 continue;
             };
-            if let Some(comp) = live_by_ref.get(ref_id.as_str()) {
-                let current_val = comp.state.get(&key).cloned().unwrap_or(Value::Null);
-                if current_val != expected_current {
-                    conflicts += 1;
-                    continue;
-                }
+            let Some(action) = resolve_inverse_action(&key, &comp.actions) else {
+                skipped += 1;
+                continue;
+            };
+            let current_val = comp.state.get(&key).cloned().unwrap_or(Value::Null);
+            if current_val != expected_current {
+                conflicts += 1;
+                continue;
             }
             steps.push(AgentStep::new(ref_id, action).with_arg(prev));
         }
@@ -279,14 +281,23 @@ fn is_redacted_value(v: &Value) -> bool {
     matches!(v, Value::String(s) if s == REDACTED)
 }
 
-fn inverse_action_for_key(key: &str) -> Option<&'static str> {
+fn resolve_inverse_action(key: &str, available_actions: &[String]) -> Option<&'static str> {
+    let has = |name: &str| available_actions.iter().any(|a| a == name);
     match key {
-        "value" => Some("setValue"),
-        "checked" => Some("setChecked"),
-        "open" => Some("setOpen"),
-        "pressed" => Some("setPressed"),
-        "query" => Some("setQuery"),
-        "order" => Some("reorder"),
+        "value" => {
+            if has("setValue") {
+                Some("setValue")
+            } else if has("select") {
+                Some("select")
+            } else {
+                None
+            }
+        }
+        "checked" if has("setChecked") => Some("setChecked"),
+        "open" if has("setOpen") => Some("setOpen"),
+        "pressed" if has("setPressed") => Some("setPressed"),
+        "query" if has("setQuery") => Some("setQuery"),
+        "order" if has("reorder") => Some("reorder"),
         _ => None,
     }
 }
@@ -480,5 +491,37 @@ mod tests {
         let u_nested = history.undo_last_batch().expect("undo nested batch");
         assert!(u_nested.ok);
         assert!(observer_history.is_empty());
+
+        // 7. List-style control exposing only `select` (no `setValue`) resolves inverse cleanly.
+        let list_sel = Arc::new(Mutex::new("item-1".to_string()));
+        let ls_r = Arc::clone(&list_sel);
+        let ls_w = Arc::clone(&list_sel);
+        let _g_list = registry.register(
+            ComponentDescriptor::new("list")
+                .id("items")
+                .label("Items")
+                .auto_observe(true)
+                .state_fn(move || {
+                    let mut m = BTreeMap::new();
+                    m.insert("value".to_string(), json!(ls_r.lock().unwrap().clone()));
+                    m
+                })
+                .action("select", move |args| {
+                    *ls_w.lock().unwrap() = args[0].as_str().unwrap().to_string();
+                    ActionOutcome::Ok
+                }),
+        );
+        history.record_batch(|| {
+            let res = registry.act_batch(
+                &[AgentStep::new("items", "select").with_arg(json!("item-2"))],
+                ActOptions::default(),
+            );
+            assert!(res.ok);
+        });
+        assert_eq!(*list_sel.lock().unwrap(), "item-2");
+        let u_list = history.undo_last_batch().expect("undo select-only list");
+        assert!(u_list.ok);
+        assert_eq!(u_list.applied, 1);
+        assert_eq!(*list_sel.lock().unwrap(), "item-1");
     }
 }
