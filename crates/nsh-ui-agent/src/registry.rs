@@ -3195,6 +3195,7 @@ impl AgentRegistry {
                     args: resolved.args.clone(),
                     confirm: rev_confirm,
                 };
+                let policy_invoked = options.allow_decision.is_some() || options.allow.is_some();
                 if let Some(decider) = options.allow_decision {
                     if decider(&rev_req) != AllowDecision::Allow {
                         return false;
@@ -3203,6 +3204,40 @@ impl AgentRegistry {
                     && !allow_fn(&rev_req)
                 {
                     return false;
+                }
+                // Recheck registration, visibility, confirm, disabled, and resolved action/args
+                // after running a host authorization callback so callbacks that unmount/disable
+                // or mutate the revealer can never execute a stale or altered reveal action.
+                if policy_invoked {
+                    let still_live = {
+                        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        inner
+                            .entries_by_id
+                            .get(&revealer.id)
+                            .is_some_and(|e| e.token == revealer.token)
+                    };
+                    if !still_live || is_hidden(&revealer) || effective_confirm(&revealer).is_some()
+                    {
+                        return false;
+                    }
+                    let fresh_state = read_raw_state(&revealer);
+                    if is_disabled(&revealer, &fresh_state) {
+                        return false;
+                    }
+                    let fresh_actions = list_actions(&revealer);
+                    let Some(fresh_resolved) = resolve_action_synonym(
+                        reveal_action,
+                        std::slice::from_ref(&link.value),
+                        &fresh_actions,
+                        &fresh_state,
+                    ) else {
+                        return false;
+                    };
+                    if fresh_resolved.action != resolved.action
+                        || fresh_resolved.args != resolved.args
+                    {
+                        return false;
+                    }
                 }
                 let Some(handler) = revealer
                     .actions
@@ -3240,7 +3275,13 @@ impl AgentRegistry {
                 if !matches!(outcome, ActionOutcome::Ok) {
                     return false;
                 }
-                self.run_settle(options);
+                if exec_source == ChangeSource::Agent {
+                    let _settle_cap =
+                        CaptureScopeGuard::enter_settle(self.instance_id(), exec_source);
+                    self.run_settle(options);
+                } else {
+                    self.run_settle(options);
+                }
                 // Re-scrub reveal-phase captured events after settle in case settle masked a control.
                 self.scrub_captured_secret_events(&rev_secret_refs_before, reveal_change_start);
                 let revealer_still_mounted = {

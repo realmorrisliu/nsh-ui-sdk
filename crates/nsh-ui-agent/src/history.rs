@@ -497,30 +497,63 @@ impl AgentHistory {
             for k_pair in sync_touched.keys() {
                 newly_clobbered_keys.insert(k_pair.clone());
             }
+            let mut promoted_silent_planned: HashSet<(String, String)> = HashSet::new();
             for k_pair in &newly_clobbered_keys {
-                if let Some(comp_before) = pre_step_by_ref.get(k_pair.0.as_str())
-                    && let Some(slot) = protected_conflicts
-                        .iter_mut()
-                        .find(|(r, k, _, _)| r == &k_pair.0 && k == &k_pair.1)
-                {
+                if let Some(comp_before) = pre_step_by_ref.get(k_pair.0.as_str()) {
                     let live_before = comp_before
                         .state
                         .get(&k_pair.1)
                         .cloned()
                         .unwrap_or(Value::Null);
-                    let changed_externally = match touched_by_undo_steps.get(k_pair) {
-                        None => live_before != slot.2,
-                        Some(last_undo_val) => live_before != *last_undo_val,
-                    };
-                    if changed_externally {
-                        slot.2 = live_before.clone();
-                        slot.3 = resolve_inverse_step(
-                            &self.registry,
-                            &k_pair.0,
-                            &k_pair.1,
-                            live_before,
-                            comp_before,
-                        );
+                    if let Some(slot) = protected_conflicts
+                        .iter_mut()
+                        .find(|(r, k, _, _)| r == &k_pair.0 && k == &k_pair.1)
+                    {
+                        let changed_externally = match touched_by_undo_steps.get(k_pair) {
+                            None => live_before != slot.2,
+                            Some(last_undo_val) => live_before != *last_undo_val,
+                        };
+                        if changed_externally {
+                            slot.2 = live_before.clone();
+                            slot.3 = resolve_inverse_step(
+                                &self.registry,
+                                &k_pair.0,
+                                &k_pair.1,
+                                live_before,
+                                comp_before,
+                            );
+                        }
+                    } else if k_pair != &pair {
+                        // If a later queued planned key was silently edited before THIS
+                        // inverse step clobbered it as a side effect, promote its pre-clobber
+                        // live value into `protected_conflicts` and mark that planned step
+                        // conflicted so the newer edit is preserved and repaired.
+                        if let Some((later_idx, _)) = planned
+                            .iter()
+                            .enumerate()
+                            .skip(idx + 1)
+                            .find(|(_, (r, k, _, _))| r == &k_pair.0 && k == &k_pair.1)
+                        {
+                            let expected_before =
+                                expected_live.get(k_pair).cloned().unwrap_or(Value::Null);
+                            if live_before != expected_before {
+                                skipped_due_to_conflict.insert(later_idx);
+                                promoted_silent_planned.insert(k_pair.clone());
+                                let restore_step = resolve_inverse_step(
+                                    &self.registry,
+                                    &k_pair.0,
+                                    &k_pair.1,
+                                    live_before.clone(),
+                                    comp_before,
+                                );
+                                protected_conflicts.push((
+                                    k_pair.0.clone(),
+                                    k_pair.1.clone(),
+                                    live_before,
+                                    restore_step,
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -545,7 +578,7 @@ impl AgentHistory {
                 let ev_pair = (ev.r#ref, ev.key);
                 step_touched.insert(ev_pair.clone());
                 touched_by_undo_steps.insert(ev_pair.clone(), ev.value.clone());
-                if ext_keys.contains(&ev_pair) {
+                if ext_keys.contains(&ev_pair) || promoted_silent_planned.contains(&ev_pair) {
                     continue;
                 }
                 if let Some(v) = after_step.get(&ev_pair) {
@@ -561,7 +594,7 @@ impl AgentHistory {
                 // only advance `expected_live` when the key has not had an external edit.
                 step_touched.insert(k_pair.clone());
                 touched_by_undo_steps.insert(k_pair.clone(), sync_val.clone());
-                if !ext_keys.contains(&k_pair) {
+                if !ext_keys.contains(&k_pair) && !promoted_silent_planned.contains(&k_pair) {
                     expected_live.insert(k_pair, sync_val);
                 }
             }

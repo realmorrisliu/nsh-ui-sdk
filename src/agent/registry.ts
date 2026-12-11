@@ -1863,7 +1863,11 @@ async function expandRevealChain(
           freshActions,
           freshState
         );
-        if (!freshResolved) {
+        if (
+          !freshResolved ||
+          freshResolved.action !== resolved.action ||
+          !deepSameValue(freshResolved.args, resolved.args)
+        ) {
           return false;
         }
         resolved = freshResolved;
