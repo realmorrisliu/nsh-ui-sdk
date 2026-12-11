@@ -822,7 +822,7 @@ export function captureScopeFor(
 let nextWriteToken = 1;
 let activeInvokeWriteToken: number | undefined;
 let activeBatchCollector: ObservedChange[] | undefined;
-let activeDeferredObservers: ObservedChange[] | undefined;
+const deferredObserverStack: ObservedChange[][] = [];
 let deliveringToObservers = 0;
 const activeSettleCollectors: Array<{
   collector: ObservedChange[];
@@ -852,16 +852,17 @@ async function withExecutionTurn<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-function deliverObservedChangeToSubscribers(change: ObservedChange) {
+function deliverObservedChangeToSubscribers(
+  change: ObservedChange,
+  isolateErrors = false
+) {
   if (observeSubscriptions.size === 0) return;
   // Isolate observer delivery from active batch capture / write tokens so writes
   // triggered synchronously by `observe()` subscribers are NEVER captured into or
   // reconciled as part of the original `actBatch()`.
   const savedCollector = activeBatchCollector;
-  const savedDeferred = activeDeferredObservers;
   const savedToken = activeInvokeWriteToken;
   activeBatchCollector = undefined;
-  activeDeferredObservers = undefined;
   activeInvokeWriteToken = undefined;
   deliveringToObservers++;
   try {
@@ -882,12 +883,20 @@ function deliverObservedChangeToSubscribers(change: ObservedChange) {
           continue;
         }
       }
-      sub.listener(change);
+      if (isolateErrors) {
+        try {
+          sub.listener(change);
+        } catch {
+          // Isolate throwing subscribers during deferred batch flush so a completed
+          // mutation never fails or blocks subsequent subscribers.
+        }
+      } else {
+        sub.listener(change);
+      }
     }
   } finally {
     deliveringToObservers = Math.max(0, deliveringToObservers - 1);
     activeBatchCollector = savedCollector;
-    activeDeferredObservers = savedDeferred;
     activeInvokeWriteToken = savedToken;
   }
 }
@@ -923,7 +932,7 @@ function flushDeferredTsxObservers(
     if (secretNow) {
       ev = { ...ev, value: REDACTED, previous: REDACTED };
     }
-    deliverObservedChangeToSubscribers(ev);
+    deliverObservedChangeToSubscribers(ev, true);
   }
 }
 
@@ -952,14 +961,19 @@ function dispatchObservedChange(change: ObservedChange) {
       entry.lastWriteToken = ++nextWriteToken;
     }
   }
-  // Capture an independent snapshot into any active batch collector BEFORE invoking
-  // public observers so observer mutations cannot alter `actBatch().changes`, while
-  // isolating snapshot failures from action execution and preserving observer delivery.
+  // Capture an independent snapshot into any active batch collector / deferred observer
+  // queue BEFORE invoking public observers so in-place mutations or observer writes
+  // cannot alter either `actBatch().changes` or deferred subscriber payloads.
   const targetCollector =
     deliveringToObservers === 0
       ? (activeBatchCollector ?? settleTarget?.collector)
       : undefined;
-  if (targetCollector) {
+  const activeDeferred =
+    deliveringToObservers === 0 && deferredObserverStack.length > 0
+      ? deferredObserverStack[deferredObserverStack.length - 1]
+      : undefined;
+  let snapshotForBatch: ObservedChange | undefined;
+  if (targetCollector || activeDeferred) {
     let clonedVal: unknown;
     let clonedPrev: unknown;
     try {
@@ -972,20 +986,23 @@ function dispatchObservedChange(change: ObservedChange) {
     } catch {
       clonedPrev = change.previous;
     }
-    targetCollector.push({
+    snapshotForBatch = {
       ...change,
       value: clonedVal,
       previous: clonedPrev,
-    });
+    };
+  }
+  if (targetCollector && snapshotForBatch) {
+    targetCollector.push(snapshotForBatch);
   }
   // Defer observer delivery while an `actBatch` invocation is capturing/reconciling so
   // even silent subscriber writes (mutating backing state without calling `emitExternalChange`)
   // never leak into post-invoke or post-settle snapshot diffs.
-  if (deliveringToObservers === 0 && activeDeferredObservers) {
-    activeDeferredObservers.push(change);
+  if (activeDeferred && snapshotForBatch) {
+    activeDeferred.push(snapshotForBatch);
     return;
   }
-  deliverObservedChangeToSubscribers(change);
+  deliverObservedChangeToSubscribers(change, false);
 }
 
 export function ensureRegistryInstalled() {
@@ -2337,9 +2354,12 @@ async function expandRevealChain(
         }
         resolved = freshResolved;
       }
+      const preQueueRevAction = resolved.action;
+      const preQueueRevArgs = [...resolved.args];
       const revealOk = await withExecutionTurn(async () => {
         // Revalidate revealer & resolve fresh args once this execution turn starts so
-        // concurrent batches never invoke an unmounted, hidden, disabled, or confirm-gated revealer.
+        // concurrent batches never invoke an unmounted, hidden, disabled, confirm-gated,
+        // or policy-drifted revealer.
         if (
           entriesById.get(revealer.id) !== revealer ||
           isHidden(revealer) ||
@@ -2398,6 +2418,33 @@ async function expandRevealChain(
         ) {
           return true;
         }
+        // If `allow` authorized a specific action/args before queuing and the resolved
+        // revealer invocation changed while waiting for the turn, fail closed (reauthorize).
+        if (
+          options.allow &&
+          (turnResolved.action !== preQueueRevAction ||
+            !deepSameValue(turnResolved.args, preQueueRevArgs))
+        ) {
+          const freshReq: AgentActionRequest = {
+            ref: revealer.ref,
+            component: revealer.component,
+            label: readLabel(revealer),
+            section: revealer.scope.section,
+            action: turnResolved.action,
+            args: turnResolved.args,
+            confirm: revealer.scope.confirm,
+          };
+          const reDecision = await options.allow(freshReq);
+          if (
+            reDecision !== true ||
+            entriesById.get(revealer.id) !== revealer ||
+            isHidden(revealer) ||
+            isDisabled(revealer) ||
+            revealer.scope.confirm
+          ) {
+            return false;
+          }
+        }
 
         let ok = true;
         const revealWriteToken = ++nextWriteToken;
@@ -2406,8 +2453,7 @@ async function expandRevealChain(
           : undefined;
         const revealChangeStart = batchChanges ? batchChanges.length : 0;
         const deferredQueue = batchChanges ? ([] as ObservedChange[]) : undefined;
-        const prevDeferred = activeDeferredObservers;
-        if (deferredQueue) activeDeferredObservers = deferredQueue;
+        if (deferredQueue) deferredObserverStack.push(deferredQueue);
         try {
           const prevCollector = activeBatchCollector;
           activeBatchCollector = batchChanges;
@@ -2496,15 +2542,18 @@ async function expandRevealChain(
           }
           return true;
         } finally {
-          activeDeferredObservers = prevDeferred;
-          if (deferredQueue && deferredQueue.length > 0) {
-            const revealSecrets = new Set<string>();
-            if (revealBefore) {
-              for (const [ref, snap] of revealBefore) {
-                if (snap.secret) revealSecrets.add(ref);
+          if (deferredQueue) {
+            const idx = deferredObserverStack.lastIndexOf(deferredQueue);
+            if (idx >= 0) deferredObserverStack.splice(idx, 1);
+            if (deferredQueue.length > 0) {
+              const revealSecrets = new Set<string>();
+              if (revealBefore) {
+                for (const [ref, snap] of revealBefore) {
+                  if (snap.secret) revealSecrets.add(ref);
+                }
               }
+              flushDeferredTsxObservers(deferredQueue, revealSecrets);
             }
-            flushDeferredTsxObservers(deferredQueue, revealSecrets);
           }
         }
       });
@@ -3505,6 +3554,71 @@ export function createAgentRegistryApi(): Agent {
           detail:
             "Control gained or changed confirmation requirement while queued; fresh confirmation required",
         };
+      } else if (
+        options.allow &&
+        (turnResolved.action !== authReq.action ||
+          !deepSameValue(finalArgs, authReq.args))
+      ) {
+        // Reauthorize with the host `allow` policy whenever state-dependent resolution
+        // (e.g. concurrent `toggle` flipping `setChecked(true)` -> `setChecked(false)`)
+        // changed the effective action or arguments while queued for this turn.
+        const freshReq: AgentActionRequest = {
+          ref: entry.ref,
+          component: entry.component,
+          label: readLabel(entry),
+          section: entry.scope.section,
+          action: turnResolved.action,
+          args: [...finalArgs],
+          confirm: entry.scope.confirm,
+        };
+        const reDecision = await options.allow(freshReq);
+        if (reDecision !== true) {
+          return {
+            ok: false,
+            ref: entry.ref,
+            action: step.action,
+            error: "confirmation-denied",
+          };
+        }
+        // Re-verify control liveness and non-drift after awaiting reauthorization.
+        if (entriesById.get(entry.id) !== entry || isHidden(entry)) {
+          return {
+            ok: false,
+            ref: entry.ref,
+            action: step.action,
+            error: "not-found",
+          };
+        }
+        if (isDisabled(entry)) {
+          return {
+            ok: false,
+            ref: entry.ref,
+            action: step.action,
+            error: "disabled",
+          };
+        }
+        const postReauthState = readRawState(entry);
+        const postReauthResolved = resolveActionSynonym(
+          step.action,
+          rawArgs,
+          listActions(entry),
+          postReauthState
+        );
+        if (
+          !postReauthResolved ||
+          postReauthResolved.action !== turnResolved.action ||
+          !deepSameValue(postReauthResolved.args, turnResolved.args) ||
+          entry.scope.confirm !== freshReq.confirm
+        ) {
+          return {
+            ok: false,
+            ref: entry.ref,
+            action: step.action,
+            error: "confirmation-denied",
+            detail:
+              "Live control state changed during reauthorization; fresh confirmation required",
+          };
+        }
       }
 
       const beforeVersion = entry.instance?.store.version();
@@ -3526,8 +3640,7 @@ export function createAgentRegistryApi(): Agent {
       let ok = true;
       let error: string | undefined;
       const deferredQueue = batchChanges ? ([] as ObservedChange[]) : undefined;
-      const prevDeferred = activeDeferredObservers;
-      if (deferredQueue) activeDeferredObservers = deferredQueue;
+      if (deferredQueue) deferredObserverStack.push(deferredQueue);
 
       try {
         // Capture strictly during the synchronous `withSource("agent", ...)` invocation window
@@ -3701,15 +3814,18 @@ export function createAgentRegistryApi(): Agent {
           }
         }
       } finally {
-        activeDeferredObservers = prevDeferred;
-        if (deferredQueue && deferredQueue.length > 0) {
-          const preSecrets = new Set<string>();
-          if (beforeVisibleStates) {
-            for (const [ref, snap] of beforeVisibleStates) {
-              if (snap.secret) preSecrets.add(ref);
+        if (deferredQueue) {
+          const idx = deferredObserverStack.lastIndexOf(deferredQueue);
+          if (idx >= 0) deferredObserverStack.splice(idx, 1);
+          if (deferredQueue.length > 0) {
+            const preSecrets = new Set<string>();
+            if (beforeVisibleStates) {
+              for (const [ref, snap] of beforeVisibleStates) {
+                if (snap.secret) preSecrets.add(ref);
+              }
             }
+            flushDeferredTsxObservers(deferredQueue, preSecrets);
           }
-          flushDeferredTsxObservers(deferredQueue, preSecrets);
         }
       }
 

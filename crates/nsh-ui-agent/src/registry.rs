@@ -1869,11 +1869,16 @@ impl AgentRegistry {
         } else {
             None
         };
-        for sub in subs {
-            if matches_observe_options(&change, &sub.options) {
-                (sub.listener)(&change);
+        // Reset ambient `ChangeSource` to `Programmatic` while invoking subscribers so
+        // observer-triggered writes (e.g. via `emit_change_auto`) never inherit `Agent`
+        // and pollute `AgentHistory`, while preserving `change.source` on the delivered event.
+        with_source(ChangeSource::Programmatic, || {
+            for sub in subs {
+                if matches_observe_options(&change, &sub.options) {
+                    (sub.listener)(&change);
+                }
             }
-        }
+        });
     }
 
     /// Records a commit event on component `id` for settle verification.
