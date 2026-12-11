@@ -1444,6 +1444,54 @@ interface VisibleInvokeSnapshot {
   secret: boolean;
 }
 
+function isJsonNativeValue(
+  value: unknown,
+  seen: Set<object> = new Set()
+): boolean {
+  if (
+    value === null ||
+    typeof value === "boolean" ||
+    typeof value === "string"
+  ) {
+    return true;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value);
+  }
+  if (typeof value !== "object") {
+    return false;
+  }
+  if (seen.has(value)) {
+    return false;
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        if (!(i in value) || !isJsonNativeValue(value[i], seen)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      return false;
+    }
+    if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
+      return false;
+    }
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      if (!isJsonNativeValue((value as Record<string, unknown>)[key], seen)) {
+        return false;
+      }
+    }
+    return true;
+  } finally {
+    seen.delete(value);
+  }
+}
+
 function cloneStateValue(
   value: unknown,
   seen: Map<object, unknown> = new Map()
@@ -2437,13 +2485,22 @@ export function createAgentRegistryApi(): Agent {
       args: authArgs,
       confirm: targetConfirm,
     };
-    // Immutable serialized snapshot of the exact approved arguments when JSON-serializable,
-    // without rejecting non-JSON in-process arguments (e.g. bigint) on unconfirmed actions.
+    // Build ONE immutable JSON-native request snapshot for confirmation/approval flows
+    // (rejecting lossy values like Date/Map/Set/NaN/undefined/bigint/cycles on guarded
+    // paths while allowing non-JSON in-process arguments on unconfirmed actions).
     let approvedArgsJson: string | undefined;
-    try {
-      approvedArgsJson = JSON.stringify(authArgs);
-    } catch {
-      approvedArgsJson = undefined;
+    let authSnapshotReq: AgentActionRequest | undefined;
+    if (isJsonNativeValue(authArgs)) {
+      try {
+        approvedArgsJson = JSON.stringify(authArgs);
+        authSnapshotReq = {
+          ...authReq,
+          args: JSON.parse(approvedArgsJson) as unknown[],
+        };
+      } catch {
+        approvedArgsJson = undefined;
+        authSnapshotReq = undefined;
+      }
     }
 
     const effectiveTwoPhase = options.twoPhaseConfirm ?? twoPhaseConfirm;
@@ -2465,18 +2522,18 @@ export function createAgentRegistryApi(): Agent {
         };
       }
       if (decision === "require-host-approval") {
-        if (approvedArgsJson === undefined) {
+        if (approvedArgsJson === undefined || !authSnapshotReq) {
           return {
             ok: false,
             ref: targetRef,
             action: step.action,
             error: "confirmation-denied",
-            detail: "Host approval requires JSON-serializable arguments",
+            detail: "Host approval requires strictly JSON-native arguments",
           };
         }
         const nowSecs = Math.floor(Date.now() / 1000);
         pruneSharedExpiredApprovals(nowSecs);
-        const prompt = authReq.confirm ?? "Host approval required";
+        const prompt = authSnapshotReq.confirm ?? "Host approval required";
         if (step.approvalId !== undefined) {
           const rec = sharedHostApprovals.get(step.approvalId);
           if (!rec) {
@@ -2489,10 +2546,10 @@ export function createAgentRegistryApi(): Agent {
             };
           }
           if (
-            rec.info.request.ref !== authReq.ref ||
-            rec.info.request.action !== authReq.action ||
+            rec.info.request.ref !== authSnapshotReq.ref ||
+            rec.info.request.action !== authSnapshotReq.action ||
             rec.argsJson !== approvedArgsJson ||
-            rec.info.request.confirm !== authReq.confirm
+            rec.info.request.confirm !== authSnapshotReq.confirm
           ) {
             return {
               ok: false,
@@ -2540,7 +2597,7 @@ export function createAgentRegistryApi(): Agent {
             };
           }
           const ttlSecs = Math.max(1, Math.ceil(effectiveTtl / 1000));
-          const { cloned, argsJson } = deepCloneActionRequest(authReq);
+          const { cloned, argsJson } = deepCloneActionRequest(authSnapshotReq);
           sharedHostApprovals.set(approvalId, {
             info: {
               id: approvalId,
@@ -2562,19 +2619,22 @@ export function createAgentRegistryApi(): Agent {
         }
       }
       if (decision === "require-confirmation") {
-        if (approvedArgsJson === undefined) {
+        if (approvedArgsJson === undefined || !authSnapshotReq) {
           return {
             ok: false,
             ref: targetRef,
             action: step.action,
             error: "confirmation-denied",
-            detail: "Confirmation requires JSON-serializable arguments",
+            detail: "Confirmation requires strictly JSON-native arguments",
           };
         }
         if (step.confirmToken !== undefined) {
           let v: { ok: true } | { ok: false; reason: ConfirmTokenError };
           try {
-            v = verifyAndConsumeConfirmToken(step.confirmToken, authReq);
+            v = verifyAndConsumeConfirmToken(
+              step.confirmToken,
+              authSnapshotReq
+            );
           } catch (err) {
             return {
               ok: false,
@@ -2598,7 +2658,7 @@ export function createAgentRegistryApi(): Agent {
         } else {
           let token: string;
           try {
-            token = mintConfirmToken(authReq, effectiveTtl);
+            token = mintConfirmToken(authSnapshotReq, effectiveTtl);
           } catch (err) {
             return {
               ok: false,
@@ -2608,31 +2668,34 @@ export function createAgentRegistryApi(): Agent {
               detail: err instanceof Error ? err.message : String(err),
             };
           }
-          effectiveHook?.(authReq, token);
+          effectiveHook?.(
+            deepCloneActionRequest(authSnapshotReq).cloned,
+            token
+          );
           return {
             ok: false,
             ref: targetRef,
             action: step.action,
             error: "confirmation-required",
             confirmToken: token,
-            detail: authReq.confirm ?? "Confirmation required",
+            detail: authSnapshotReq.confirm ?? "Confirmation required",
           };
         }
       }
     } else if (authReq.confirm !== undefined) {
       if (step.confirmToken !== undefined) {
-        if (approvedArgsJson === undefined) {
+        if (approvedArgsJson === undefined || !authSnapshotReq) {
           return {
             ok: false,
             ref: targetRef,
             action: step.action,
             error: "confirmation-denied",
-            detail: "Confirmation requires JSON-serializable arguments",
+            detail: "Confirmation requires strictly JSON-native arguments",
           };
         }
         let v: { ok: true } | { ok: false; reason: ConfirmTokenError };
         try {
-          v = verifyAndConsumeConfirmToken(step.confirmToken, authReq);
+          v = verifyAndConsumeConfirmToken(step.confirmToken, authSnapshotReq);
         } catch (err) {
           return {
             ok: false,
@@ -2654,18 +2717,18 @@ export function createAgentRegistryApi(): Agent {
         approvalBound = true;
         approvedValidatedArgs = JSON.parse(approvedArgsJson) as unknown[];
       } else if (effectiveTwoPhase) {
-        if (approvedArgsJson === undefined) {
+        if (approvedArgsJson === undefined || !authSnapshotReq) {
           return {
             ok: false,
             ref: targetRef,
             action: step.action,
             error: "confirmation-denied",
-            detail: "Confirmation requires JSON-serializable arguments",
+            detail: "Confirmation requires strictly JSON-native arguments",
           };
         }
         let token: string;
         try {
-          token = mintConfirmToken(authReq, effectiveTtl);
+          token = mintConfirmToken(authSnapshotReq, effectiveTtl);
         } catch (err) {
           return {
             ok: false,
@@ -2675,14 +2738,17 @@ export function createAgentRegistryApi(): Agent {
             detail: err instanceof Error ? err.message : String(err),
           };
         }
-        effectiveHook?.(authReq, token);
+        effectiveHook?.(
+          deepCloneActionRequest(authSnapshotReq).cloned,
+          token
+        );
         return {
           ok: false,
           ref: targetRef,
           action: step.action,
           error: "confirmation-required",
           confirmToken: token,
-          detail: authReq.confirm || "Confirmation required",
+          detail: authSnapshotReq.confirm || "Confirmation required",
         };
       } else {
         return {
@@ -2841,10 +2907,12 @@ export function createAgentRegistryApi(): Agent {
     // Ensure post-reveal / post-async live resolution still matches the approved target, action & args.
     if (approvalBound) {
       let finalArgsJson: string | undefined;
-      try {
-        finalArgsJson = JSON.stringify(finalArgs);
-      } catch {
-        finalArgsJson = undefined;
+      if (isJsonNativeValue(finalArgs)) {
+        try {
+          finalArgsJson = JSON.stringify(finalArgs);
+        } catch {
+          finalArgsJson = undefined;
+        }
       }
       if (
         entry.ref !== authReq.ref ||

@@ -27,6 +27,9 @@ pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// Upper bound for server-to-client IPC responses (`snapshot` / `query` / large `act` results),
 /// keeping responses bounded against OOM while supporting full-list `query` and large trees.
 pub const MAX_RESPONSE_LINE_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on pending out-of-band observe events buffered inside an [`IpcClient`]
+/// while awaiting request/response frames so high-frequency emitters cannot exhaust memory.
+const MAX_BUFFERED_EVENTS: usize = 512;
 
 /// Maximum queued outbound `observe` events per IPC session before dropping a stalled subscriber.
 pub const OBSERVE_CHANNEL_CAPACITY: usize = 64;
@@ -1964,6 +1967,9 @@ impl IpcClient {
                     if val.get("event").is_some() {
                         let ev: IpcEvent = serde_json::from_value(val)
                             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                        if self.buffered_events.len() >= MAX_BUFFERED_EVENTS {
+                            self.buffered_events.pop_front();
+                        }
                         self.buffered_events.push_back(ev);
                         continue;
                     }

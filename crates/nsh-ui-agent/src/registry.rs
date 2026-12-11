@@ -3337,30 +3337,31 @@ impl AgentRegistry {
                     let _cap = CaptureScopeGuard::enter(self.instance_id());
                     let out = with_source(exec_source, || handler.invoke(&ctx, &resolved.args));
                     self.scrub_captured_secret_events(&rev_secret_refs_before, reveal_change_start);
-                    if !matches!(out, ActionOutcome::Ok) {
-                        let rev_still_mounted = {
-                            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                            inner
-                                .entries_by_id
-                                .get(&revealer.id)
-                                .is_some_and(|e| e.token == revealer.token)
-                        };
-                        if rev_still_mounted && !is_hidden(&revealer) {
-                            let rev_was_secret = is_secret(&revealer, &rev_before_state);
-                            let rev_after_raw = read_raw_state(&revealer);
-                            let rev_secret = rev_was_secret || is_secret(&revealer, &rev_after_raw);
-                            let rev_after_comp = serialize_entry(&revealer);
-                            self.append_diff_into_batch(
-                                &revealer,
-                                &rev_before_state,
-                                &rev_before_comp,
-                                &rev_after_raw,
-                                &rev_after_comp,
-                                rev_secret,
-                                reveal_change_start,
-                                exec_source,
-                            );
-                        }
+                    // Capture synchronous revealer transitions before `run_settle` (even on
+                    // `Ok`) so an unrelated programmatic settle event on the revealer cannot
+                    // erase the reveal's synchronous state change.
+                    let rev_still_mounted = {
+                        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        inner
+                            .entries_by_id
+                            .get(&revealer.id)
+                            .is_some_and(|e| e.token == revealer.token)
+                    };
+                    if rev_still_mounted && !is_hidden(&revealer) {
+                        let rev_was_secret = is_secret(&revealer, &rev_before_state);
+                        let rev_after_raw = read_raw_state(&revealer);
+                        let rev_secret = rev_was_secret || is_secret(&revealer, &rev_after_raw);
+                        let rev_after_comp = serialize_entry(&revealer);
+                        self.append_diff_into_batch(
+                            &revealer,
+                            &rev_before_state,
+                            &rev_before_comp,
+                            &rev_after_raw,
+                            &rev_after_comp,
+                            rev_secret,
+                            reveal_change_start,
+                            exec_source,
+                        );
                     }
                     out
                 };
