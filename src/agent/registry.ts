@@ -785,6 +785,7 @@ export function captureScopeFor(
 
 let nextWriteToken = 1;
 let activeInvokeWriteToken: number | undefined;
+let activeBatchCollector: ObservedChange[] | undefined;
 
 function dispatchObservedChange(change: ObservedChange) {
   // Stamp the entry's write token on writes from outside the currently settling agent
@@ -798,6 +799,15 @@ function dispatchObservedChange(change: ObservedChange) {
     } else if (change.source !== "agent") {
       entry.lastWriteToken = ++nextWriteToken;
     }
+  }
+  // Capture an independent snapshot into any active batch collector BEFORE invoking
+  // public observers so observer mutations cannot alter `actBatch().changes`.
+  if (activeBatchCollector) {
+    activeBatchCollector.push({
+      ...change,
+      value: cloneStateValue(change.value),
+      previous: cloneStateValue(change.previous),
+    });
   }
   const snapshotChange: ObservedChange = {
     ...change,
@@ -1818,11 +1828,8 @@ async function expandRevealChain(
         ? snapshotVisibleRedactedStates()
         : undefined;
       const revealChangeStart = batchChanges ? batchChanges.length : 0;
-      const unsubReveal = batchChanges
-        ? addObserveListener((ch) => {
-            batchChanges.push(ch);
-          })
-        : undefined;
+      const prevCollector = activeBatchCollector;
+      activeBatchCollector = batchChanges;
       const prevToken = activeInvokeWriteToken;
       activeInvokeWriteToken = revealWriteToken;
       revealer.lastWriteToken = revealWriteToken;
@@ -1845,7 +1852,7 @@ async function expandRevealChain(
         });
       } finally {
         activeInvokeWriteToken = prevToken;
-        unsubReveal?.();
+        activeBatchCollector = prevCollector;
       }
       if (batchChanges && revealBefore) {
         finalizeTsxInvokeChanges(
@@ -2673,14 +2680,11 @@ export function createAgentRegistryApi(): Agent {
     let ok = true;
     let error: string | undefined;
 
-    // Subscribe strictly during the synchronous `withSource("agent", ...)` invocation window
-    // so async `allow` waits or concurrent batches never leak unrelated pointer/agent events
-    // into this batch's `changes`.
-    const unsubInvoke = batchChanges
-      ? addObserveListener((ch) => {
-          batchChanges.push(ch);
-        })
-      : undefined;
+    // Capture strictly during the synchronous `withSource("agent", ...)` invocation window
+    // directly before public observers run so async `allow` waits, concurrent batches, or
+    // mutating observers never leak into or alter this batch's `changes`.
+    const prevBatchCollector = activeBatchCollector;
+    activeBatchCollector = batchChanges;
     const prevActiveToken = activeInvokeWriteToken;
     activeInvokeWriteToken = myWriteToken;
     try {
@@ -2711,7 +2715,7 @@ export function createAgentRegistryApi(): Agent {
       });
     } finally {
       activeInvokeWriteToken = prevActiveToken;
-      unsubInvoke?.();
+      activeBatchCollector = prevBatchCollector;
     }
 
     // Diff synchronous invocation effects immediately (BEFORE async `settleTick` timers)

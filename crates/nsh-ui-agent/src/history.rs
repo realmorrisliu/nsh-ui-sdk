@@ -674,19 +674,24 @@ impl AgentHistory {
                     limit: Some(0),
                     ..Default::default()
                 });
-                let Some(step) = snap_now
-                    .iter()
-                    .find(|c| c.r#ref == *ref_id)
-                    .and_then(|comp| {
-                        resolve_inverse_step(
-                            &self.registry,
-                            ref_id,
-                            key,
-                            expected_prev.clone(),
-                            comp,
-                        )
-                    })
-                else {
+                let comp_now = snap_now.iter().find(|c| c.r#ref == *ref_id);
+                let live_val = comp_now
+                    .and_then(|c| c.state.get(key))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let expected_val = expected_live
+                    .get(&(ref_id.clone(), key.clone()))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                if live_val != expected_val {
+                    // A settle callback or external actor silently modified this key after
+                    // the clobbering inverse setter returned; preserve the newer value.
+                    skipped_due_to_conflict.insert(idx);
+                    continue;
+                }
+                let Some(step) = comp_now.and_then(|comp| {
+                    resolve_inverse_step(&self.registry, ref_id, key, expected_prev.clone(), comp)
+                }) else {
                     continue;
                 };
                 let (retry_res, sync_touched) = run_single_undo_step(&step);

@@ -575,7 +575,10 @@ function createSlotRenderer<
     const renderElement = (): JSX.Element => {
       const derivedTestId = (): string | undefined => {
         const explicitRestTestId = (rest as { testID?: string }).testID;
-        if (explicitRestTestId !== undefined) return explicitRestTestId;
+        if (typeof explicitRestTestId === "string") {
+          const trimmed = explicitRestTestId.trim();
+          return trimmed || undefined;
+        }
         const rootOpts = instance.options() as Record<string, unknown>;
         const rootTestId =
           typeof rootOpts.testID === "string" && rootOpts.testID.trim()

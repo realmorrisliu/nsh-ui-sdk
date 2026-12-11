@@ -2926,9 +2926,14 @@ impl AgentRegistry {
             if let Some(before_map) = before_sync_values {
                 let after_map = self.snapshot_all_state_values();
                 let mut touched = Vec::new();
-                for (pair, after_v) in after_map {
-                    if before_map.get(&pair) != Some(&after_v) {
-                        touched.push((pair, after_v));
+                for (pair, after_v) in &after_map {
+                    if before_map.get(pair) != Some(after_v) {
+                        touched.push((pair.clone(), after_v.clone()));
+                    }
+                }
+                for pair in before_map.keys() {
+                    if !after_map.contains_key(pair) {
+                        touched.push((pair.clone(), Value::Null));
                     }
                 }
                 if !touched.is_empty() {

@@ -1089,6 +1089,8 @@ impl McpBridge {
 
         let mut changes = Vec::new();
         const PREDICATE_RESERVE: Duration = Duration::from_millis(25);
+        const PREDICATE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+        let mut next_predicate_poll = Instant::now() + PREDICATE_POLL_INTERVAL;
         loop {
             let Some(rem) = remaining_budget(deadline) else {
                 // Deadline expired: drop connection immediately (server prunes subscription).
@@ -1098,6 +1100,42 @@ impl McpBridge {
                     "changes": changes
                 }));
             };
+            // Re-evaluate `expect` predicates on a fixed cadence independently of unrelated
+            // event traffic so busy streams cannot starve non-emitting status checks.
+            if let (Some(r), Some(exp)) = (expect_selector.as_deref(), expected.as_ref())
+                && rem > PREDICATE_RESERVE
+                && Instant::now() >= next_predicate_poll
+            {
+                next_predicate_poll = Instant::now() + PREDICATE_POLL_INTERVAL;
+                let id = next_req_id();
+                match check_expect(&mut wait_client, id, r, exp, deadline) {
+                    Ok(Some((true, _))) => {
+                        let unsub_id = next_req_id();
+                        unobserve_within_budget(&mut wait_client, unsub_id, deadline);
+                        return Ok(json!({
+                            "matched": true,
+                            "changes": changes
+                        }));
+                    }
+                    Ok(None) => {
+                        return Ok(json!({
+                            "matched": false,
+                            "timedOut": true,
+                            "changes": changes
+                        }));
+                    }
+                    Ok(Some((false, Some(canon)))) if !target_is_literal_ref => {
+                        resolved_runtime_ref = Some(canon);
+                    }
+                    Ok(Some((false, _))) => {}
+                    Err(e) => {
+                        let unsub_id = next_req_id();
+                        unobserve_within_budget(&mut wait_client, unsub_id, deadline);
+                        return Err(e);
+                    }
+                }
+                continue;
+            }
             // When waiting on an `expect` predicate in the tail window, check the predicate
             // without returning early on false; keep waiting for events or rechecks until
             // the actual deadline expires.
@@ -1172,14 +1210,16 @@ impl McpBridge {
                     }
                 }
             }
-            let slice_cap = if expected.is_some() {
-                rem.saturating_sub(PREDICATE_RESERVE)
-                    .min(Duration::from_millis(50))
-                    .max(Duration::from_millis(1))
+            let now = Instant::now();
+            let slice_deadline = if expected.is_some() {
+                let tail_start = deadline
+                    .checked_sub(PREDICATE_RESERVE)
+                    .unwrap_or(deadline)
+                    .max(now + Duration::from_millis(1));
+                next_predicate_poll.min(tail_start).min(deadline)
             } else {
-                rem.min(Duration::from_millis(100))
+                now + rem.min(Duration::from_millis(100))
             };
-            let slice_deadline = Instant::now() + slice_cap;
             match wait_client.read_event_until(slice_deadline) {
                 Ok(ev) => {
                     if ev.subscription_id != sub_id {
@@ -1501,7 +1541,7 @@ fn matches_change_target(change: &nsh_ui_agent::ObservedChange, raw_target: &str
     if change.r#ref == raw_target || change.id == raw_target {
         return true;
     }
-    if let Some((sec_part, label_part)) = raw_target.rsplit_once('>') {
+    if let Some((sec_part, label_part)) = raw_target.rsplit_once(" > ") {
         let sec_needle = sec_part.trim().to_lowercase();
         let label_needle = label_part.trim().to_lowercase();
         if !sec_needle.is_empty() && !label_needle.is_empty() {
