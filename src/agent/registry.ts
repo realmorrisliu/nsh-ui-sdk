@@ -779,6 +779,14 @@ export function captureScopeFor(
 }
 
 function dispatchObservedChange(change: ObservedChange) {
+  // Bump per-ref invocation epoch on non-agent writes so an overlapping pointer/keyboard
+  // edit during an async settle window is never attributed to an in-flight agent batch.
+  if (change.source !== "agent") {
+    invocationEpochByRef.set(
+      change.ref,
+      (invocationEpochByRef.get(change.ref) ?? 0) + 1
+    );
+  }
   for (const sub of [...observeSubscriptions]) {
     const opts = sub.options;
     if (opts) {
@@ -2069,7 +2077,18 @@ export function createAgentRegistryApi(): Agent {
           sharedHostApprovals.delete(step.approvalId);
           approvalBound = true;
         } else {
-          const approvalId = generateApprovalId();
+          let approvalId: string;
+          try {
+            approvalId = generateApprovalId();
+          } catch (err) {
+            return {
+              ok: false,
+              ref: targetRef,
+              action: step.action,
+              error: "confirmation-denied",
+              detail: err instanceof Error ? err.message : String(err),
+            };
+          }
           const ttlSecs = Math.max(1, Math.ceil(effectiveTtl / 1000));
           const { cloned, argsJson } = deepCloneActionRequest(authReq);
           sharedHostApprovals.set(approvalId, {
@@ -2094,7 +2113,18 @@ export function createAgentRegistryApi(): Agent {
       }
       if (decision === "require-confirmation") {
         if (step.confirmToken !== undefined) {
-          const v = verifyAndConsumeConfirmToken(step.confirmToken, authReq);
+          let v: { ok: true } | { ok: false; reason: ConfirmTokenError };
+          try {
+            v = verifyAndConsumeConfirmToken(step.confirmToken, authReq);
+          } catch (err) {
+            return {
+              ok: false,
+              ref: targetRef,
+              action: step.action,
+              error: "confirmation-denied",
+              detail: err instanceof Error ? err.message : String(err),
+            };
+          }
           if (!v.ok) {
             return {
               ok: false,
@@ -2106,7 +2136,18 @@ export function createAgentRegistryApi(): Agent {
           }
           approvalBound = true;
         } else {
-          const token = mintConfirmToken(authReq, effectiveTtl);
+          let token: string;
+          try {
+            token = mintConfirmToken(authReq, effectiveTtl);
+          } catch (err) {
+            return {
+              ok: false,
+              ref: targetRef,
+              action: step.action,
+              error: "confirmation-denied",
+              detail: err instanceof Error ? err.message : String(err),
+            };
+          }
           effectiveHook?.(authReq, token);
           return {
             ok: false,
@@ -2120,7 +2161,18 @@ export function createAgentRegistryApi(): Agent {
       }
     } else if (authReq.confirm !== undefined) {
       if (step.confirmToken !== undefined) {
-        const v = verifyAndConsumeConfirmToken(step.confirmToken, authReq);
+        let v: { ok: true } | { ok: false; reason: ConfirmTokenError };
+        try {
+          v = verifyAndConsumeConfirmToken(step.confirmToken, authReq);
+        } catch (err) {
+          return {
+            ok: false,
+            ref: targetRef,
+            action: step.action,
+            error: "confirmation-denied",
+            detail: err instanceof Error ? err.message : String(err),
+          };
+        }
         if (!v.ok) {
           return {
             ok: false,
@@ -2132,7 +2184,18 @@ export function createAgentRegistryApi(): Agent {
         }
         approvalBound = true;
       } else if (effectiveTwoPhase) {
-        const token = mintConfirmToken(authReq, effectiveTtl);
+        let token: string;
+        try {
+          token = mintConfirmToken(authReq, effectiveTtl);
+        } catch (err) {
+          return {
+            ok: false,
+            ref: targetRef,
+            action: step.action,
+            error: "confirmation-denied",
+            detail: err instanceof Error ? err.message : String(err),
+          };
+        }
         effectiveHook?.(authReq, token);
         return {
           ok: false,

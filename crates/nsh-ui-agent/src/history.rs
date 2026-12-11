@@ -259,12 +259,11 @@ impl AgentHistory {
             if broken_chain || current_val != expected_current {
                 conflicts += 1;
                 let restore_user_step =
-                    resolve_inverse_step(&ref_id, &key, current_val.clone(), &comp.actions);
+                    resolve_inverse_step(&ref_id, &key, current_val.clone(), comp);
                 protected_conflicts.push((ref_id, key, current_val, restore_user_step));
                 continue;
             }
-            let Some(step) = resolve_inverse_step(&ref_id, &key, prev.clone(), &comp.actions)
-            else {
+            let Some(step) = resolve_inverse_step(&ref_id, &key, prev.clone(), comp) else {
                 skipped += 1;
                 continue;
             };
@@ -434,14 +433,39 @@ fn resolve_inverse_step(
     ref_id: &str,
     key: &str,
     prev: Value,
-    available_actions: &[String],
+    comp: &crate::types::AgentComponent,
 ) -> Option<AgentStep> {
-    let has = |name: &str| available_actions.iter().any(|a| a == name);
+    let has = |name: &str| comp.actions.iter().any(|a| a == name);
     match key {
         "value" => {
             if prev.is_null() {
-                if has("clear") {
+                if has("clearSelection") {
+                    Some(AgentStep::new(ref_id, "clearSelection"))
+                } else if has("clear") && comp.component != "combobox" {
                     Some(AgentStep::new(ref_id, "clear"))
+                } else {
+                    None
+                }
+            } else if prev.as_str() == Some("") {
+                // On collection controls with items (e.g. closed combobox/select), `""` may
+                // represent "no selection" rather than an actual item; only send `setValue("")`
+                // if there are no items or `""` is an enabled item, otherwise use `clearSelection`.
+                let empty_is_valid_value = comp.items.as_ref().is_none_or(|items| {
+                    items.is_empty()
+                        || items
+                            .iter()
+                            .any(|item| !item.is_disabled() && item.value.is_empty())
+                });
+                if !empty_is_valid_value {
+                    if has("clearSelection") {
+                        Some(AgentStep::new(ref_id, "clearSelection"))
+                    } else {
+                        None
+                    }
+                } else if has("setValue") {
+                    Some(AgentStep::new(ref_id, "setValue").with_arg(prev))
+                } else if has("select") {
+                    Some(AgentStep::new(ref_id, "select").with_arg(prev))
                 } else {
                     None
                 }

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use nsh_ui_agent::ipc::{
     DiscoveredSocket, IpcClient, default_socket_dir, default_socket_path, discover_sockets_in,
+    discover_sockets_in_until,
 };
 use nsh_ui_agent::{IpcId, IpcRequest, mcp_tool_definitions};
 use serde_json::{Value, json};
@@ -76,15 +77,28 @@ pub fn resolve_socket_path_in(
     app_name: Option<&str>,
     discovery_dir: &Path,
 ) -> Result<PathBuf, String> {
+    resolve_socket_path_bounded(explicit_socket, app_name, discovery_dir, None)
+}
+
+fn resolve_socket_path_bounded(
+    explicit_socket: Option<&str>,
+    app_name: Option<&str>,
+    discovery_dir: &Path,
+    overall_deadline: Option<Instant>,
+) -> Result<PathBuf, String> {
     if let Some(sock) = explicit_socket.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(PathBuf::from(sock));
     }
+    let discover = |dir: &Path| match overall_deadline {
+        Some(dl) => discover_sockets_in_until(dir, dl),
+        None => list_live_sockets_in(dir),
+    };
     if let Some(app) = app_name {
         let trimmed = app.trim();
         if trimmed.is_empty() {
             return Err("application name for `--app` cannot be empty".to_string());
         }
-        let discovered = list_live_sockets_in(discovery_dir);
+        let discovered = discover(discovery_dir);
         let matches: Vec<&DiscoveredSocket> = discovered
             .iter()
             .filter(|s| {
@@ -145,7 +159,7 @@ pub fn resolve_socket_path_in(
             return Ok(PathBuf::from(trimmed));
         }
     }
-    let discovered = list_live_sockets_in(discovery_dir);
+    let discovered = discover(discovery_dir);
     if discovered.len() == 1 {
         return Ok(discovered[0].path.clone());
     }
@@ -318,18 +332,20 @@ impl McpBridge {
     }
 
     /// If `--app` selector is configured, rediscovers the app's current live socket
-    /// (supporting PID-based socket path changes across app restarts).
-    fn refresh_socket_path_if_app_selected(&mut self) {
+    /// (optionally bounded by an absolute `deadline`).
+    fn refresh_socket_path_if_app_selected(&mut self, deadline: Option<Instant>) {
         if let Some((ref app, ref dir)) = self.config.app_selector
-            && let Ok(updated) = resolve_socket_path_in(None, Some(app), dir)
+            && let Ok(updated) = resolve_socket_path_bounded(None, Some(app), dir, deadline)
         {
             self.config.socket_path = updated;
         }
     }
 
     /// Sends one `nsh-agent/0.3` request to the Unix domain socket, transparently
-    /// reconnecting once (and rediscovering PID-based sockets when `--app` was used)
-    /// if an existing connection was closed by an app restart.
+    /// reconnecting once for read-only calls if an existing connection was closed by an
+    /// app restart. In-flight `act` mutations are NEVER replayed automatically against a
+    /// replacement process because runtime refs may differ and the original mutation may
+    /// already have executed.
     fn call_ipc(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let req_id = IpcId::Number(self.next_ipc_id);
         self.next_ipc_id = self.next_ipc_id.saturating_add(1);
@@ -340,7 +356,7 @@ impl McpBridge {
             let client = match IpcClient::connect(&self.config.socket_path, self.config.timeout) {
                 Ok(c) => c,
                 Err(_) if self.config.app_selector.is_some() => {
-                    self.refresh_socket_path_if_app_selected();
+                    self.refresh_socket_path_if_app_selected(None);
                     IpcClient::connect(&self.config.socket_path, self.config.timeout).map_err(
                         |err| {
                             format!(
@@ -368,9 +384,16 @@ impl McpBridge {
         let resp = match first_attempt {
             Ok(r) => r,
             Err(first_err) if had_existing => {
-                // Target app likely restarted (possibly with a new PID socket); rediscover and reconnect once.
+                // Drop stale socket handle and refresh path for subsequent calls.
                 self.client = None;
-                self.refresh_socket_path_if_app_selected();
+                self.refresh_socket_path_if_app_selected(None);
+                // Never replay an in-flight `act` mutation on reconnect: the original
+                // process may have executed it and a new PID may assign different refs.
+                if method == "act" {
+                    return Err(format!(
+                        "Lost IPC connection during in-flight `act` ({first_err}); refusing to replay mutation automatically — inspect state via `nsh_snapshot` before retrying"
+                    ));
+                }
                 let mut fresh = IpcClient::connect(&self.config.socket_path, self.config.timeout)
                     .map_err(|conn_err| {
                     format!(
@@ -506,7 +529,14 @@ impl McpBridge {
         let mut wait_client = match IpcClient::connect_until(&self.config.socket_path, deadline) {
             Ok(client) => client,
             Err(_) if self.config.app_selector.is_some() => {
-                self.refresh_socket_path_if_app_selected();
+                self.refresh_socket_path_if_app_selected(Some(deadline));
+                if Instant::now() >= deadline {
+                    return Ok(json!({
+                        "matched": false,
+                        "timedOut": true,
+                        "changes": []
+                    }));
+                }
                 match IpcClient::connect_until(&self.config.socket_path, deadline) {
                     Ok(client) => client,
                     Err(err)

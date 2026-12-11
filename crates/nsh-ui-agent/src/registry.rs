@@ -2162,6 +2162,7 @@ impl AgentRegistry {
             stopped_at,
             appeared,
             changes,
+            changes_truncated: None,
             results,
         }
     }
@@ -2687,6 +2688,7 @@ impl AgentRegistry {
 
         // Stage 7: Capture pre-action state and invoke under source = "agent".
         let before_state = read_raw_state(&entry);
+        let before_comp = serialize_entry(&entry);
         let before_version = entry.version.as_ref().map(|f| f());
         let (before_commit, before_change) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2797,11 +2799,6 @@ impl AgentRegistry {
 
             if ok && !is_pending && still_mounted && !is_hidden(&entry) {
                 let was_secret = is_secret(&entry, &before_state);
-                let before_comp = {
-                    let mut tmp = serialize_entry(&entry);
-                    tmp.state = before_state.clone();
-                    tmp
-                };
                 let _cap = CaptureScopeGuard::enter(self.instance_id());
                 self.emit_auto_observe_diff(
                     &entry,

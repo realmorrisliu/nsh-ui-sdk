@@ -482,11 +482,35 @@ fn infer_app_from_filename(path: &Path) -> Option<String> {
 /// Scans `dir` for live `nsh-agent/0.3` `.sock` Unix domain sockets by sending a
 /// short-timeout `ping` probe to each candidate, skipping stale or unresponsive files.
 pub fn discover_sockets_in(dir: &Path, probe_timeout: Duration) -> Vec<DiscoveredSocket> {
+    discover_sockets_in_bounded(dir, probe_timeout, None)
+}
+
+/// Scans `dir` for live `nsh-agent/0.3` sockets while enforcing a single overall `deadline`
+/// across all candidate probes (stopping immediately once `deadline` expires).
+pub fn discover_sockets_in_until(dir: &Path, deadline: Instant) -> Vec<DiscoveredSocket> {
+    discover_sockets_in_bounded(dir, Duration::from_millis(300), Some(deadline))
+}
+
+fn discover_sockets_in_bounded(
+    dir: &Path,
+    per_probe_timeout: Duration,
+    overall_deadline: Option<Instant>,
+) -> Vec<DiscoveredSocket> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut found = Vec::new();
     for entry in entries.flatten() {
+        let now = Instant::now();
+        let deadline = match overall_deadline {
+            Some(dl) => {
+                if now >= dl {
+                    break;
+                }
+                (now + per_probe_timeout).min(dl)
+            }
+            None => now + per_probe_timeout,
+        };
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("sock") {
             continue;
@@ -497,7 +521,6 @@ pub fn discover_sockets_in(dir: &Path, probe_timeout: Duration) -> Vec<Discovere
         if !meta.file_type().is_socket() {
             continue;
         }
-        let deadline = Instant::now() + probe_timeout;
         let req = IpcRequest::new(IpcId::Number(1), "ping", json!({}));
         let Ok(mut client) = IpcClient::connect_until(&path, deadline) else {
             continue;
@@ -536,6 +559,33 @@ pub fn discover_sockets_in(dir: &Path, probe_timeout: Duration) -> Vec<Discovere
 /// Scans [`default_socket_dir()`] for live `nsh-agent/0.3` Unix domain sockets.
 pub fn discover_sockets(probe_timeout: Duration) -> Vec<DiscoveredSocket> {
     discover_sockets_in(&default_socket_dir(), probe_timeout)
+}
+
+/// Ensures an [`ActResult`] fits within [`MAX_LINE_BYTES`] (leaving headroom for the
+/// [`IpcResponse`] envelope) by trimming trailing `changes` entries and setting
+/// `changes_truncated = Some(true)` if needed, so large mutations never fail IPC framing.
+pub fn fit_act_result_to_ipc_frame(mut act_result: ActResult) -> ActResult {
+    const MAX_ACT_PAYLOAD_BYTES: usize = MAX_LINE_BYTES - 1024;
+    if act_result.changes.is_empty() {
+        return act_result;
+    }
+    if serde_json::to_vec(&act_result)
+        .map(|b| b.len() <= MAX_ACT_PAYLOAD_BYTES)
+        .unwrap_or(true)
+    {
+        return act_result;
+    }
+    act_result.changes_truncated = Some(true);
+    while !act_result.changes.is_empty() {
+        act_result.changes.pop();
+        if serde_json::to_vec(&act_result)
+            .map(|b| b.len() <= MAX_ACT_PAYLOAD_BYTES)
+            .unwrap_or(true)
+        {
+            break;
+        }
+    }
+    act_result
 }
 
 /// Dispatches a non-streaming `nsh-agent/0.3` [`IpcRequest`] (`ping`, `snapshot`, `query`, `act`)
@@ -602,14 +652,14 @@ pub fn dispatch_request(
                     );
                 }
             };
-            let act_result = registry.act_batch(
+            let act_result = fit_act_result_to_ipc_frame(registry.act_batch(
                 &params.steps,
                 ActOptions {
                     allow,
                     continue_on_error: params.continue_on_error,
                     ..Default::default()
                 },
-            );
+            ));
             match serde_json::to_value(act_result) {
                 Ok(val) => IpcResponse::ok(req.id.clone(), val),
                 Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),
