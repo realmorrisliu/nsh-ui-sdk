@@ -977,9 +977,7 @@ pub fn fit_act_result_to_ipc_frame_for_id(req_id: &IpcId, mut act_result: ActRes
         return act_result;
     }
     let all_changes = std::mem::take(&mut act_result.changes);
-    if !all_changes.is_empty() {
-        act_result.changes_truncated = Some(true);
-    }
+    let total_changes = all_changes.len();
     let mut base_len = serde_json::to_vec(&act_result)
         .map(|b| b.len())
         .unwrap_or(max_act_payload_bytes);
@@ -1015,11 +1013,15 @@ pub fn fit_act_result_to_ipc_frame_for_id(req_id: &IpcId, mut act_result: ActRes
             .map(|b| b.len())
             .unwrap_or(max_act_payload_bytes);
     }
-    if all_changes.is_empty() || base_len >= max_act_payload_bytes {
+    if all_changes.is_empty() {
         return act_result;
     }
-    // Reserve overhead for `"changes":[...],` wrapper (16 bytes).
-    let mut budget = max_act_payload_bytes.saturating_sub(base_len.saturating_add(16));
+    if base_len >= max_act_payload_bytes {
+        act_result.changes_truncated = Some(true);
+        return act_result;
+    }
+    // Reserve overhead for `"changes":[...],"changesTruncated":true,` (40 bytes).
+    let mut budget = max_act_payload_bytes.saturating_sub(base_len.saturating_add(40));
     let mut kept = Vec::new();
     for ch in all_changes {
         let item_len = serde_json::to_vec(&ch)
@@ -1030,6 +1032,11 @@ pub fn fit_act_result_to_ipc_frame_for_id(req_id: &IpcId, mut act_result: ActRes
         }
         budget -= item_len;
         kept.push(ch);
+    }
+    // Only set `changes_truncated = Some(true)` if at least one change was actually dropped
+    // (preserving any existing `Some(true)` flag).
+    if kept.len() < total_changes {
+        act_result.changes_truncated = Some(true);
     }
     act_result.changes = kept;
     act_result

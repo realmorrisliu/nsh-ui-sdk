@@ -1322,13 +1322,22 @@ impl AgentRegistry {
             controlled_keys: descriptor.controlled_keys,
         });
 
-        if explicit_id
-            && let Some(prev) = inner.entries_by_id.get(&id).cloned()
-            && prev.r#ref != r#ref
-        {
-            inner.entries_by_ref.remove(&prev.r#ref);
-            inner.live_order.retain(|r| r != &prev.r#ref);
-        }
+        let replaced_for_cleanup =
+            if explicit_id && let Some(prev) = inner.entries_by_id.get(&id).cloned() {
+                if prev.r#ref != r#ref {
+                    inner.entries_by_ref.remove(&prev.r#ref);
+                    inner.live_order.retain(|r| r != &prev.r#ref);
+                }
+                let listeners: Vec<SecretUnmountHook> = inner
+                    .secret_unmount_listeners
+                    .iter()
+                    .map(|(_, cb)| Arc::clone(cb))
+                    .collect();
+                let any_active_batch = inner.active_batch_count > 0;
+                Some((prev, listeners, any_active_batch))
+            } else {
+                None
+            };
 
         if !inner.entries_by_ref.contains_key(&r#ref) {
             inner.live_order.push(r#ref.clone());
@@ -1337,6 +1346,50 @@ impl AgentRegistry {
             .entries_by_ref
             .insert(r#ref.clone(), Arc::clone(&entry));
         inner.entries_by_id.insert(id.clone(), entry);
+        drop(inner);
+
+        // Apply the same masked/secret unmount cleanup on replacement as on normal unmount
+        // so `AgentHistory` and active batch redaction never retain unredacted masked state.
+        if let Some((prev, secret_unmount_listeners, any_active_batch)) = replaced_for_cleanup {
+            let registry_id = self.instance_id();
+            let in_active_batch = ACTIVE_BATCH_CHANGES.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .is_some_and(|c| c.registry_id == registry_id)
+            });
+            let has_secret_listeners = !secret_unmount_listeners.is_empty();
+            let was_secret = prev.secret
+                || prev.scope.secret.unwrap_or(false)
+                || ((in_active_batch || any_active_batch || has_secret_listeners)
+                    && (std::thread::panicking()
+                        || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let raw = read_raw_state(&prev);
+                            is_secret(&prev, &raw)
+                        }))
+                        .unwrap_or(true)));
+            if was_secret {
+                for cb in &secret_unmount_listeners {
+                    cb(&prev.r#ref);
+                }
+                if any_active_batch {
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if inner.active_batch_count > 0 {
+                        inner
+                            .active_batch_unmounted_secret_refs
+                            .insert(prev.r#ref.clone());
+                    }
+                }
+                if in_active_batch {
+                    ACTIVE_BATCH_CHANGES.with(|slot| {
+                        if let Some(col) = slot.borrow_mut().as_mut()
+                            && col.registry_id == registry_id
+                        {
+                            col.unmounted_secret_refs.insert(prev.r#ref.clone());
+                        }
+                    });
+                }
+            }
+        }
 
         RegistrationGuard {
             registry: self.clone(),
@@ -1656,6 +1709,9 @@ impl AgentRegistry {
         if should_retain {
             let mut snap = serialize_entry(&entry);
             snap.off_page = Some(true);
+            // Omit physical `testId` while retained off-page so `nsh test --attach` is never
+            // pointed at an unmounted element; reclaimed automatically on remount.
+            snap.test_id = None;
             let raw_state = read_raw_state(&entry);
             let off_entry = OffPageEntry {
                 declared_token: None,
@@ -2468,6 +2524,7 @@ impl AgentRegistry {
         struct BatchCollectorGuard {
             registry: AgentRegistry,
             prev: Option<ActiveBatchCollector>,
+            prev_delivering_to_observers: usize,
             finished: bool,
         }
         impl BatchCollectorGuard {
@@ -2477,6 +2534,10 @@ impl AgentRegistry {
                     let mut inner = registry.inner.lock().unwrap_or_else(|e| e.into_inner());
                     inner.active_batch_count += 1;
                 }
+                // Scope observer-delivery exclusion to the outer batch that invoked the
+                // callback: a new `act_batch()` started inside an `observe()` subscriber
+                // gets a clean observer-delivery depth of 0 for its own collector.
+                let prev_delivering_to_observers = DELIVERING_TO_OBSERVERS.with(|c| c.replace(0));
                 let prev = ACTIVE_BATCH_CHANGES.with(|slot| {
                     slot.borrow_mut().replace(ActiveBatchCollector {
                         registry_id,
@@ -2493,10 +2554,12 @@ impl AgentRegistry {
                 Self {
                     registry,
                     prev,
+                    prev_delivering_to_observers,
                     finished: false,
                 }
             }
             fn release_registry_batch(&self) {
+                DELIVERING_TO_OBSERVERS.with(|c| c.set(self.prev_delivering_to_observers));
                 let mut inner = self
                     .registry
                     .inner

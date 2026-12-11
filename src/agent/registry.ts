@@ -837,14 +837,12 @@ const activeSettleCollectors: Array<{
 let executionTurnTail: Promise<void> = Promise.resolve();
 
 /**
- * Serializes top-level TSX invoke+settle windows (after async `allow` completes) so
- * overlapping `actBatch()` calls never contend over settle-time microtask attribution,
- * while permitting synchronous reentrant calls from inside an action handler without deadlock.
+ * Strictly serializes ALL TSX invoke+settle execution turns (including any nested
+ * `actBatch()` started synchronously from inside a non-async action handler, which
+ * returns a Promise and runs cleanly on the very next turn once the outer settle finishes)
+ * so two settle windows NEVER overlap and every microtask event attributes unambiguously.
  */
 async function withExecutionTurn<T>(fn: () => Promise<T>): Promise<T> {
-  if (activeInvokeWriteToken !== undefined) {
-    return fn();
-  }
   const prev = executionTurnTail;
   let release!: () => void;
   executionTurnTail = new Promise<void>((resolve) => {
