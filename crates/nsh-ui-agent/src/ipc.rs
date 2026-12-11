@@ -665,10 +665,22 @@ pub fn default_socket_path() -> PathBuf {
     default_socket_dir().join(format!("nsh-agent-{}.sock", std::process::id()))
 }
 
+fn normalize_socket_dir(dir: &Path) -> PathBuf {
+    use std::ffi::OsStr;
+    let bytes = dir.as_os_str().as_bytes();
+    let trimmed = match bytes.iter().rposition(|&b| b != b'/') {
+        Some(idx) => &bytes[..=idx],
+        None if !bytes.is_empty() => &bytes[..1],
+        None => bytes,
+    };
+    PathBuf::from(OsStr::from_bytes(trimmed))
+}
+
 /// Computes the sanitized, `SUN_LEN`-bounded socket filename prefix for `app` inside `dir`
 /// (shared between [`app_socket_path`] and app discovery so shortened hash-suffixed names
 /// match the original app name even when optional `ping.app` is omitted).
 pub fn app_socket_prefix_in(dir: &Path, app: &str) -> String {
+    let dir = normalize_socket_dir(dir);
     let sanitized: String = app
         .trim()
         .chars()
@@ -685,18 +697,14 @@ pub fn app_socket_prefix_in(dir: &Path, app: &str) -> String {
     } else {
         sanitized
     };
-    // Reserve space for `-4294967295.sock` (16 bytes) and normalize trailing slashes on
-    // `dir` so `XDG_RUNTIME_DIR=/tmp/foo/` and `socket_path.parent() == /tmp/foo` compute
-    // the exact same prefix length budget.
+    // Reserve space for `-4294967295.sock` (16 bytes) and measure the normalized directory
+    // so `XDG_RUNTIME_DIR=/tmp/foo/` and `socket_path.parent() == /tmp/foo` compute the
+    // exact same prefix length budget and final joined path length.
     const MAX_PID_SUFFIX_LEN: usize = 16;
-    let raw_dir_bytes = dir.as_os_str().as_bytes();
-    let trimmed_dir_len = raw_dir_bytes
-        .iter()
-        .rposition(|&b| b != b'/')
-        .map(|idx| idx + 1)
-        .unwrap_or_else(|| usize::from(!raw_dir_bytes.is_empty()));
+    let dir_len = dir.as_os_str().as_bytes().len();
+    let sep_len = usize::from(dir_len > 0 && dir.as_os_str().as_bytes() != b"/");
     let max_prefix_len =
-        MAX_UNIX_SOCKET_PATH_BYTES.saturating_sub(trimmed_dir_len + 1 + MAX_PID_SUFFIX_LEN);
+        MAX_UNIX_SOCKET_PATH_BYTES.saturating_sub(dir_len + sep_len + MAX_PID_SUFFIX_LEN);
     if prefix.len() <= max_prefix_len {
         prefix
     } else {
@@ -725,7 +733,7 @@ pub fn app_socket_prefix_in(dir: &Path, app: &str) -> String {
 /// Returns a convention-based Unix socket path for a named application:
 /// `<default_socket_dir>/<sanitized_app>-<pid>.sock` (bounded to fit `SUN_LEN`).
 pub fn app_socket_path(app: &str) -> PathBuf {
-    let dir = default_socket_dir();
+    let dir = normalize_socket_dir(&default_socket_dir());
     let bounded_prefix = app_socket_prefix_in(&dir, app);
     dir.join(format!("{bounded_prefix}-{}.sock", std::process::id()))
 }

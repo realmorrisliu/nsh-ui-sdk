@@ -46,11 +46,6 @@ struct ActiveBatchCollector {
     changes: Vec<ObservedChange>,
     unmounted_secret_refs: HashSet<String>,
     unmounted_hidden_refs: HashSet<String>,
-    /// Public snapshot keys observed in intermediate post-invoke snapshots `(ref, key)`
-    /// so post-settle reconciliation accurately detects transient public keys that disappear
-    /// during settle (e.g. `pending: true -> omitted` or `value: "x" -> omitted`) without
-    /// fabricating removals for custom event-only keys not backed by snapshots.
-    observed_public_keys: HashSet<(String, String)>,
     track_sync_cascades: bool,
     sync_touched: HashMap<(String, String), Value>,
     /// Deferred observer notifications held across `run_settle` so pre-settle auto-observe
@@ -2404,7 +2399,6 @@ impl AgentRegistry {
                         changes: Vec::new(),
                         unmounted_secret_refs: HashSet::new(),
                         unmounted_hidden_refs: HashSet::new(),
-                        observed_public_keys: HashSet::new(),
                         track_sync_cascades,
                         sync_touched: HashMap::new(),
                         pending_observer_deliveries: Vec::new(),
@@ -3152,6 +3146,7 @@ impl AgentRegistry {
             None
         };
         let mut deferred_obs: Vec<(String, Value, Value)> = Vec::new();
+        let mut step_observed_public_keys: HashSet<String> = HashSet::new();
         let outcome = {
             let _cap = CaptureScopeGuard::enter(self.instance_id());
             let out = with_source(exec_source, || handler.invoke(&ctx, &final_args));
@@ -3227,6 +3222,7 @@ impl AgentRegistry {
                     exec_source,
                     is_failed,
                     is_failed,
+                    &mut step_observed_public_keys,
                 );
             }
             out
@@ -3339,6 +3335,7 @@ impl AgentRegistry {
                     exec_source,
                     true,
                     false,
+                    &mut step_observed_public_keys,
                 );
                 if !settled_obs.is_empty() {
                     self.queue_deferred_observer_deliveries(
@@ -3575,6 +3572,7 @@ impl AgentRegistry {
                 let reveal_change_start = ACTIVE_BATCH_CHANGES
                     .with(|slot| slot.borrow().as_ref().map(|c| c.changes.len()).unwrap_or(0));
                 let mut rev_deferred_obs: Vec<(String, Value, Value)> = Vec::new();
+                let mut rev_observed_public_keys: HashSet<String> = HashSet::new();
                 let outcome = {
                     let _cap = CaptureScopeGuard::enter(self.instance_id());
                     let out = with_source(exec_source, || handler.invoke(&ctx, &resolved.args));
@@ -3621,6 +3619,7 @@ impl AgentRegistry {
                             exec_source,
                             rev_is_failed,
                             rev_is_failed,
+                            &mut rev_observed_public_keys,
                         );
                     }
                     out
@@ -3684,6 +3683,7 @@ impl AgentRegistry {
                         exec_source,
                         true,
                         false,
+                        &mut rev_observed_public_keys,
                     );
                     if !rev_settled_obs.is_empty() {
                         self.queue_deferred_observer_deliveries(
@@ -3714,6 +3714,21 @@ impl AgentRegistry {
         .collect()
     }
 
+    fn is_secret_fail_closed(entry: &LiveEntry) -> bool {
+        if entry.secret || entry.scope.secret.unwrap_or(false) {
+            return true;
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let raw = read_raw_state(entry);
+            is_secret(entry, &raw)
+        }))
+        .unwrap_or(true)
+    }
+
+    fn is_hidden_fail_closed(entry: &LiveEntry) -> bool {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| is_hidden(entry))).unwrap_or(true)
+    }
+
     fn snapshot_secret_refs(&self) -> HashSet<String> {
         let live_entries = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -3721,14 +3736,7 @@ impl AgentRegistry {
         };
         live_entries
             .into_iter()
-            .filter_map(|e| {
-                let raw = read_raw_state(&e);
-                if is_secret(&e, &raw) {
-                    Some(e.r#ref.clone())
-                } else {
-                    None
-                }
-            })
+            .filter_map(|e| Self::is_secret_fail_closed(&e).then_some(e.r#ref.clone()))
             .collect()
     }
 
@@ -3757,13 +3765,13 @@ impl AgentRegistry {
         secret_refs.extend(registry_unmounted_secrets);
         let mut hidden_refs: HashSet<String> = registry_unmounted_hiddens;
         // Check visibility and secrecy across live entries and any newly masked/hidden
-        // controls that unmounted during this batch.
+        // controls that unmounted during this batch (isolating unrelated provider panics
+        // fail-closed so disposed sibling signals never abort an action).
         for e in live_entries {
-            if is_hidden(&e) {
+            if Self::is_hidden_fail_closed(&e) {
                 hidden_refs.insert(e.r#ref.clone());
             }
-            let raw = read_raw_state(&e);
-            if is_secret(&e, &raw) {
+            if Self::is_secret_fail_closed(&e) {
                 secret_refs.insert(e.r#ref.clone());
             }
         }
@@ -3872,8 +3880,7 @@ impl AgentRegistry {
             }
         });
         for e in &live_entries {
-            let raw = read_raw_state(e);
-            if is_secret(e, &raw) {
+            if Self::is_secret_fail_closed(e) {
                 secret_refs.insert(e.r#ref.clone());
             }
         }
@@ -3896,7 +3903,7 @@ impl AgentRegistry {
             // settle-queued) so hidden controls never leak to subscribers or IPC observers.
             if hidden_refs.contains(&change.r#ref)
                 || reg_unmounted_hidden
-                || (still_same_reg && is_hidden(&entry))
+                || (still_same_reg && Self::is_hidden_fail_closed(&entry))
                 || (from_invoke && !still_same_reg)
             {
                 continue;
@@ -3905,7 +3912,7 @@ impl AgentRegistry {
             // observer that marks a control secret immediately redacts subsequent deliveries.
             let now_secret = secret_refs.contains(&change.r#ref)
                 || reg_unmounted_secret
-                || (still_same_reg && is_secret(&entry, &read_raw_state(&entry)));
+                || (still_same_reg && Self::is_secret_fail_closed(&entry));
             if now_secret {
                 secret_refs.insert(change.r#ref.clone());
                 change.value = Value::String(REDACTED.to_string());
@@ -3944,6 +3951,7 @@ impl AgentRegistry {
         exec_source: ChangeSource,
         reconcile_reported: bool,
         publish_to_observers: bool,
+        step_observed_public_keys: &mut HashSet<String>,
     ) -> Vec<(String, Value, Value)> {
         let mut to_notify: Vec<(String, Value, Value)> = Vec::new();
         let mut deferred_notify: Vec<(String, Value, Value)> = Vec::new();
@@ -3952,17 +3960,16 @@ impl AgentRegistry {
             let Some(col) = guard.as_mut() else {
                 return;
             };
-            // Record public keys observed in the intermediate post-invoke snapshot so
-            // post-settle reconciliation detects any transient public state key that later
-            // clears/disappears without inventing removals for custom event-only keys.
+            // Record public keys observed in THIS invocation's intermediate post-invoke
+            // snapshot so post-settle reconciliation detects any transient public state key
+            // that later clears/disappears without carrying over into subsequent steps or
+            // inventing removals for custom event-only keys.
             if !reconcile_reported {
                 for k in after_comp.state.keys() {
-                    col.observed_public_keys
-                        .insert((entry.r#ref.clone(), k.clone()));
+                    step_observed_public_keys.insert(k.clone());
                 }
                 if after_comp.text.is_some() {
-                    col.observed_public_keys
-                        .insert((entry.r#ref.clone(), "text".to_string()));
+                    step_observed_public_keys.insert("text".to_string());
                 }
             }
             let captured = &mut col.changes;
@@ -3975,11 +3982,7 @@ impl AgentRegistry {
                 .collect();
             if reconcile_reported {
                 for ev in &captured[change_start..] {
-                    if ev.r#ref == entry.r#ref
-                        && col
-                            .observed_public_keys
-                            .contains(&(entry.r#ref.clone(), ev.key.clone()))
-                    {
+                    if ev.r#ref == entry.r#ref && step_observed_public_keys.contains(&ev.key) {
                         keys.push(ev.key.clone());
                     }
                 }

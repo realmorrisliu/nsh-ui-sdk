@@ -543,38 +543,43 @@ impl McpBridge {
     /// - When optional `ping.app` is omitted (compatible older servers), falls back to the
     ///   same socket-path identity rules used by discovery (`<app>-<pid>.sock` or
     ///   `<app_data_dir>/<app>/control.sock`).
+    #[allow(clippy::type_complexity)]
     fn verify_connected_app(
         client: &mut IpcClient,
         socket_path: &Path,
         expected_app: &str,
         deadline: Option<Instant>,
-    ) -> Result<bool, io::Error> {
+    ) -> Result<Option<Option<(u32, String)>>, io::Error> {
         let ping_req = IpcRequest::new(IpcId::Number(0), "ping", json!({}));
         let resp = match deadline {
             Some(dl) => client.send_until(&ping_req, dl)?,
             None => client.send(&ping_req)?,
         };
         if !resp.ok {
-            return Ok(false);
+            return Ok(None);
         }
         let Ok(ping) = serde_json::from_value::<PingResult>(resp.result.unwrap_or(Value::Null))
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if ping.protocol != PROTOCOL_VERSION {
-            return Ok(false);
+            return Ok(None);
         }
-        Ok(app_identity_matches(
-            ping.app.as_deref(),
-            socket_path,
-            expected_app,
-        ))
+        if !app_identity_matches(ping.app.as_deref(), socket_path, expected_app) {
+            return Ok(None);
+        }
+        Ok(Some(ping.instance_id.map(|id| (ping.pid, id))))
     }
 
     /// Connects a new [`IpcClient`], revalidating the target app via `ping` when `--app`
-    /// is configured and propagating rediscovery errors (or `TimedOut` on deadline expiry)
-    /// instead of falling back to a stale path.
-    fn connect_client(&mut self, deadline: Option<Instant>) -> Result<IpcClient, io::Error> {
+    /// is configured and returning `(client, verified_instance_opt)` where `Some(inst)`
+    /// carries the already-probed instance identity from the verification `ping` so callers
+    /// never spend a redundant second `ping` round-trip on the same stream.
+    #[allow(clippy::type_complexity)]
+    fn connect_client(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<(IpcClient, Option<Option<(u32, String)>>), io::Error> {
         let connect_once = |path: &Path, timeout: Duration, dl: Option<Instant>| match dl {
             Some(d) => IpcClient::connect_until(path, d),
             None => IpcClient::connect(path, timeout),
@@ -595,15 +600,13 @@ impl McpBridge {
                 &self.config.socket_path,
                 self.config.timeout,
                 cached_deadline,
-            ) && Self::verify_connected_app(
+            ) && let Ok(Some(verified_inst)) = Self::verify_connected_app(
                 &mut client,
                 &self.config.socket_path,
                 &app,
                 cached_deadline,
-            )
-            .unwrap_or(false)
-            {
-                return Ok(client);
+            ) {
+                return Ok((client, Some(verified_inst)));
             }
 
             // Rediscover strictly within deadline and propagate timeouts separately from no-match.
@@ -640,9 +643,9 @@ impl McpBridge {
             self.config.socket_path = updated;
 
             let mut fresh = connect_once(&self.config.socket_path, self.config.timeout, deadline)?;
-            let matches =
-                Self::verify_connected_app(&mut fresh, &self.config.socket_path, &app, deadline)?;
-            if !matches {
+            let Some(verified_inst) =
+                Self::verify_connected_app(&mut fresh, &self.config.socket_path, &app, deadline)?
+            else {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!(
@@ -650,8 +653,8 @@ impl McpBridge {
                         self.config.socket_path.display()
                     ),
                 ));
-            }
-            return Ok(fresh);
+            };
+            return Ok((fresh, Some(verified_inst)));
         }
 
         if let Some(dir) = self.config.discovery_dir.clone() {
@@ -697,7 +700,8 @@ impl McpBridge {
                         // instead of risking silently switching to a different app on reconnect.
                         self.config.discovery_dir = None;
                     }
-                    return Ok(client);
+                    let verified_inst = ping.instance_id.map(|id| (ping.pid, id));
+                    return Ok((client, Some(verified_inst)));
                 }
             }
             // Cached path failed before any session was bound: if the original socket path
@@ -796,7 +800,8 @@ impl McpBridge {
                         self.config.app_selector = Some((app, dir));
                     }
                     self.config.discovery_dir = None;
-                    return Ok(fresh);
+                    let verified_inst = ping.instance_id.map(|id| (ping.pid, id));
+                    return Ok((fresh, Some(verified_inst)));
                 }
                 [] => {
                     if deadline.is_some_and(|dl| Instant::now() >= dl)
@@ -835,7 +840,8 @@ impl McpBridge {
             }
         }
 
-        connect_once(&self.config.socket_path, self.config.timeout, deadline)
+        let client = connect_once(&self.config.socket_path, self.config.timeout, deadline)?;
+        Ok((client, None))
     }
 
     /// Sends one `nsh-agent/0.3` request to the Unix domain socket, transparently
@@ -851,16 +857,19 @@ impl McpBridge {
 
         let had_existing = self.client.is_some();
         if self.client.is_none() {
-            let mut client = self.connect_client(Some(deadline)).map_err(|err| {
+            let (mut client, pre_probed) = self.connect_client(Some(deadline)).map_err(|err| {
                 format!(
                     "Failed to connect to NSH agent socket `{}`: {err}",
                     self.config.socket_path.display()
                 )
             })?;
-            // Always replace `connected_instance` with this connection's probe result
-            // (including `None` if an older/custom server omits `instanceId`), so a
-            // previous server's identity can never carry over onto an unverified socket.
-            self.connected_instance = Self::probe_server_instance(&mut client, deadline).ok();
+            // Reuse the `ping` already exchanged by `connect_client` (when `--app` or
+            // discovery verified the stream) instead of sending a redundant second `ping`,
+            // while always replacing `connected_instance` (including `None` on failure).
+            self.connected_instance = match pre_probed {
+                Some(inst) => inst,
+                None => Self::probe_server_instance(&mut client, deadline).ok(),
+            };
             self.client = Some(client);
         }
 
@@ -888,19 +897,29 @@ impl McpBridge {
                         "Lost IPC connection during in-flight `act` ({first_err}); refusing to replay mutation automatically — inspect state via `nsh_snapshot` before retrying"
                     ));
                 }
-                let mut fresh = self.connect_client(Some(deadline)).map_err(|conn_err| {
-                    format!(
-                        "Lost IPC connection ({first_err}) and failed to reconnect to `{}`: {conn_err}",
-                        self.config.socket_path.display()
-                    )
-                })?;
+                let (mut fresh, pre_probed) =
+                    self.connect_client(Some(deadline)).map_err(|conn_err| {
+                        format!(
+                            "Lost IPC connection ({first_err}) and failed to reconnect to `{}`: {conn_err}",
+                            self.config.socket_path.display()
+                        )
+                    })?;
                 if method == "act" {
-                    let fresh_instance =
-                        Self::probe_server_instance(&mut fresh, deadline).map_err(|err| {
+                    let fresh_instance = match pre_probed {
+                        Some(Some(inst)) => inst,
+                        Some(None) => {
+                            self.connected_instance = None;
+                            self.client = Some(fresh);
+                            return Err(format!(
+                                "Lost IPC connection before sending `act` ({first_err}) and reconnected server omitted `instanceId`; refusing unverified `act` retry"
+                            ));
+                        }
+                        None => Self::probe_server_instance(&mut fresh, deadline).map_err(|err| {
                             format!(
                                 "Lost IPC connection before sending `act` ({first_err}) and failed to verify reconnected server instance: {err}"
                             )
-                        })?;
+                        })?,
+                    };
                     if prev_instance.as_ref() != Some(&fresh_instance) {
                         let pid = fresh_instance.0;
                         self.connected_instance = Some(fresh_instance);
@@ -911,8 +930,10 @@ impl McpBridge {
                     }
                     self.connected_instance = Some(fresh_instance);
                 } else {
-                    self.connected_instance =
-                        Self::probe_server_instance(&mut fresh, deadline).ok();
+                    self.connected_instance = match pre_probed {
+                        Some(inst) => inst,
+                        None => Self::probe_server_instance(&mut fresh, deadline).ok(),
+                    };
                 }
                 let retry = fresh.send_until(&req, deadline).map_err(|retry_err| {
                     format!("IPC `{method}` failed after reconnect: {retry_err}")
@@ -1043,7 +1064,7 @@ impl McpBridge {
         // Use a dedicated IPC connection bounded strictly by the wait deadline
         // (including socket connect + app validation) so slow/saturated servers cannot exceed `timeoutMs`.
         let mut wait_client = match self.connect_client(Some(deadline)) {
-            Ok(client) => client,
+            Ok((client, _)) => client,
             Err(err)
                 if matches!(
                     err.kind(),
