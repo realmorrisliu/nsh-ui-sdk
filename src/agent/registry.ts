@@ -1782,6 +1782,35 @@ function cloneStateValue(
   if (preserveDomainInstances) {
     const proto = Object.getPrototypeOf(value);
     if (proto !== null && proto !== Object.prototype) {
+      const ownKeys = Object.keys(value as Record<string, unknown>);
+      if (ownKeys.length > 0) {
+        const cloned = Object.create(proto) as Record<string, unknown>;
+        seen.set(value, cloned);
+        for (const k of ownKeys) {
+          try {
+            const v = (value as Record<string, unknown>)[k];
+            Object.defineProperty(cloned, k, {
+              value: cloneStateValue(v, seen, true),
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          } catch {
+            // Skip properties with throwing getters instead of aborting dispatch or action batches.
+          }
+        }
+        return cloned;
+      }
+      if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
+        try {
+          const jsonVal = (value as { toJSON: () => unknown }).toJSON();
+          if (jsonVal !== value) {
+            return cloneStateValue(jsonVal, seen, false);
+          }
+        } catch {
+          return value;
+        }
+      }
       return value;
     }
   } else if (typeof (value as { toJSON?: unknown }).toJSON === "function") {

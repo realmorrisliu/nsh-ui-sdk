@@ -226,6 +226,8 @@ export function definePrimitive<
       const partLeases = new Map<string, number>();
       let sweepScheduled = false;
       const optionsListeners = new Set<(opts: Options) => void>();
+      const pendingSyncEvents: Array<() => void> = [];
+      let drainingSyncEvents = false;
       const destroyCallbacks = new Set<() => void>();
       const attachedFeatures = new Map<string, () => void>();
       const deferredFeatures: Feature<Options, State, Api, Slots>[] = [];
@@ -420,27 +422,44 @@ export function definePrimitive<
           // Compare effective `pending` / `error` with the exact same store-over-options
           // precedence used by `serializeEntry` so subscribers never see phantom transitions
           // or miss store-backed transitions produced by `definition.sync`.
+          // Enqueue both transitions BEFORE invoking subscribers so reentrant `syncOptions()`
+          // calls triggered inside a listener drain strictly in FIFO chronological order.
           const nextStore = store.get() as Record<string, unknown>;
           const syncSource = resolveSource("sync", "programmatic");
           const nextPending = effectivePending(nextStore, currOpts);
           if (prevPending !== nextPending) {
-            watchers.change?.(
-              id,
-              "pending",
-              nextPending,
-              createChangeDetails("sync", syncSource),
-              prevPending
-            );
+            pendingSyncEvents.push(() => {
+              watchers.change?.(
+                id,
+                "pending",
+                nextPending,
+                createChangeDetails("sync", syncSource),
+                prevPending
+              );
+            });
           }
           const nextError = effectiveError(nextStore, currOpts);
           if (prevError !== nextError) {
-            watchers.change?.(
-              id,
-              "error",
-              nextError,
-              createChangeDetails("sync", syncSource),
-              prevError
-            );
+            pendingSyncEvents.push(() => {
+              watchers.change?.(
+                id,
+                "error",
+                nextError,
+                createChangeDetails("sync", syncSource),
+                prevError
+              );
+            });
+          }
+          if (!drainingSyncEvents) {
+            drainingSyncEvents = true;
+            try {
+              while (pendingSyncEvents.length > 0) {
+                const emit = pendingSyncEvents.shift()!;
+                emit();
+              }
+            } finally {
+              drainingSyncEvents = false;
+            }
           }
           for (const listener of [...optionsListeners]) {
             listener(next);
@@ -623,6 +642,7 @@ export function definePrimitive<
           attachedFeatures.clear();
           featureNames.clear();
           optionsListeners.clear();
+          pendingSyncEvents.length = 0;
           slotChangeListeners.clear();
           refChangeListeners.clear();
           slotExtensions.clear();

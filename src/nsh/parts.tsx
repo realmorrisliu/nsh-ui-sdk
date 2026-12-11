@@ -276,7 +276,7 @@ function createSlotRenderer<
 >(
   ctx: Context<PrimitiveInstance | undefined>,
   slotAncestorsCtx: Context<SlotAncestorRecord>,
-  rootTestIdCtx: Context<() => string | undefined>,
+  rootTestIdCtx: Context<(() => string | undefined) | undefined>,
   slotName: S,
   fallbackSlotDef: SlotDefinition<any, any, any, any>,
   target: SlotTarget,
@@ -581,13 +581,15 @@ function createSlotRenderer<
           const trimmed = explicitRestTestId.trim();
           return trimmed || undefined;
         }
-        const reactiveRootTestId = getRootTestId();
-        const rootOpts = instance.options() as Record<string, unknown>;
-        const rootTestId =
-          reactiveRootTestId ??
-          (typeof rootOpts.testID === "string" && rootOpts.testID.trim()
-            ? rootOpts.testID.trim()
-            : undefined);
+        const rootTestId = getRootTestId
+          ? getRootTestId()
+          : (() => {
+              const rootOpts = instance.options() as Record<string, unknown>;
+              return typeof rootOpts.testID === "string" &&
+                rootOpts.testID.trim()
+                ? rootOpts.testID.trim()
+                : undefined;
+            })();
         if (slotName === "root") {
           return rootTestId;
         }
@@ -1119,7 +1121,9 @@ export function createParts<
 >(primitive: P, targets: Map = {} as Map): PartsOf<P, Map> {
   const ctx = context<PrimitiveInstance | undefined>(undefined);
   const slotAncestorsCtx = context<SlotAncestorRecord>({});
-  const rootTestIdCtx = context<() => string | undefined>(() => undefined);
+  const rootTestIdCtx = context<(() => string | undefined) | undefined>(
+    undefined
+  );
   const optionKeys = Object.keys(primitive.definition.options ?? {});
   const targetMap = targets as Record<string, SlotTarget | undefined>;
   const rootTarget: SlotTarget = targetMap.root ?? "view";
