@@ -834,10 +834,18 @@ fn discover_sockets_in_bounded(
     };
     let mut found = Vec::new();
     let mut complete = true;
-    let mut candidate_paths: Vec<(bool, PathBuf)> = Vec::new();
+    let mut candidate_paths: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("sock") {
+            continue;
+        }
+        // Require the NSH socket naming convention (`nsh-agent.sock`, `nsh-agent-<pid>.sock`,
+        // or `<app>-<pid>.sock`) for automatic directory discovery so unrelated daemon sockets
+        // in shared runtime directories (e.g. `XDG_RUNTIME_DIR`) are never probed and every
+        // eligible candidate participates equally in timeout/uniqueness checks. Custom paths
+        // remain directly accessible via `--socket <path>` / `NSH_AGENT_SOCKET`.
+        if !is_nsh_socket_filename(&path) {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -846,22 +854,16 @@ fn discover_sockets_in_bounded(
         if !meta.file_type().is_socket() || meta.uid() != current_euid() {
             continue;
         }
-        let is_nsh_candidate = is_nsh_socket_filename(&path);
-        candidate_paths.push((is_nsh_candidate, path));
+        candidate_paths.push(path);
     }
-    // Probe NSH-convention sockets (`nsh-agent-*.sock` and `<app>-<pid>.sock`) BEFORE
-    // unrelated `.sock` files in shared runtime directories (like `XDG_RUNTIME_DIR`) so
-    // non-NSH daemon sockets cannot starve NSH discovery.
-    candidate_paths.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidate_paths.sort();
 
-    for (is_nsh_candidate, path) in candidate_paths {
+    for path in candidate_paths {
         let now = Instant::now();
         let deadline = match overall_deadline {
             Some(dl) => {
                 if now >= dl {
-                    if is_nsh_candidate {
-                        complete = false;
-                    }
+                    complete = false;
                     break;
                 }
                 (now + per_probe_timeout).min(dl)
@@ -872,21 +874,15 @@ fn discover_sockets_in_bounded(
         let mut client = match IpcClient::connect_until(&path, deadline) {
             Ok(c) => c,
             Err(err) => {
-                // Only treat timed-out `nsh-agent-*.sock` probes as inconclusive for
-                // uniqueness so unrelated non-NSH sockets in `XDG_RUNTIME_DIR` cannot block
-                // discovery of a healthy NSH app.
-                if is_nsh_candidate
-                    && matches!(
-                        err.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    )
-                {
+                // Any timed-out eligible NSH socket probe leaves uniqueness unresolved.
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) {
                     complete = false;
                 }
                 if overall_deadline.is_some_and(|dl| Instant::now() >= dl) {
-                    if is_nsh_candidate {
-                        complete = false;
-                    }
+                    complete = false;
                     break;
                 }
                 continue;
@@ -895,18 +891,14 @@ fn discover_sockets_in_bounded(
         let resp = match client.send_until(&req, deadline) {
             Ok(r) => r,
             Err(err) => {
-                if is_nsh_candidate
-                    && matches!(
-                        err.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    )
-                {
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) {
                     complete = false;
                 }
                 if overall_deadline.is_some_and(|dl| Instant::now() >= dl) {
-                    if is_nsh_candidate {
-                        complete = false;
-                    }
+                    complete = false;
                     break;
                 }
                 continue;

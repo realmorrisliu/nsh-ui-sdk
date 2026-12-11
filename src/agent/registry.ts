@@ -3100,7 +3100,7 @@ export function createAgentRegistryApi(): Agent {
       }
     }
 
-    const authReq: AgentActionRequest = {
+    let activeAuthReq: AgentActionRequest = {
       ref: targetRef,
       component: targetComponent,
       label: targetLabel,
@@ -3109,43 +3109,43 @@ export function createAgentRegistryApi(): Agent {
       args: authArgs,
       confirm: targetConfirm,
     };
+    let activeAuthRow = targetRow;
     // Build ONE immutable JSON-native request snapshot LAZILY only on guarded
     // confirmation/approval flows so unguarded in-process actions keep non-JSON
     // arguments (and properties with throwing getters) completely opaque.
     // `approvedArgsJson` uses canonical sorted-key JSON for credential signing & comparison,
     // while `approvedOriginalArgsJson` preserves the caller's original property order for
     // invoking the handler once approved.
-    let approvedArgsJson: string | undefined;
-    let approvedOriginalArgsJson: string | undefined;
-    let authSnapshotReq: AgentActionRequest | undefined;
-    let snapshotEvaluated = false;
-    const ensureGuardedSnapshot = (): boolean => {
-      if (!snapshotEvaluated) {
-        snapshotEvaluated = true;
-        try {
-          // Read every argument property ONCE into an immutable plain JSON-native snapshot,
-          // then derive BOTH the canonical credential string AND the original-order payload
-          // from that single snapshot so stateful getters cannot diverge across reads.
-          const snap = snapshotJsonNativeValue(authArgs);
-          if (snap.ok) {
-            approvedArgsJson = canonicalJsonStringify(snap.value);
-            approvedOriginalArgsJson = JSON.stringify(snap.value);
-            authSnapshotReq = {
-              ...authReq,
-              args: JSON.parse(approvedOriginalArgsJson) as unknown[],
-            };
-          }
-        } catch {
-          approvedArgsJson = undefined;
-          approvedOriginalArgsJson = undefined;
-          authSnapshotReq = undefined;
+    const snapshotGuardedRequest = (
+      req: AgentActionRequest
+    ):
+      | {
+          ok: true;
+          argsJson: string;
+          originalArgsJson: string;
+          snapshotReq: AgentActionRequest;
         }
+      | { ok: false } => {
+      try {
+        // Read every argument property ONCE into an immutable plain JSON-native snapshot,
+        // then derive BOTH the canonical credential string AND the original-order payload
+        // from that single snapshot so stateful getters cannot diverge across reads.
+        const snap = snapshotJsonNativeValue(req.args);
+        if (!snap.ok) return { ok: false };
+        const argsJson = canonicalJsonStringify(snap.value);
+        const originalArgsJson = JSON.stringify(snap.value);
+        return {
+          ok: true,
+          argsJson,
+          originalArgsJson,
+          snapshotReq: {
+            ...req,
+            args: JSON.parse(originalArgsJson) as unknown[],
+          },
+        };
+      } catch {
+        return { ok: false };
       }
-      return (
-        approvedArgsJson !== undefined &&
-        approvedOriginalArgsJson !== undefined &&
-        authSnapshotReq !== undefined
-      );
     };
 
     const effectiveTwoPhase = options.twoPhaseConfirm ?? twoPhaseConfirm;
@@ -3153,250 +3153,332 @@ export function createAgentRegistryApi(): Agent {
     const effectiveHook = options.onConfirmRequest ?? confirmRequestHook;
     const effectiveHostHook = options.onHostApprovalRequest ?? hostApprovalHook;
 
-    let approvalBound = false;
-    let approvedValidatedArgs: unknown[] | undefined;
-    if (options.allow) {
-      const decision = await authorizeActionDecision(authReq, options.allow);
+    const evaluateAllowPolicy = async (
+      req: AgentActionRequest,
+      row: string | undefined
+    ): Promise<
+      | {
+          ok: true;
+          approvalBound: boolean;
+          approvedArgsJson?: string;
+          approvedValidatedArgs?: unknown[];
+        }
+      | { ok: false; result: AgentStepResult }
+    > => {
+      const decision = await authorizeActionDecision(req, options.allow!);
       if (decision === "deny") {
         return {
           ok: false,
-          ref: targetRef,
-          action: step.action,
-          error:
-            authReq.confirm !== undefined ? "confirmation-denied" : "denied",
+          result: {
+            ok: false,
+            ref: req.ref,
+            action: step.action,
+            error:
+              req.confirm !== undefined ? "confirmation-denied" : "denied",
+          },
         };
       }
       if (decision === "require-host-approval") {
-        if (!ensureGuardedSnapshot() || !authSnapshotReq || approvedArgsJson === undefined) {
+        const guarded = snapshotGuardedRequest(req);
+        if (!guarded.ok) {
           return {
             ok: false,
-            ref: targetRef,
-            action: step.action,
-            error: "confirmation-denied",
-            detail: "Host approval requires strictly JSON-native arguments",
+            result: {
+              ok: false,
+              ref: req.ref,
+              action: step.action,
+              error: "confirmation-denied",
+              detail: "Host approval requires strictly JSON-native arguments",
+            },
           };
         }
+        const { argsJson, snapshotReq } = guarded;
         const nowSecs = Math.floor(Date.now() / 1000);
         pruneSharedExpiredApprovals(nowSecs);
-        const prompt = authSnapshotReq.confirm ?? "Host approval required";
+        const prompt = snapshotReq.confirm ?? "Host approval required";
         if (step.approvalId !== undefined) {
           const rec = sharedHostApprovals.get(step.approvalId);
           if (!rec) {
             return {
               ok: false,
-              ref: targetRef,
-              action: step.action,
-              error: "confirmation-denied",
-              detail: "Approval request not found, expired, or already used",
+              result: {
+                ok: false,
+                ref: req.ref,
+                action: step.action,
+                error: "confirmation-denied",
+                detail: "Approval request not found, expired, or already used",
+              },
             };
           }
           if (
-            rec.info.request.ref !== authSnapshotReq.ref ||
-            rec.info.request.component !== authSnapshotReq.component ||
-            rec.info.request.label !== authSnapshotReq.label ||
-            rec.info.request.section !== authSnapshotReq.section ||
-            rec.row !== targetRow ||
-            rec.info.request.action !== authSnapshotReq.action ||
-            rec.argsJson !== approvedArgsJson ||
-            rec.info.request.confirm !== authSnapshotReq.confirm
+            rec.info.request.ref !== snapshotReq.ref ||
+            rec.info.request.component !== snapshotReq.component ||
+            rec.info.request.label !== snapshotReq.label ||
+            rec.info.request.section !== snapshotReq.section ||
+            rec.row !== row ||
+            rec.info.request.action !== snapshotReq.action ||
+            rec.argsJson !== argsJson ||
+            rec.info.request.confirm !== snapshotReq.confirm
           ) {
             return {
               ok: false,
-              ref: targetRef,
-              action: step.action,
-              error: "confirmation-denied",
-              detail:
-                "Approval request does not match reviewed target, action, or arguments",
+              result: {
+                ok: false,
+                ref: req.ref,
+                action: step.action,
+                error: "confirmation-denied",
+                detail:
+                  "Approval request does not match reviewed target, action, or arguments",
+              },
             };
           }
           if (rec.info.status === "pending") {
             return {
               ok: false,
-              ref: targetRef,
-              action: step.action,
-              error: "pending-approval",
-              approvalId: step.approvalId,
-              detail: prompt,
+              result: {
+                ok: false,
+                ref: req.ref,
+                action: step.action,
+                error: "pending-approval",
+                approvalId: step.approvalId,
+                detail: prompt,
+              },
             };
           }
           if (rec.info.status === "denied") {
             sharedHostApprovals.delete(step.approvalId);
             return {
               ok: false,
-              ref: targetRef,
-              action: step.action,
-              error: "confirmation-denied",
-              detail: "Host denied approval",
+              result: {
+                ok: false,
+                ref: req.ref,
+                action: step.action,
+                error: "confirmation-denied",
+                detail: "Host denied approval",
+              },
             };
           }
           sharedHostApprovals.delete(step.approvalId);
-          approvalBound = true;
-          // Execute with the exact original-order argument snapshot stored when the
-          // host approved the request (never letting a retry's property order diverge
-          // from what the host approval hook reviewed).
-          approvedValidatedArgs = JSON.parse(rec.originalArgsJson) as unknown[];
-        } else {
-          const MAX_PENDING_HOST_APPROVALS = 64;
-          const MAX_APPROVAL_ARGS_BYTES = 64 * 1024;
-          if (approvedArgsJson.length > MAX_APPROVAL_ARGS_BYTES) {
-            return {
+          return {
+            ok: true,
+            approvalBound: true,
+            approvedArgsJson: argsJson,
+            // Execute with the exact original-order argument snapshot stored when the
+            // host approved the request (never letting a retry's property order diverge
+            // from what the host approval hook reviewed).
+            approvedValidatedArgs: JSON.parse(
+              rec.originalArgsJson
+            ) as unknown[],
+          };
+        }
+        const MAX_PENDING_HOST_APPROVALS = 64;
+        const MAX_APPROVAL_ARGS_BYTES = 64 * 1024;
+        if (argsJson.length > MAX_APPROVAL_ARGS_BYTES) {
+          return {
+            ok: false,
+            result: {
               ok: false,
-              ref: targetRef,
+              ref: req.ref,
               action: step.action,
               error: "confirmation-denied",
               detail: "Host approval request arguments exceed size limit",
-            };
-          }
-          for (const [existingId, rec] of sharedHostApprovals.entries()) {
-            if (
-              rec.info.status === "pending" &&
-              rec.info.request.ref === authSnapshotReq.ref &&
-              rec.info.request.component === authSnapshotReq.component &&
-              rec.info.request.label === authSnapshotReq.label &&
-              rec.info.request.section === authSnapshotReq.section &&
-              rec.row === targetRow &&
-              rec.info.request.action === authSnapshotReq.action &&
-              rec.argsJson === approvedArgsJson &&
-              rec.info.request.confirm === authSnapshotReq.confirm
-            ) {
-              return {
+            },
+          };
+        }
+        for (const [existingId, rec] of sharedHostApprovals.entries()) {
+          if (
+            rec.info.status === "pending" &&
+            rec.info.request.ref === snapshotReq.ref &&
+            rec.info.request.component === snapshotReq.component &&
+            rec.info.request.label === snapshotReq.label &&
+            rec.info.request.section === snapshotReq.section &&
+            rec.row === row &&
+            rec.info.request.action === snapshotReq.action &&
+            rec.argsJson === argsJson &&
+            rec.info.request.confirm === snapshotReq.confirm
+          ) {
+            return {
+              ok: false,
+              result: {
                 ok: false,
-                ref: targetRef,
+                ref: req.ref,
                 action: step.action,
                 error: "pending-approval",
                 approvalId: existingId,
                 detail: prompt,
-              };
-            }
+              },
+            };
           }
-          // Only active (`pending` / `approved`) entries consume approval prompt capacity;
-          // prune denied records if total map size exceeds 2x the active cap.
-          let activeApprovalCount = 0;
-          for (const rec of sharedHostApprovals.values()) {
-            if (rec.info.status !== "denied") activeApprovalCount++;
-          }
-          if (activeApprovalCount >= MAX_PENDING_HOST_APPROVALS) {
-            return {
+        }
+        // Only active (`pending` / `approved`) entries consume approval prompt capacity;
+        // prune denied records if total map size exceeds 2x the active cap.
+        let activeApprovalCount = 0;
+        for (const rec of sharedHostApprovals.values()) {
+          if (rec.info.status !== "denied") activeApprovalCount++;
+        }
+        if (activeApprovalCount >= MAX_PENDING_HOST_APPROVALS) {
+          return {
+            ok: false,
+            result: {
               ok: false,
-              ref: targetRef,
+              ref: req.ref,
               action: step.action,
               error: "confirmation-denied",
               detail: "Too many pending host approval requests",
-            };
-          }
-          if (sharedHostApprovals.size >= MAX_PENDING_HOST_APPROVALS * 2) {
-            for (const [id, rec] of sharedHostApprovals.entries()) {
-              if (rec.info.status === "denied") {
-                sharedHostApprovals.delete(id);
-              }
+            },
+          };
+        }
+        if (sharedHostApprovals.size >= MAX_PENDING_HOST_APPROVALS * 2) {
+          for (const [id, rec] of sharedHostApprovals.entries()) {
+            if (rec.info.status === "denied") {
+              sharedHostApprovals.delete(id);
             }
           }
-          let approvalId: string;
-          try {
-            approvalId = generateApprovalId();
-          } catch (err) {
-            return {
+        }
+        let approvalId: string;
+        try {
+          approvalId = generateApprovalId();
+        } catch (err) {
+          return {
+            ok: false,
+            result: {
               ok: false,
-              ref: targetRef,
+              ref: req.ref,
               action: step.action,
               error: "confirmation-denied",
               detail: err instanceof Error ? err.message : String(err),
-            };
-          }
-          const ttlSecs = Math.max(1, Math.ceil(effectiveTtl / 1000));
-          const { cloned, argsJson, originalArgsJson } =
-            deepCloneActionRequest(authSnapshotReq);
-          sharedHostApprovals.set(approvalId, {
-            info: {
-              id: approvalId,
-              request: cloned,
-              expiresAtSecs: nowSecs + ttlSecs,
-              status: "pending",
             },
-            argsJson,
-            originalArgsJson,
-            row: targetRow,
-          });
-          effectiveHostHook?.(approvalId, deepCloneActionRequest(cloned).cloned);
-          return {
+          };
+        }
+        const ttlSecs = Math.max(1, Math.ceil(effectiveTtl / 1000));
+        const {
+          cloned,
+          argsJson: storedArgsJson,
+          originalArgsJson,
+        } = deepCloneActionRequest(snapshotReq);
+        sharedHostApprovals.set(approvalId, {
+          info: {
+            id: approvalId,
+            request: cloned,
+            expiresAtSecs: nowSecs + ttlSecs,
+            status: "pending",
+          },
+          argsJson: storedArgsJson,
+          originalArgsJson,
+          row,
+        });
+        effectiveHostHook?.(approvalId, deepCloneActionRequest(cloned).cloned);
+        return {
+          ok: false,
+          result: {
             ok: false,
-            ref: targetRef,
+            ref: req.ref,
             action: step.action,
             error: "pending-approval",
             approvalId,
             detail: prompt,
-          };
-        }
+          },
+        };
       }
       if (decision === "require-confirmation") {
-        if (!ensureGuardedSnapshot() || !authSnapshotReq || approvedArgsJson === undefined) {
+        const guarded = snapshotGuardedRequest(req);
+        if (!guarded.ok) {
           return {
             ok: false,
-            ref: targetRef,
-            action: step.action,
-            error: "confirmation-denied",
-            detail: "Confirmation requires strictly JSON-native arguments",
+            result: {
+              ok: false,
+              ref: req.ref,
+              action: step.action,
+              error: "confirmation-denied",
+              detail: "Confirmation requires strictly JSON-native arguments",
+            },
           };
         }
+        const { argsJson, originalArgsJson, snapshotReq } = guarded;
         if (step.confirmToken !== undefined) {
           let v: { ok: true } | { ok: false; reason: ConfirmTokenError };
           try {
-            v = verifyAndConsumeConfirmToken(
-              step.confirmToken,
-              authSnapshotReq
-            );
+            v = verifyAndConsumeConfirmToken(step.confirmToken, snapshotReq);
           } catch (err) {
             return {
               ok: false,
-              ref: targetRef,
-              action: step.action,
-              error: "confirmation-denied",
-              detail: err instanceof Error ? err.message : String(err),
+              result: {
+                ok: false,
+                ref: req.ref,
+                action: step.action,
+                error: "confirmation-denied",
+                detail: err instanceof Error ? err.message : String(err),
+              },
             };
           }
           if (!v.ok) {
             return {
               ok: false,
-              ref: targetRef,
-              action: step.action,
-              error: "confirmation-denied",
-              detail: tokenErrorDetail(v.reason),
+              result: {
+                ok: false,
+                ref: req.ref,
+                action: step.action,
+                error: "confirmation-denied",
+                detail: tokenErrorDetail(v.reason),
+              },
             };
           }
-          approvalBound = true;
-          approvedValidatedArgs = JSON.parse(
-            approvedOriginalArgsJson!
-          ) as unknown[];
-        } else {
-          let token: string;
-          try {
-            token = mintConfirmToken(authSnapshotReq, effectiveTtl);
-          } catch (err) {
-            return {
+          return {
+            ok: true,
+            approvalBound: true,
+            approvedArgsJson: argsJson,
+            approvedValidatedArgs: JSON.parse(originalArgsJson) as unknown[],
+          };
+        }
+        let token: string;
+        try {
+          token = mintConfirmToken(snapshotReq, effectiveTtl);
+        } catch (err) {
+          return {
+            ok: false,
+            result: {
               ok: false,
-              ref: targetRef,
+              ref: req.ref,
               action: step.action,
               error: "confirmation-denied",
               detail: err instanceof Error ? err.message : String(err),
-            };
-          }
-          effectiveHook?.(
-            deepCloneActionRequest(authSnapshotReq).cloned,
-            token
-          );
-          return {
+            },
+          };
+        }
+        effectiveHook?.(deepCloneActionRequest(snapshotReq).cloned, token);
+        return {
+          ok: false,
+          result: {
             ok: false,
-            ref: targetRef,
+            ref: req.ref,
             action: step.action,
             error: "confirmation-required",
             confirmToken: token,
-            detail: authSnapshotReq.confirm ?? "Confirmation required",
-          };
-        }
+            detail: snapshotReq.confirm ?? "Confirmation required",
+          },
+        };
       }
-    } else if (authReq.confirm !== undefined) {
+      return { ok: true, approvalBound: false };
+    };
+
+    let approvalBound = false;
+    let approvedArgsJson: string | undefined;
+    let approvedValidatedArgs: unknown[] | undefined;
+    if (options.allow) {
+      const initialAuth = await evaluateAllowPolicy(
+        activeAuthReq,
+        activeAuthRow
+      );
+      if (!initialAuth.ok) {
+        return initialAuth.result;
+      }
+      approvalBound = initialAuth.approvalBound;
+      approvedArgsJson = initialAuth.approvedArgsJson;
+      approvedValidatedArgs = initialAuth.approvedValidatedArgs;
+    } else if (activeAuthReq.confirm !== undefined) {
       if (step.confirmToken !== undefined) {
-        if (!ensureGuardedSnapshot() || !authSnapshotReq || approvedArgsJson === undefined) {
+        const guarded = snapshotGuardedRequest(activeAuthReq);
+        if (!guarded.ok) {
           return {
             ok: false,
             ref: targetRef,
@@ -3407,7 +3489,10 @@ export function createAgentRegistryApi(): Agent {
         }
         let v: { ok: true } | { ok: false; reason: ConfirmTokenError };
         try {
-          v = verifyAndConsumeConfirmToken(step.confirmToken, authSnapshotReq);
+          v = verifyAndConsumeConfirmToken(
+            step.confirmToken,
+            guarded.snapshotReq
+          );
         } catch (err) {
           return {
             ok: false,
@@ -3427,11 +3512,13 @@ export function createAgentRegistryApi(): Agent {
           };
         }
         approvalBound = true;
+        approvedArgsJson = guarded.argsJson;
         approvedValidatedArgs = JSON.parse(
-          approvedOriginalArgsJson!
+          guarded.originalArgsJson
         ) as unknown[];
       } else if (effectiveTwoPhase) {
-        if (!ensureGuardedSnapshot() || !authSnapshotReq || approvedArgsJson === undefined) {
+        const guarded = snapshotGuardedRequest(activeAuthReq);
+        if (!guarded.ok) {
           return {
             ok: false,
             ref: targetRef,
@@ -3442,7 +3529,7 @@ export function createAgentRegistryApi(): Agent {
         }
         let token: string;
         try {
-          token = mintConfirmToken(authSnapshotReq, effectiveTtl);
+          token = mintConfirmToken(guarded.snapshotReq, effectiveTtl);
         } catch (err) {
           return {
             ok: false,
@@ -3453,7 +3540,7 @@ export function createAgentRegistryApi(): Agent {
           };
         }
         effectiveHook?.(
-          deepCloneActionRequest(authSnapshotReq).cloned,
+          deepCloneActionRequest(guarded.snapshotReq).cloned,
           token
         );
         return {
@@ -3462,7 +3549,7 @@ export function createAgentRegistryApi(): Agent {
           action: step.action,
           error: "confirmation-required",
           confirmToken: token,
-          detail: authSnapshotReq.confirm || "Confirmation required",
+          detail: guarded.snapshotReq.confirm || "Confirmation required",
         };
       } else {
         return {
@@ -3603,14 +3690,14 @@ export function createAgentRegistryApi(): Agent {
     }
 
     const entry = liveEntry!;
-    let expectedAuthRef = authReq.ref;
-    let expectedAuthComponent = authReq.component;
-    let expectedAuthLabel = authReq.label;
-    let expectedAuthSection = authReq.section;
-    let expectedAuthRow = targetRow;
-    let expectedAuthAction = authReq.action;
-    let expectedAuthArgs = [...authReq.args];
-    let expectedAuthConfirm = authReq.confirm;
+    let expectedAuthRef = activeAuthReq.ref;
+    let expectedAuthComponent = activeAuthReq.component;
+    let expectedAuthLabel = activeAuthReq.label;
+    let expectedAuthSection = activeAuthReq.section;
+    let expectedAuthRow = activeAuthRow;
+    let expectedAuthAction = activeAuthReq.action;
+    let expectedAuthArgs = [...activeAuthReq.args];
+    let expectedAuthConfirm = activeAuthReq.confirm;
     let reauthorizedStep = false;
 
     while (true) {
@@ -3710,15 +3797,15 @@ export function createAgentRegistryApi(): Agent {
               finalArgsJson = undefined;
             }
             if (
-              entry.ref !== authReq.ref ||
-              entry.component !== authReq.component ||
-              readLabel(entry) !== authReq.label ||
-              entry.scope.section !== authReq.section ||
-              entry.scope.row !== targetRow ||
-              turnResolved.action !== authReq.action ||
+              entry.ref !== activeAuthReq.ref ||
+              entry.component !== activeAuthReq.component ||
+              readLabel(entry) !== activeAuthReq.label ||
+              entry.scope.section !== activeAuthReq.section ||
+              entry.scope.row !== activeAuthRow ||
+              turnResolved.action !== activeAuthReq.action ||
               approvedArgsJson === undefined ||
               finalArgsJson !== approvedArgsJson ||
-              entry.scope.confirm !== authReq.confirm
+              entry.scope.confirm !== activeAuthReq.confirm
             ) {
               return {
                 kind: "result",
@@ -4074,16 +4161,22 @@ export function createAgentRegistryApi(): Agent {
       }
 
       // Run reauthorization strictly outside `withExecutionTurn` so nested/concurrent
-      // `act()` calls inside `options.allow(...)` never deadlock; then loop to reacquire
-      // the turn, revalidate closed/canonical args, and capture a fresh `beforeState`.
-      const reDecision = await options.allow!(turnOutcome.req);
-      if (reDecision !== true) {
-        return {
-          ok: false,
-          ref: entry.ref,
-          action: step.action,
-          error: "confirmation-denied",
-        };
+      // `act()` calls inside `options.allow(...)` never deadlock; route through the same
+      // full policy handler as initial authorization (supporting host approval and
+      // two-phase confirmation tokens), then loop to reacquire the turn and revalidate.
+      const reAuth = await evaluateAllowPolicy(
+        turnOutcome.req,
+        turnOutcome.row
+      );
+      if (!reAuth.ok) {
+        return reAuth.result;
+      }
+      if (reAuth.approvalBound) {
+        approvalBound = true;
+        activeAuthReq = turnOutcome.req;
+        activeAuthRow = turnOutcome.row;
+        approvedArgsJson = reAuth.approvedArgsJson;
+        approvedValidatedArgs = reAuth.approvedValidatedArgs;
       }
       expectedAuthRef = turnOutcome.req.ref;
       expectedAuthComponent = turnOutcome.req.component;

@@ -188,7 +188,7 @@ impl AgentHistory {
                 if self.pushed_group {
                     crate::registry::remove_history_group(self.group_id);
                 }
-                let finished_changes = {
+                let moved_to_deferred = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     let should_remove =
                         if let Some((depth, _, _)) = st.active_batches.get_mut(&self.tid) {
@@ -197,17 +197,18 @@ impl AgentHistory {
                         } else {
                             false
                         };
-                    if should_remove {
-                        st.active_batches.remove(&self.tid).map(|(_, _, ch)| ch)
+                    if should_remove
+                        && let Some((_, _, changes)) = st.active_batches.remove(&self.tid)
+                    {
+                        // Move atomically under the same lock acquisition so a concurrent
+                        // `on_secret_unmount` callback can never miss this batch in transit.
+                        st.deferred_groups.insert(self.group_id, changes);
+                        true
                     } else {
-                        None
+                        false
                     }
                 };
-                if let Some(changes) = finished_changes {
-                    {
-                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.deferred_groups.insert(self.group_id, changes);
-                    }
+                if moved_to_deferred {
                     let state_for_close = Arc::clone(self.state);
                     let gid = self.group_id;
                     let close_fn: Box<dyn FnOnce()> = Box::new(move || {

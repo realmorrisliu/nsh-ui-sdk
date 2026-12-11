@@ -1361,10 +1361,25 @@ impl McpBridge {
             let err_code = step_res
                 .and_then(|s| s.get("error"))
                 .and_then(Value::as_str);
+            let matched = resp
+                .result
+                .as_ref()
+                .and_then(|v| v.get("ok"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let expects_absent = exp.as_object().is_some_and(|obj| {
+                obj.len() == 1 && obj.get("visible") == Some(&Value::Bool(false))
+            });
             // Only treat the returned `ref` as a canonical resolved target when resolution
             // actually resolved to a single control (never on echoed unresolved `not-found`
-            // or `ambiguous` fallback errors).
-            let step_canon_ref = if matches!(err_code, Some("not-found") | Some("ambiguous")) {
+            // / `ambiguous` errors, and never on an absent `{ "visible": false }` echo of a
+            // ref-shaped named selector like `id = "c42"`).
+            let step_canon_ref = if matches!(err_code, Some("not-found") | Some("ambiguous"))
+                || (matched
+                    && expects_absent
+                    && !target_is_literal_ref
+                    && step_res.and_then(|s| s.get("ref")).and_then(Value::as_str) == Some(r))
+            {
                 None
             } else {
                 step_res
@@ -1373,12 +1388,6 @@ impl McpBridge {
                     .filter(|r| is_runtime_ref(r))
                     .map(str::to_string)
             };
-            let matched = resp
-                .result
-                .as_ref()
-                .and_then(|v| v.get("ok"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
             if let Some(expected_ref) = pinned_runtime_ref.as_deref()
                 && step_canon_ref.as_deref() != Some(expected_ref)
             {
@@ -1386,9 +1395,6 @@ impl McpBridge {
                 // non-matching ref (or `not-found` / `ambiguous` / label-id fallback) means
                 // the pinned control itself is absent. Evaluate absent directly so
                 // `{ "visible": false }` succeeds without falling back to unrelated controls.
-                let expects_absent = exp.as_object().is_some_and(|obj| {
-                    obj.len() == 1 && obj.get("visible") == Some(&Value::Bool(false))
-                });
                 return Ok(Some((expects_absent, None)));
             }
             if !matched
