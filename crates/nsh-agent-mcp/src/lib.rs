@@ -1767,12 +1767,14 @@ impl McpBridge {
                                     if let Ok(Some((is_ok, new_canon))) =
                                         check_expect(&mut wait_client, recheck_id, r, exp, deadline)
                                     {
+                                        let prev_verified_tail =
+                                            verified_named_refs.contains(&ev.data.r#ref);
                                         if let Some(ref c) = new_canon {
                                             verified_named_refs.insert(c.clone());
                                         }
                                         resolved_runtime_ref = new_canon.clone();
                                         let is_canon_event = match new_canon.as_deref() {
-                                            Some(c) => c == ev.data.r#ref,
+                                            Some(c) => c == ev.data.r#ref || prev_verified_tail,
                                             // Remounted control emitted a matching event and
                                             // unmounted before canonical recheck: retain by
                                             // emit-time metadata (already verified above).

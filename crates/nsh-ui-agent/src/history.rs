@@ -1408,12 +1408,14 @@ fn resolve_inverse_step(
                             .any(|item| !item.is_disabled() && item.value == target),
                         _ => false,
                     };
-                    // On `combobox` controls (both open and closed), `""` represents no
-                    // selection: prefer `clearSelection` when available unless a real
-                    // enabled `""` option exists. On `select` controls where no-selection
-                    // is `null`, a removed/disabled `""` option is unavailable and must NOT
-                    // falsely clear the selection to `null`.
-                    if comp.component == "combobox"
+                    // On `closed: true` combobox controls that serialize no-selection as `""`
+                    // (without an enabled `""` option), use `clearSelection` when available.
+                    // On open comboboxes (`is_closed == false`), `""` is a valid free-form
+                    // string value (while unselected `None` is serialized as `null` when
+                    // `on_clear_selection` is configured and handled by `prev.is_null()` above),
+                    // so `setValue("")` preserves `Some("")` instead of clearing to `None`.
+                    if is_closed
+                        && comp.component == "combobox"
                         && prev_str == Some("")
                         && !exact_enabled_exists
                         && has("clearSelection")
