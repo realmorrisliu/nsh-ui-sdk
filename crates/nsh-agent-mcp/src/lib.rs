@@ -1493,7 +1493,9 @@ fn matches_change_target(change: &nsh_ui_agent::ObservedChange, raw_target: &str
                 .section
                 .as_deref()
                 .is_some_and(|s| s.to_lowercase().contains(&sec_needle));
-            return label_ok && sec_ok;
+            if label_ok && sec_ok {
+                return true;
+            }
         }
     }
     let target_lower = raw_target.trim().to_lowercase();

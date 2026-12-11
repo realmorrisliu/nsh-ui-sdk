@@ -1661,6 +1661,117 @@ function finalizeTsxInvokeChanges(
   }
 }
 
+function reconcileSettledEntryChanges(
+  entry: RegistryEntry,
+  beforeVisibleStates: Map<string, VisibleInvokeSnapshot>,
+  myWriteToken: number,
+  invokeChangeStart: number,
+  batchChanges: ObservedChange[]
+): void {
+  if (
+    entry.lastWriteToken !== myWriteToken ||
+    entriesById.get(entry.id) !== entry
+  ) {
+    return;
+  }
+  const beforeTarget = beforeVisibleStates.get(entry.ref);
+  if (!beforeTarget || isHidden(entry)) {
+    return;
+  }
+  const afterRaw = readRawState(entry);
+  const afterSecret = isSecret(entry);
+  const afterComp = serializeEntry(entry);
+  const afterState = extractRedactedState(afterComp) ?? {};
+  const secretEvent = beforeTarget.secret || afterSecret;
+  if (secretEvent) {
+    for (let i = invokeChangeStart; i < batchChanges.length; i++) {
+      if (batchChanges[i].ref === entry.ref) {
+        batchChanges[i] = {
+          ...batchChanges[i],
+          value: REDACTED,
+          previous: REDACTED,
+        };
+      }
+    }
+  }
+  const keys = new Set([
+    ...Object.keys(beforeTarget.state),
+    ...Object.keys(afterState),
+  ]);
+  for (const key of keys) {
+    if (RESERVED_COMPONENT_FIELDS.has(key)) continue;
+    const rawPrev =
+      key in beforeTarget.raw
+        ? beforeTarget.raw[key]
+        : key in beforeTarget.state
+          ? beforeTarget.state[key]
+          : null;
+    const rawNext =
+      key in afterRaw
+        ? afterRaw[key]
+        : key in afterState
+          ? afterState[key]
+          : null;
+    const serPrev =
+      key in beforeTarget.state && beforeTarget.state[key] !== undefined
+        ? beforeTarget.state[key]
+        : null;
+    const serNext =
+      key in afterState && afterState[key] !== undefined
+        ? cloneStateValue(afterState[key])
+        : null;
+    const nextVal = secretEvent ? REDACTED : serNext;
+    let lastReported: ObservedChange | undefined;
+    for (let i = batchChanges.length - 1; i >= invokeChangeStart; i--) {
+      const c = batchChanges[i];
+      if (c.ref === entry.ref && c.key === key) {
+        lastReported = c;
+        break;
+      }
+    }
+    if (lastReported) {
+      if (deepSameValue(lastReported.value, nextVal)) {
+        continue;
+      }
+      batchChanges.push({
+        ref: entry.ref,
+        component: afterComp.component,
+        id: entry.id,
+        ...(afterComp.label ? { label: afterComp.label } : {}),
+        ...(afterComp.section ? { section: afterComp.section } : {}),
+        key,
+        value: nextVal,
+        previous: secretEvent
+          ? REDACTED
+          : lastReported.value === undefined
+            ? null
+            : cloneStateValue(lastReported.value),
+        reason: "agent-action",
+        source: "agent",
+      });
+    } else {
+      const rawChangedForSecret =
+        secretEvent && !deepSameValue(rawPrev ?? null, rawNext ?? null);
+      if (deepSameValue(serPrev, serNext) && !rawChangedForSecret) {
+        continue;
+      }
+      const prevVal = secretEvent ? REDACTED : cloneStateValue(serPrev);
+      batchChanges.push({
+        ref: entry.ref,
+        component: afterComp.component,
+        id: entry.id,
+        ...(afterComp.label ? { label: afterComp.label } : {}),
+        ...(afterComp.section ? { section: afterComp.section } : {}),
+        key,
+        value: nextVal,
+        previous: prevVal,
+        reason: "agent-action",
+        source: "agent",
+      });
+    }
+  }
+}
+
 async function expandRevealChain(
   chain: readonly ResolvedRevealLink[],
   batchChanges?: ObservedChange[]
@@ -1747,6 +1858,13 @@ async function expandRevealChain(
       if (!ok) return false;
       await settleTick();
       if (batchChanges && revealBefore) {
+        reconcileSettledEntryChanges(
+          revealer,
+          revealBefore,
+          revealWriteToken,
+          revealChangeStart,
+          batchChanges
+        );
         const revealSecrets = new Set<string>();
         for (const [ref, snap] of revealBefore) {
           if (snap.secret) revealSecrets.add(ref);
@@ -2670,108 +2788,14 @@ export function createAgentRegistryApi(): Agent {
 
       // Reconcile ONLY the target control's settled state if no overlapping invocation
       // or external/pointer write modified this control during our async settle window.
-      if (
-        ok &&
-        batchChanges &&
-        beforeVisibleStates &&
-        entry.lastWriteToken === myWriteToken &&
-        entriesById.get(entry.id) === entry
-      ) {
-        const beforeTarget = beforeVisibleStates.get(entry.ref);
-        if (beforeTarget && !isHidden(entry)) {
-          const afterRaw = readRawState(entry);
-          const afterSecret = isSecret(entry);
-          const afterComp = serializeEntry(entry);
-          const afterState = extractRedactedState(afterComp) ?? {};
-          const secretEvent = beforeTarget.secret || afterSecret;
-          if (secretEvent) {
-            for (let i = invokeChangeStart; i < batchChanges.length; i++) {
-              if (batchChanges[i].ref === entry.ref) {
-                batchChanges[i] = {
-                  ...batchChanges[i],
-                  value: REDACTED,
-                  previous: REDACTED,
-                };
-              }
-            }
-          }
-          const keys = new Set([
-            ...Object.keys(beforeTarget.state),
-            ...Object.keys(afterState),
-          ]);
-          for (const key of keys) {
-            if (RESERVED_COMPONENT_FIELDS.has(key)) continue;
-            const rawPrev =
-              key in beforeTarget.raw
-                ? beforeTarget.raw[key]
-                : key in beforeTarget.state
-                  ? beforeTarget.state[key]
-                  : null;
-            const rawNext =
-              key in afterRaw
-                ? afterRaw[key]
-                : key in afterState
-                  ? afterState[key]
-                  : null;
-            const serPrev =
-              key in beforeTarget.state && beforeTarget.state[key] !== undefined
-                ? beforeTarget.state[key]
-                : null;
-            const serNext =
-              key in afterState && afterState[key] !== undefined
-                ? cloneStateValue(afterState[key])
-                : null;
-            const nextVal = secretEvent ? REDACTED : serNext;
-            let lastReported: ObservedChange | undefined;
-            for (let i = batchChanges.length - 1; i >= invokeChangeStart; i--) {
-              const c = batchChanges[i];
-              if (c.ref === entry.ref && c.key === key) {
-                lastReported = c;
-                break;
-              }
-            }
-            if (lastReported) {
-              if (deepSameValue(lastReported.value, nextVal)) {
-                continue;
-              }
-              batchChanges.push({
-                ref: entry.ref,
-                component: afterComp.component,
-                id: entry.id,
-                ...(afterComp.label ? { label: afterComp.label } : {}),
-                ...(afterComp.section ? { section: afterComp.section } : {}),
-                key,
-                value: nextVal,
-                previous: secretEvent
-                  ? REDACTED
-                  : lastReported.value === undefined
-                    ? null
-                    : cloneStateValue(lastReported.value),
-                reason: "agent-action",
-                source: "agent",
-              });
-            } else {
-              const rawChangedForSecret =
-                secretEvent && !deepSameValue(rawPrev ?? null, rawNext ?? null);
-              if (deepSameValue(serPrev, serNext) && !rawChangedForSecret) {
-                continue;
-              }
-              const prevVal = secretEvent ? REDACTED : cloneStateValue(serPrev);
-              batchChanges.push({
-                ref: entry.ref,
-                component: afterComp.component,
-                id: entry.id,
-                ...(afterComp.label ? { label: afterComp.label } : {}),
-                ...(afterComp.section ? { section: afterComp.section } : {}),
-                key,
-                value: nextVal,
-                previous: prevVal,
-                reason: "agent-action",
-                source: "agent",
-              });
-            }
-          }
-        }
+      if (ok && batchChanges && beforeVisibleStates) {
+        reconcileSettledEntryChanges(
+          entry,
+          beforeVisibleStates,
+          myWriteToken,
+          invokeChangeStart,
+          batchChanges
+        );
       }
     }
 

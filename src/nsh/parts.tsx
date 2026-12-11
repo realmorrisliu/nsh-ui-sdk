@@ -581,6 +581,9 @@ function createSlotRenderer<
           typeof rootOpts.testID === "string" && rootOpts.testID.trim()
             ? rootOpts.testID.trim()
             : undefined;
+        if (slotName === "root") {
+          return rootTestId;
+        }
         if (
           rootTestId &&
           (typeof own.value === "string" || typeof own.value === "number")

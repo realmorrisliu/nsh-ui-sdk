@@ -45,6 +45,8 @@ struct ActiveBatchCollector {
     capture_mode: CaptureMode,
     changes: Vec<ObservedChange>,
     unmounted_secret_refs: HashSet<String>,
+    track_sync_cascades: bool,
+    sync_touched: HashSet<(String, String)>,
 }
 
 thread_local! {
@@ -2227,6 +2229,27 @@ impl AgentRegistry {
     /// Executes semantic action steps sequentially and returns the full [`ActResult`]
     /// summary (`ok`, `stopped_at`, `appeared`, `changes`, and `results`).
     pub fn act_batch(&self, steps: &[AgentStep], options: ActOptions<'_>) -> ActResult {
+        self.act_batch_inner(steps, options, false).0
+    }
+
+    /// Executes an `act_batch` while also recording any synchronous silent state mutations
+    /// occurring strictly within each action handler's invocation window (before `run_settle`),
+    /// allowing `AgentHistory` undo to catch silent sibling cascades without attributing
+    /// independent settle updates to undo.
+    pub(crate) fn act_batch_for_undo(
+        &self,
+        steps: &[AgentStep],
+        options: ActOptions<'_>,
+    ) -> (ActResult, HashSet<(String, String)>) {
+        self.act_batch_inner(steps, options, true)
+    }
+
+    fn act_batch_inner(
+        &self,
+        steps: &[AgentStep],
+        options: ActOptions<'_>,
+        track_sync_cascades: bool,
+    ) -> (ActResult, HashSet<(String, String)>) {
         let initial_refs: HashSet<String> = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.live_order.iter().cloned().collect()
@@ -2237,13 +2260,15 @@ impl AgentRegistry {
             finished: bool,
         }
         impl BatchCollectorGuard {
-            fn enter(registry_id: u64) -> Self {
+            fn enter(registry_id: u64, track_sync_cascades: bool) -> Self {
                 let prev = ACTIVE_BATCH_CHANGES.with(|slot| {
                     slot.borrow_mut().replace(ActiveBatchCollector {
                         registry_id,
                         capture_mode: CaptureMode::Off,
                         changes: Vec::new(),
                         unmounted_secret_refs: HashSet::new(),
+                        track_sync_cascades,
+                        sync_touched: HashSet::new(),
                     })
                 });
                 Self {
@@ -2251,14 +2276,16 @@ impl AgentRegistry {
                     finished: false,
                 }
             }
-            fn finish(mut self) -> Vec<ObservedChange> {
+            fn finish(mut self) -> (Vec<ObservedChange>, HashSet<(String, String)>) {
                 self.finished = true;
                 let prev = self.prev.take();
                 let taken = ACTIVE_BATCH_CHANGES.with(|slot| {
                     let mut guard = slot.borrow_mut();
                     std::mem::replace(&mut *guard, prev)
                 });
-                taken.map(|col| col.changes).unwrap_or_default()
+                taken
+                    .map(|col| (col.changes, col.sync_touched))
+                    .unwrap_or_default()
             }
         }
         impl Drop for BatchCollectorGuard {
@@ -2273,7 +2300,7 @@ impl AgentRegistry {
             }
         }
 
-        let collector = BatchCollectorGuard::enter(self.instance_id());
+        let collector = BatchCollectorGuard::enter(self.instance_id(), track_sync_cascades);
         let mut results = Vec::with_capacity(steps.len());
         let mut stopped_at = None;
 
@@ -2290,7 +2317,7 @@ impl AgentRegistry {
         // Defense-in-depth: re-scrub any captured batch event whose control is secret at batch end
         // (early-exits with zero registry scans when no changes were captured, e.g. `expect` batches).
         self.scrub_captured_secret_events(&HashSet::new(), 0);
-        let changes = collector.finish();
+        let (changes, sync_touched) = collector.finish();
 
         let appeared: Vec<String> = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2303,14 +2330,17 @@ impl AgentRegistry {
         };
 
         let ok = results.iter().all(|r| r.ok);
-        ActResult {
-            ok,
-            stopped_at,
-            appeared,
-            changes,
-            changes_truncated: None,
-            results,
-        }
+        (
+            ActResult {
+                ok,
+                stopped_at,
+                appeared,
+                changes,
+                changes_truncated: None,
+                results,
+            },
+            sync_touched,
+        )
     }
 
     fn run_closed_probe_hook(&self) {
@@ -2880,9 +2910,38 @@ impl AgentRegistry {
             r#ref: entry.r#ref.clone(),
             id: entry.id.clone(),
         };
+        let track_sync = ACTIVE_BATCH_CHANGES.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|col| col.registry_id == self.instance_id() && col.track_sync_cascades)
+        });
+        let before_sync_values = if track_sync {
+            Some(self.snapshot_all_state_values())
+        } else {
+            None
+        };
         let outcome = {
             let _cap = CaptureScopeGuard::enter(self.instance_id());
             let out = with_source(exec_source, || handler.invoke(&ctx, &final_args));
+            if let Some(before_map) = before_sync_values {
+                let after_map = self.snapshot_all_state_values();
+                let mut touched = Vec::new();
+                for (pair, after_v) in after_map {
+                    if before_map.get(&pair) != Some(&after_v) {
+                        touched.push(pair);
+                    }
+                }
+                if !touched.is_empty() {
+                    let reg_id = self.instance_id();
+                    ACTIVE_BATCH_CHANGES.with(|slot| {
+                        if let Some(col) = slot.borrow_mut().as_mut()
+                            && col.registry_id == reg_id
+                        {
+                            col.sync_touched.extend(touched);
+                        }
+                    });
+                }
+            }
             // Always scrub pre/post secret events (even on Canceled/Error).
             // For Pending, capture only the invoked target's synchronous updates (never
             // scraping unrelated siblings that could be mutated concurrently by other threads);
@@ -3167,6 +3226,20 @@ impl AgentRegistry {
             }
         }
         true
+    }
+
+    fn snapshot_all_state_values(&self) -> HashMap<(String, String), Value> {
+        self.snapshot(&AgentSnapshotOptions {
+            include_off_page: Some(true),
+            limit: Some(0),
+            ..Default::default()
+        })
+        .into_iter()
+        .flat_map(|c| {
+            let r = c.r#ref;
+            c.state.into_iter().map(move |(k, v)| ((r.clone(), k), v))
+        })
+        .collect()
     }
 
     fn snapshot_secret_refs(&self) -> HashSet<String> {
