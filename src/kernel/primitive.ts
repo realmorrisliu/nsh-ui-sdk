@@ -400,16 +400,12 @@ export function definePrimitive<
           const effectivePending = (
             st: Record<string, unknown>,
             opts: Record<string, unknown>
-          ): boolean =>
-            ("pending" in st && st.pending !== undefined
-              ? st.pending
-              : opts.pending) === true;
+          ): boolean => ("pending" in st ? st.pending : opts.pending) === true;
           const effectiveError = (
             st: Record<string, unknown>,
             opts: Record<string, unknown>
           ): string | null => {
-            const raw =
-              "error" in st && st.error !== undefined ? st.error : opts.error;
+            const raw = "error" in st ? st.error : opts.error;
             return typeof raw === "string" && raw.length > 0 ? raw : null;
           };
           const prevPending = effectivePending(prevStore, prevOpts);

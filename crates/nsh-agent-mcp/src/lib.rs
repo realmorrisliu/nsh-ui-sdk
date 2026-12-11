@@ -1470,12 +1470,20 @@ impl McpBridge {
                 Ok(Some((true, canon))) => {
                     let unsub_id = next_req_id();
                     unobserve_within_budget(&mut wait_client, unsub_id, deadline);
+                    // For named waits where the target is absent (`canon == None`, e.g.
+                    // `expect: { visible: false }`), pass `None` so buffered events are
+                    // filtered by emit-time selector metadata rather than a stale cached ref.
+                    let payload_canon = if target_is_literal_ref {
+                        canon.as_deref().or(resolved_runtime_ref.as_deref())
+                    } else {
+                        canon.as_deref()
+                    };
                     let mut payload = build_wait_payload(
                         &mut wait_client,
                         true,
                         false,
                         None,
-                        canon.as_deref().or(resolved_runtime_ref.as_deref()),
+                        payload_canon,
                         &mut changes,
                         &mut changes_bytes,
                         &mut changes_truncated,
@@ -1548,12 +1556,17 @@ impl McpBridge {
                     Ok(Some((true, canon))) => {
                         let unsub_id = next_req_id();
                         unobserve_within_budget(&mut wait_client, unsub_id, deadline);
+                        let payload_canon = if target_is_literal_ref {
+                            canon.as_deref().or(resolved_runtime_ref.as_deref())
+                        } else {
+                            canon.as_deref()
+                        };
                         return build_wait_payload(
                             &mut wait_client,
                             true,
                             false,
                             None,
-                            canon.as_deref().or(resolved_runtime_ref.as_deref()),
+                            payload_canon,
                             &mut changes,
                             &mut changes_bytes,
                             &mut changes_truncated,
@@ -1595,12 +1608,17 @@ impl McpBridge {
                     Ok(Some((true, canon))) => {
                         let unsub_id = next_req_id();
                         unobserve_within_budget(&mut wait_client, unsub_id, deadline);
+                        let payload_canon = if target_is_literal_ref {
+                            canon.as_deref().or(resolved_runtime_ref.as_deref())
+                        } else {
+                            canon.as_deref()
+                        };
                         return build_wait_payload(
                             &mut wait_client,
                             true,
                             false,
                             None,
-                            canon.as_deref().or(resolved_runtime_ref.as_deref()),
+                            payload_canon,
                             &mut changes,
                             &mut changes_bytes,
                             &mut changes_truncated,
@@ -1690,14 +1708,19 @@ impl McpBridge {
                                                 unsub_id,
                                                 deadline,
                                             );
+                                            let payload_canon = if target_is_literal_ref {
+                                                new_canon
+                                                    .as_deref()
+                                                    .or(resolved_runtime_ref.as_deref())
+                                            } else {
+                                                new_canon.as_deref()
+                                            };
                                             return build_wait_payload(
                                                 &mut wait_client,
                                                 true,
                                                 false,
                                                 is_canon_event.then_some(ev.data),
-                                                new_canon
-                                                    .as_deref()
-                                                    .or(resolved_runtime_ref.as_deref()),
+                                                payload_canon,
                                                 &mut changes,
                                                 &mut changes_bytes,
                                                 &mut changes_truncated,
@@ -1796,6 +1819,11 @@ impl McpBridge {
                                 };
                                 let unsub_id = next_req_id();
                                 unobserve_within_budget(&mut wait_client, unsub_id, deadline);
+                                let payload_canon = if target_is_literal_ref {
+                                    canon_ref.as_deref().or(resolved_runtime_ref.as_deref())
+                                } else {
+                                    canon_ref.as_deref()
+                                };
                                 if event_matches_canon {
                                     push_wait_change(
                                         &mut changes,
@@ -1808,7 +1836,7 @@ impl McpBridge {
                                         true,
                                         false,
                                         Some(change_data),
-                                        canon_ref.as_deref().or(resolved_runtime_ref.as_deref()),
+                                        payload_canon,
                                         &mut changes,
                                         &mut changes_bytes,
                                         &mut changes_truncated,
@@ -1819,7 +1847,7 @@ impl McpBridge {
                                     true,
                                     false,
                                     None,
-                                    canon_ref.as_deref().or(resolved_runtime_ref.as_deref()),
+                                    payload_canon,
                                     &mut changes,
                                     &mut changes_bytes,
                                     &mut changes_truncated,

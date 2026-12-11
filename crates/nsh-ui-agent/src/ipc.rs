@@ -829,19 +829,39 @@ fn discover_sockets_in_bounded(
             continue;
         }
         let req = IpcRequest::new(IpcId::Number(1), "ping", json!({}));
-        let Ok(mut client) = IpcClient::connect_until(&path, deadline) else {
-            if overall_deadline.is_some_and(|dl| Instant::now() >= dl) {
-                complete = false;
-                break;
+        let mut client = match IpcClient::connect_until(&path, deadline) {
+            Ok(c) => c,
+            Err(err) => {
+                // Any timed-out probe leaves that socket unresolved (it may be a slow
+                // instance of the same app), so mark the scan inconclusive for uniqueness.
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) {
+                    complete = false;
+                }
+                if overall_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    complete = false;
+                    break;
+                }
+                continue;
             }
-            continue;
         };
-        let Ok(resp) = client.send_until(&req, deadline) else {
-            if overall_deadline.is_some_and(|dl| Instant::now() >= dl) {
-                complete = false;
-                break;
+        let resp = match client.send_until(&req, deadline) {
+            Ok(r) => r,
+            Err(err) => {
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) {
+                    complete = false;
+                }
+                if overall_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    complete = false;
+                    break;
+                }
+                continue;
             }
-            continue;
         };
         if !resp.ok {
             continue;
