@@ -400,6 +400,39 @@ fn conformance_guardrails() {
                 let res = registry.act(&[step], None);
                 assert_eq!(serde_json::to_value(&res[0]).unwrap(), case["expected"]);
             }
+            "secret-anti-side-channel-redacts-error-and-skips-oracle" => {
+                let _secret_err = registry.register(
+                    ComponentDescriptor::new("search-field")
+                        .id("secret-oracle-fixture")
+                        .label("Secret Oracle Fixture")
+                        .secret(true)
+                        .state_fn(|| {
+                            map_of(&[
+                                ("value", json!("4242")),
+                                ("error", json!("mismatch against 4242")),
+                            ])
+                        })
+                        .action("setValue", |_| ActionOutcome::Ok),
+                );
+                let wrong = registry.act(
+                    &[AgentStep::new("secret-oracle-fixture", "setValue").with_arg(json!("0000"))],
+                    None,
+                );
+                let exact = registry.act(
+                    &[AgentStep::new("secret-oracle-fixture", "setValue").with_arg(json!("4242"))],
+                    None,
+                );
+                assert_eq!(wrong[0].ok, case["expectedWriteOk"].as_bool().unwrap());
+                assert_eq!(exact[0].ok, case["expectedWriteOk"].as_bool().unwrap());
+                assert_eq!(
+                    serde_json::to_value(&wrong[0].state).unwrap(),
+                    case["expectedState"]
+                );
+                assert_eq!(
+                    serde_json::to_value(&exact[0].state).unwrap(),
+                    case["expectedState"]
+                );
+            }
             other => panic!("unhandled guardrails case: {other}"),
         }
     }
