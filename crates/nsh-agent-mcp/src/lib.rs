@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use nsh_ui_agent::ipc::{
-    DiscoveredSocket, IpcClient, PingResult, app_socket_prefix_in, default_socket_dir,
-    default_socket_path, discover_sockets_in, discover_sockets_in_checked,
+    DiscoveredSocket, IpcClient, PingResult, app_socket_prefix_in, default_discovery_dirs,
+    default_socket_dir, default_socket_path, discover_sockets_in_checked,
     discover_sockets_in_until_checked,
 };
 use nsh_ui_agent::{IpcId, IpcRequest, PROTOCOL_VERSION, mcp_tool_definitions};
@@ -134,9 +134,45 @@ fn app_identity_matches(
     }
     conventional_app_control_socket(expected_app).as_deref() == Some(socket_path)
 }
+fn discover_sockets_for_dir_checked(
+    dir: &Path,
+    overall_deadline: Option<Instant>,
+    per_probe_timeout: Duration,
+) -> (Vec<DiscoveredSocket>, bool) {
+    let dirs = if dir == default_socket_dir() {
+        default_discovery_dirs()
+    } else {
+        vec![dir.to_path_buf()]
+    };
+    let mut found = Vec::new();
+    let mut seen_paths = std::collections::HashSet::<PathBuf>::new();
+    let mut all_complete = true;
+    for scan_dir in dirs {
+        let (batch, complete) = match overall_deadline {
+            Some(dl) => discover_sockets_in_until_checked(&scan_dir, dl),
+            None => discover_sockets_in_checked(&scan_dir, per_probe_timeout),
+        };
+        if !complete {
+            all_complete = false;
+        }
+        for sock in batch {
+            if seen_paths.insert(sock.path.clone()) {
+                found.push(sock);
+            }
+        }
+    }
+    found.sort_by(|a, b| {
+        a.app
+            .cmp(&b.app)
+            .then_with(|| a.pid.cmp(&b.pid))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    (found, all_complete)
+}
+
 /// Discovers live `nsh-agent/0.3` sockets in `dir` by sending a short-timeout `ping` probe.
 pub fn list_live_sockets_in(dir: &Path) -> Vec<DiscoveredSocket> {
-    discover_sockets_in(dir, DISCOVERY_PROBE_TIMEOUT)
+    discover_sockets_for_dir_checked(dir, None, DISCOVERY_PROBE_TIMEOUT).0
 }
 
 /// Resolves the target Unix domain socket path using `--socket`, `--app` (generic live
@@ -160,10 +196,7 @@ fn resolve_socket_path_bounded(
         return Ok(PathBuf::from(sock));
     }
     let discover = |dir: &Path| -> (Vec<DiscoveredSocket>, bool) {
-        match overall_deadline {
-            Some(dl) => discover_sockets_in_until_checked(dir, dl),
-            None => discover_sockets_in_checked(dir, Duration::from_millis(300)),
-        }
+        discover_sockets_for_dir_checked(dir, overall_deadline, Duration::from_millis(300))
     };
     if let Some(app) = app_name {
         let trimmed = app.trim();
@@ -434,8 +467,11 @@ where
         && explicit_app.is_none()
         && !has_env_socket
     {
-        let (discovered, complete) =
-            discover_sockets_in_until_checked(&discovery_dir, startup_deadline);
+        let (discovered, complete) = discover_sockets_for_dir_checked(
+            &discovery_dir,
+            Some(startup_deadline),
+            Duration::from_millis(300),
+        );
         if !complete && discovered.len() <= 1 {
             // Startup scan hit `--timeout-ms` before finishing; defer discovery to the
             // first IPC tool call so `initialize` is never blocked by unresponsive sockets.
@@ -760,10 +796,8 @@ impl McpBridge {
                 let connect_reserve = (rem / 4).min(Duration::from_millis(250));
                 Instant::now() + rem.saturating_sub(connect_reserve)
             });
-            let (discovered, complete) = match discovery_deadline {
-                Some(dl) => discover_sockets_in_until_checked(&dir, dl),
-                None => (list_live_sockets_in(&dir), true),
-            };
+            let (discovered, complete) =
+                discover_sockets_for_dir_checked(&dir, discovery_deadline, DISCOVERY_PROBE_TIMEOUT);
             if !complete && discovered.len() <= 1 {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,

@@ -742,10 +742,45 @@ pub fn app_socket_prefix_in(dir: &Path, app: &str) -> String {
     }
 }
 
+/// Returns the socket directory used by [`app_socket_path`], choosing [`default_socket_dir`]
+/// when it leaves enough room in `sockaddr_un.sun_path` for `/nsh-agent-<8hex>-<pid>.sock`
+/// (preserving an app identifier in the filename) and falling back to a shorter private dir
+/// otherwise.
+pub fn app_socket_dir() -> PathBuf {
+    const MAX_APP_DIR_LEN: usize = MAX_UNIX_SOCKET_PATH_BYTES - 35;
+    let default_dir = normalize_socket_dir(&default_socket_dir());
+    if default_dir.as_os_str().as_bytes().len() <= MAX_APP_DIR_LEN {
+        return default_dir;
+    }
+    let euid = current_euid();
+    if let Some(dir) = try_private_socket_dir(
+        PathBuf::from(format!("/tmp/nsh-uid-{euid}")),
+        euid,
+        MAX_APP_DIR_LEN,
+    ) {
+        return dir;
+    }
+    PathBuf::from("/tmp")
+}
+
+/// Returns the ordered set of default directories scanned for automatic socket discovery
+/// (`default_socket_dir()` plus `app_socket_dir()` when a long `XDG_RUNTIME_DIR` caused
+/// named app sockets to fall back to a shorter private directory).
+pub fn default_discovery_dirs() -> Vec<PathBuf> {
+    let default_dir = normalize_socket_dir(&default_socket_dir());
+    let app_dir = app_socket_dir();
+    if app_dir == default_dir {
+        vec![default_dir]
+    } else {
+        vec![default_dir, app_dir]
+    }
+}
+
 /// Returns a convention-based Unix socket path for a named application:
-/// `<default_socket_dir>/nsh-agent-<sanitized_app>-<pid>.sock` (bounded to fit `SUN_LEN`).
+/// `<app_socket_dir>/nsh-agent-<sanitized_app>-<pid>.sock` (bounded to fit `SUN_LEN`
+/// while preserving an app identifier).
 pub fn app_socket_path(app: &str) -> PathBuf {
-    let dir = normalize_socket_dir(&default_socket_dir());
+    let dir = app_socket_dir();
     let bounded_prefix = app_socket_prefix_in(&dir, app);
     dir.join(format!("{bounded_prefix}-{}.sock", std::process::id()))
 }

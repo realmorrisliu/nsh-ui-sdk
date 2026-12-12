@@ -3423,7 +3423,7 @@ impl AgentRegistry {
                 .is_some_and(|col| col.registry_id == self.instance_id() && col.track_sync_cascades)
         });
         let before_sync_values = if track_sync {
-            Some(self.snapshot_all_state_values())
+            Some(self.snapshot_live_state_values_with_tokens())
         } else {
             None
         };
@@ -3432,16 +3432,29 @@ impl AgentRegistry {
         let outcome = {
             let _cap = CaptureScopeGuard::enter(self.instance_id());
             let out = with_source(exec_source, || handler.invoke(&ctx, &final_args));
-            if let Some(before_map) = before_sync_values {
-                let after_map = self.snapshot_all_state_values();
+            if let Some((before_tokens, before_map)) = before_sync_values {
+                let (after_tokens, after_map) = self.snapshot_live_state_values_with_tokens();
                 let mut touched = Vec::new();
-                for (pair, after_v) in &after_map {
-                    if before_map.get(pair) != Some(after_v) {
-                        touched.push((pair.clone(), after_v.clone()));
+                for (pair, (after_tok, after_v)) in &after_map {
+                    // Only treat changes on the SAME live registration token as a silent
+                    // cascade write; a remounted replacement reclaiming an `offPage` ref
+                    // has a new token and must never be overwritten as a clobber.
+                    match before_map.get(pair) {
+                        Some((before_tok, before_v))
+                            if before_tok == after_tok && before_v != after_v =>
+                        {
+                            touched.push((pair.clone(), after_v.clone()));
+                        }
+                        None if before_tokens.get(&pair.0) == Some(after_tok) => {
+                            touched.push((pair.clone(), after_v.clone()));
+                        }
+                        _ => {}
                     }
                 }
-                for pair in before_map.keys() {
-                    if !after_map.contains_key(pair) {
+                for (pair, (before_tok, _)) in &before_map {
+                    if !after_map.contains_key(pair)
+                        && after_tokens.get(&pair.0) == Some(before_tok)
+                    {
                         touched.push((pair.clone(), Value::Null));
                     }
                 }
@@ -4268,18 +4281,32 @@ impl AgentRegistry {
         true
     }
 
-    fn snapshot_all_state_values(&self) -> HashMap<(String, String), Value> {
-        self.snapshot(&AgentSnapshotOptions {
-            include_off_page: Some(true),
-            limit: Some(0),
-            ..Default::default()
-        })
-        .into_iter()
-        .flat_map(|c| {
-            let r = c.r#ref;
-            c.state.into_iter().map(move |(k, v)| ((r.clone(), k), v))
-        })
-        .collect()
+    #[allow(clippy::type_complexity)]
+    fn snapshot_live_state_values_with_tokens(
+        &self,
+    ) -> (
+        HashMap<String, u64>,
+        HashMap<(String, String), (u64, Value)>,
+    ) {
+        let entries = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.snapshot_live_entries()
+        };
+        let mut tokens = HashMap::new();
+        let mut values = HashMap::new();
+        for entry in entries {
+            if is_hidden(&entry) {
+                continue;
+            }
+            let comp = serialize_entry(&entry);
+            let r = comp.r#ref;
+            let tok = entry.token;
+            tokens.insert(r.clone(), tok);
+            for (k, v) in comp.state {
+                values.insert((r.clone(), k), (tok, v));
+            }
+        }
+        (tokens, values)
     }
 
     fn is_secret_fail_closed(entry: &LiveEntry) -> bool {

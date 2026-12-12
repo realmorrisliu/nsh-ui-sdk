@@ -493,8 +493,10 @@ impl AgentHistory {
 
         let mut planned: Vec<(String, String, Value, Value, Option<u64>)> = Vec::new();
         // Conflicted keys whose live user-edited values must be protected if a cascading
-        // inverse setter clobbers them during undo.
+        // inverse setter clobbers them during undo, along with the originating registration
+        // token for each protected `(ref, key)` so repairs never overwrite remounted replacements.
         let mut protected_conflicts: Vec<(String, String, Value, Option<AgentStep>)> = Vec::new();
+        let mut protected_tokens: HashMap<(String, String), Option<u64>> = HashMap::new();
         let mut skipped = 0usize;
         let mut conflicts = 0usize;
         for (ref_id, key, prev, expected_current, broken_chain, _, last_agent_seq, recorded_tok) in
@@ -525,6 +527,7 @@ impl AgentHistory {
                 conflicts += 1;
                 let restore_user_step =
                     resolve_inverse_step(&self.registry, &ref_id, &key, current_val.clone(), comp);
+                protected_tokens.insert((ref_id.clone(), key.clone()), live_tok);
                 protected_conflicts.push((ref_id, key, current_val, restore_user_step));
                 continue;
             }
@@ -550,6 +553,10 @@ impl AgentHistory {
             .map(|(r, k, _, _)| (r.clone(), k.clone()))
             .collect();
         for comp in &live_snapshot {
+            if comp.off_page == Some(true) {
+                continue;
+            }
+            let comp_tok = self.registry.live_registration_token_for_ref(&comp.r#ref);
             for (k, v) in &comp.state {
                 if !is_reversible_key(k) || is_redacted_value(v) {
                     continue;
@@ -560,6 +567,7 @@ impl AgentHistory {
                 }
                 let restore_step =
                     resolve_inverse_step(&self.registry, &comp.r#ref, k, v.clone(), comp);
+                protected_tokens.insert(pair, comp_tok);
                 protected_conflicts.push((comp.r#ref.clone(), k.clone(), v.clone(), restore_step));
             }
             // Also protect absent-but-restorable cleared selections (`value` omitted when empty)
@@ -576,6 +584,7 @@ impl AgentHistory {
                         comp,
                     )
                 {
+                    protected_tokens.insert(pair, comp_tok);
                     protected_conflicts.push((
                         comp.r#ref.clone(),
                         "value".to_string(),
@@ -967,6 +976,7 @@ impl AgentHistory {
 
         let find_clobbered_conflicts =
             |protected: &[(String, String, Value, Option<AgentStep>)],
+             tokens: &HashMap<(String, String), Option<u64>>,
              touched: &HashMap<(String, String), Value>|
              -> Vec<usize> {
                 let after_snap = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
@@ -983,6 +993,13 @@ impl AgentHistory {
                         // Never touch a control that has become secret/masked, and never
                         // treat `[redacted]` endpoints as a clobbered public value.
                         if self.registry.is_control_secret(ref_id) {
+                            return None;
+                        }
+                        // Never repair a remounted replacement control that reclaimed `ref_id`.
+                        if let Some(Some(orig_tok)) = tokens.get(&(ref_id.clone(), key.clone()))
+                            && self.registry.live_registration_token_for_ref(ref_id)
+                                != Some(*orig_tok)
+                        {
                             return None;
                         }
                         // Only treat a protected key as clobbered if an inverse step actually
@@ -1168,11 +1185,14 @@ impl AgentHistory {
         let max_repair_passes = (protected_conflicts.len() + planned.len()).clamp(1, 8);
         for _pass in 0..max_repair_passes {
             sync_protected_with_external(&mut protected_conflicts, &mut applied_ext_seq);
-            let clobbered_conflicts: Vec<usize> =
-                find_clobbered_conflicts(&protected_conflicts, &touched_by_undo_steps)
-                    .into_iter()
-                    .filter(|idx| !repaired_conflict_indices.contains(idx))
-                    .collect();
+            let clobbered_conflicts: Vec<usize> = find_clobbered_conflicts(
+                &protected_conflicts,
+                &protected_tokens,
+                &touched_by_undo_steps,
+            )
+            .into_iter()
+            .filter(|idx| !repaired_conflict_indices.contains(idx))
+            .collect();
             let mut made_progress = false;
             for c_idx in clobbered_conflicts {
                 // Re-sync observed external edits and re-read live value before each repair so a
@@ -1183,6 +1203,11 @@ impl AgentHistory {
                 else {
                     continue;
                 };
+                if let Some(Some(orig_tok)) = protected_tokens.get(&(ref_id.clone(), key.clone()))
+                    && *orig_tok != repair_tok
+                {
+                    continue;
+                }
                 if self.registry.is_control_secret(&ref_id) {
                     continue;
                 }
@@ -1482,8 +1507,11 @@ impl AgentHistory {
         sync_protected_with_external(&mut protected_conflicts, &mut applied_ext_seq);
         let (still_unrestored, settle_conflicts) =
             find_unrestored(&skipped_due_to_conflict, &clobbered_after_restore);
-        let still_clobbered_conflicts =
-            find_clobbered_conflicts(&protected_conflicts, &touched_by_undo_steps);
+        let still_clobbered_conflicts = find_clobbered_conflicts(
+            &protected_conflicts,
+            &protected_tokens,
+            &touched_by_undo_steps,
+        );
         conflicts += settle_conflicts + still_clobbered_conflicts.len();
         let applied = planned
             .len()
