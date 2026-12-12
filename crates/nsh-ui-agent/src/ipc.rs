@@ -626,8 +626,12 @@ pub fn default_socket_dir() -> PathBuf {
     // always fits within the OS `sockaddr_un.sun_path` limit.
     const MAX_DIR_LEN: usize = MAX_UNIX_SOCKET_PATH_BYTES - 26;
 
+    let euid = current_euid();
     if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(runtime_dir);
+        if let Some(dir) = try_private_socket_dir(p.join("nsh-agent"), euid, MAX_DIR_LEN) {
+            return dir;
+        }
         if p.as_os_str().len() <= MAX_DIR_LEN {
             return p;
         }
@@ -637,7 +641,6 @@ pub fn default_socket_dir() -> PathBuf {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let euid = current_euid();
     if let Some(dir) = try_private_socket_dir(
         base.join(format!("nsh-agent-uid-{euid}")),
         euid,
@@ -694,8 +697,10 @@ pub fn app_socket_prefix_in(dir: &Path, app: &str) -> String {
         .collect();
     let prefix = if sanitized.is_empty() {
         "nsh-agent".to_string()
-    } else {
+    } else if sanitized == "nsh-agent" || sanitized.starts_with("nsh-agent-") {
         sanitized
+    } else {
+        format!("nsh-agent-{sanitized}")
     };
     // Reserve space for `-4294967295.sock` (16 bytes) and measure the normalized directory
     // so `XDG_RUNTIME_DIR=/tmp/foo/` and `socket_path.parent() == /tmp/foo` compute the
@@ -709,7 +714,7 @@ pub fn app_socket_prefix_in(dir: &Path, app: &str) -> String {
         prefix
     } else {
         // Stable FNV-1a 32-bit suffix so long app names always fit within `SUN_LEN`
-        // without colliding in `dir`.
+        // without colliding in `dir` while preserving the `nsh-agent-` namespace prefix.
         let mut h: u32 = 0x811c_9dc5;
         for b in prefix.as_bytes() {
             h ^= u32::from(*b);
@@ -717,21 +722,21 @@ pub fn app_socket_prefix_in(dir: &Path, app: &str) -> String {
         }
         let hash_suffix = format!("-{h:08x}");
         let keep = max_prefix_len.saturating_sub(hash_suffix.len());
-        if keep > 0 {
+        if keep >= "nsh-agent".len() {
             let trimmed = prefix[..keep].trim_end_matches('-');
-            if trimmed.is_empty() {
-                format!("app{hash_suffix}")
-            } else {
+            if trimmed.starts_with("nsh-agent") {
                 format!("{trimmed}{hash_suffix}")
+            } else {
+                format!("nsh-agent{hash_suffix}")
             }
         } else {
-            format!("{h:08x}")
+            format!("nsh-agent{hash_suffix}")
         }
     }
 }
 
 /// Returns a convention-based Unix socket path for a named application:
-/// `<default_socket_dir>/<sanitized_app>-<pid>.sock` (bounded to fit `SUN_LEN`).
+/// `<default_socket_dir>/nsh-agent-<sanitized_app>-<pid>.sock` (bounded to fit `SUN_LEN`).
 pub fn app_socket_path(app: &str) -> PathBuf {
     let dir = normalize_socket_dir(&default_socket_dir());
     let bounded_prefix = app_socket_prefix_in(&dir, app);
@@ -757,18 +762,7 @@ fn is_nsh_socket_filename(path: &Path) -> bool {
     let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
         return false;
     };
-    if stem.eq_ignore_ascii_case("nsh-agent") {
-        return true;
-    }
-    if let Some((prefix, suffix)) = stem.rsplit_once('-')
-        && !prefix.is_empty()
-        && !suffix.is_empty()
-        && suffix.bytes().all(|b| b.is_ascii_digit())
-        && suffix.parse::<u32>().is_ok_and(|pid| pid > 0)
-    {
-        return true;
-    }
-    false
+    stem.eq_ignore_ascii_case("nsh-agent") || stem.starts_with("nsh-agent-")
 }
 
 fn infer_app_from_filename(path: &Path) -> Option<String> {
@@ -776,20 +770,26 @@ fn infer_app_from_filename(path: &Path) -> Option<String> {
     if stem.is_empty() {
         return None;
     }
-    if let Some((prefix, suffix)) = stem.rsplit_once('-')
+    let without_pid = if let Some((prefix, suffix)) = stem.rsplit_once('-')
         && !prefix.is_empty()
         && !suffix.is_empty()
         && suffix.bytes().all(|b| b.is_ascii_digit())
     {
-        if prefix.eq_ignore_ascii_case("nsh-agent") {
-            return None;
-        }
-        return Some(prefix.to_string());
-    }
-    if stem.eq_ignore_ascii_case("nsh-agent") {
+        prefix
+    } else {
+        stem
+    };
+    if without_pid.eq_ignore_ascii_case("nsh-agent") {
         return None;
     }
-    Some(stem.to_string())
+    let stripped = without_pid
+        .strip_prefix("nsh-agent-")
+        .unwrap_or(without_pid);
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_string())
+    }
 }
 
 /// Scans `dir` for live `nsh-agent/0.3` `.sock` Unix domain sockets by sending a

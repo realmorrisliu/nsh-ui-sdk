@@ -97,7 +97,8 @@ fn infer_app_from_socket_filename(socket_path: &Path) -> Option<String> {
         && suffix.bytes().all(|b| b.is_ascii_digit())
         && !prefix.eq_ignore_ascii_case("nsh-agent")
     {
-        Some(prefix.to_string())
+        let stripped = prefix.strip_prefix("nsh-agent-").unwrap_or(prefix);
+        (!stripped.is_empty()).then(|| stripped.to_string())
     } else {
         None
     }
@@ -121,10 +122,14 @@ fn app_identity_matches(
         {
             return true;
         }
-        if let Some(parent) = socket_path.parent()
-            && inferred.eq_ignore_ascii_case(&app_socket_prefix_in(parent, expected_app))
-        {
-            return true;
+        if let Some(parent) = socket_path.parent() {
+            let bounded = app_socket_prefix_in(parent, expected_app);
+            let bounded_stripped = bounded.strip_prefix("nsh-agent-").unwrap_or(&bounded);
+            if inferred.eq_ignore_ascii_case(&bounded)
+                || inferred.eq_ignore_ascii_case(bounded_stripped)
+            {
+                return true;
+            }
         }
     }
     conventional_app_control_socket(expected_app).as_deref() == Some(socket_path)
@@ -1520,15 +1525,17 @@ impl McpBridge {
                     .into_iter()
                     .collect();
                 if !candidate_old_refs.is_empty() {
-                    let probe_budget = remaining_budget(deadline)
-                        .unwrap_or(Duration::from_millis(50))
-                        .min(Duration::from_millis(200));
-                    let probe_deadline = Instant::now() + probe_budget;
                     let mut shadowed_refs = std::collections::HashSet::<String>::new();
-                    for (offset, old_ref) in candidate_old_refs.into_iter().enumerate() {
-                        let req_id = IpcId::Number(1_000_000 + offset as i64);
-                        let old_is_absent = client
-                            .send_until(
+                    if let Some(rem) = remaining_budget(deadline) {
+                        let probe_deadline = Instant::now() + rem.min(Duration::from_millis(200));
+                        for (offset, old_ref) in candidate_old_refs.into_iter().enumerate() {
+                            if Instant::now() >= probe_deadline {
+                                shadowed_refs.insert(old_ref);
+                                *truncated = true;
+                                continue;
+                            }
+                            let req_id = IpcId::Number(1_000_000 + offset as i64);
+                            match client.send_until(
                                 &IpcRequest::new(
                                     req_id,
                                     "act",
@@ -1541,19 +1548,33 @@ impl McpBridge {
                                     }),
                                 ),
                                 probe_deadline,
-                            )
-                            .ok()
-                            .is_some_and(|r| {
-                                r.ok && r
-                                    .result
-                                    .as_ref()
-                                    .and_then(|v| v.get("ok"))
-                                    .and_then(Value::as_bool)
-                                    == Some(true)
-                            });
-                        if !old_is_absent {
+                            ) {
+                                Ok(r)
+                                    if r.ok
+                                        && r.result
+                                            .as_ref()
+                                            .and_then(|v| v.get("ok"))
+                                            .and_then(Value::as_bool)
+                                            == Some(true) => {}
+                                Ok(_) => {
+                                    shadowed_refs.insert(old_ref);
+                                }
+                                Err(_) => {
+                                    // Could not verify within caller's deadline: drop
+                                    // unverified older-ref events and report truncation.
+                                    shadowed_refs.insert(old_ref);
+                                    *truncated = true;
+                                }
+                            }
+                        }
+                    } else {
+                        // Caller's deadline already expired before we could verify whether
+                        // prior refs were shadowed or unmounted: drop unverified events and
+                        // mark truncated without exceeding `timeoutMs`.
+                        for old_ref in candidate_old_refs {
                             shadowed_refs.insert(old_ref);
                         }
+                        *truncated = true;
                     }
                     if !shadowed_refs.is_empty() {
                         list.retain(|ev| !shadowed_refs.contains(&ev.r#ref));

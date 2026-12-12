@@ -60,14 +60,59 @@ struct HistoryState {
 }
 
 impl HistoryState {
+    fn contains_tracked_key(&self, pair: &(String, String)) -> bool {
+        self.batches.iter().any(|b| {
+            b.changes
+                .iter()
+                .any(|(ch, _)| ch.r#ref == pair.0 && ch.key == pair.1)
+        }) || self.active_batches.values().any(|(_, _, active)| {
+            active
+                .iter()
+                .any(|(ch, _)| ch.r#ref == pair.0 && ch.key == pair.1)
+        }) || self.deferred_groups.values().any(|deferred| {
+            deferred
+                .iter()
+                .any(|(ch, _)| ch.r#ref == pair.0 && ch.key == pair.1)
+        })
+    }
+
+    fn prune_non_agent_seqs(&mut self) {
+        if self.last_non_agent_seq_by_key.is_empty() {
+            return;
+        }
+        let mut live_keys: HashSet<(String, String)> = HashSet::new();
+        for batch in &self.batches {
+            for (ch, _) in &batch.changes {
+                live_keys.insert((ch.r#ref.clone(), ch.key.clone()));
+            }
+        }
+        for (_, _, active) in self.active_batches.values() {
+            for (ch, _) in active {
+                live_keys.insert((ch.r#ref.clone(), ch.key.clone()));
+            }
+        }
+        for deferred in self.deferred_groups.values() {
+            for (ch, _) in deferred {
+                live_keys.insert((ch.r#ref.clone(), ch.key.clone()));
+            }
+        }
+        self.last_non_agent_seq_by_key
+            .retain(|k, _| live_keys.contains(k));
+    }
+
     fn push_batch(&mut self, changes: Vec<SequencedChange>) {
         if changes.is_empty() {
             return;
         }
         self.batches.push_back(StoredHistoryBatch { changes });
         if self.max_batches > 0 {
+            let mut evicted = false;
             while self.batches.len() > self.max_batches {
                 self.batches.pop_front();
+                evicted = true;
+            }
+            if evicted {
+                self.prune_non_agent_seqs();
             }
         }
     }
@@ -120,10 +165,12 @@ impl AgentHistory {
                         && reg_cb.is_capturing_invoke_on_current_thread();
                     if !is_own_undo_write {
                         let mut st = state_cb.lock().unwrap_or_else(|e| e.into_inner());
-                        st.event_seq = st.event_seq.saturating_add(1);
-                        let seq = st.event_seq;
-                        st.last_non_agent_seq_by_key
-                            .insert((change.r#ref.clone(), change.key.clone()), seq);
+                        let pair = (change.r#ref.clone(), change.key.clone());
+                        if st.contains_tracked_key(&pair) {
+                            st.event_seq = st.event_seq.saturating_add(1);
+                            let seq = st.event_seq;
+                            st.last_non_agent_seq_by_key.insert(pair, seq);
+                        }
                     }
                     return;
                 }
@@ -166,6 +213,7 @@ impl AgentHistory {
             for deferred in st.deferred_groups.values_mut() {
                 deferred.retain(|(ch, _)| ch.r#ref != unmounted_ref);
             }
+            st.prune_non_agent_seqs();
         });
 
         Self {
@@ -284,6 +332,7 @@ impl AgentHistory {
                 .retain(|(c, _)| !secret_refs.contains(&c.r#ref));
         }
         st.batches.retain(|b| !b.changes.is_empty());
+        st.prune_non_agent_seqs();
     }
 
     /// Returns the number of recorded agent batches available to undo.
@@ -320,6 +369,7 @@ impl AgentHistory {
     pub fn clear(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.batches.clear();
+        st.prune_non_agent_seqs();
     }
 
     /// Pops the most recent agent batch and restores each reversible control key to its
@@ -329,9 +379,12 @@ impl AgentHistory {
     /// undo transitions are never re-recorded as new agent batches.
     pub fn undo_last_batch(&self) -> Option<UndoBatchResult> {
         self.prune_masked_batches();
-        let batch = {
+        let (batch, popped_non_agent_seq) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.batches.pop_back()?
+            let b = st.batches.pop_back()?;
+            let seqs = st.last_non_agent_seq_by_key.clone();
+            st.prune_non_agent_seqs();
+            (b, seqs)
         };
 
         // For each (ref, key), record the earliest `previous` value, the final agent-written
@@ -399,12 +452,17 @@ impl AgentHistory {
             ObserveOptions::default(),
         );
         let mut applied_ext_seq: HashMap<(String, String), u64> = HashMap::new();
-        let last_non_agent_seq: HashMap<(String, String), u64> = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_non_agent_seq_by_key
-            .clone();
+        let last_non_agent_seq = {
+            let mut merged = popped_non_agent_seq;
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            for (k, &v) in &st.last_non_agent_seq_by_key {
+                merged
+                    .entry(k.clone())
+                    .and_modify(|cur| *cur = (*cur).max(v))
+                    .or_insert(v);
+            }
+            merged
+        };
 
         let live_snapshot = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
             include_off_page: Some(true),
@@ -604,15 +662,8 @@ impl AgentHistory {
                 .unwrap_or_else(|e| e.into_inner())
                 .1
                 .contains_key(&pair);
-            let snap_now = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
-                include_off_page: Some(true),
-                limit: Some(0),
-                ..Default::default()
-            });
-            let comp_now = snap_now
-                .iter()
-                .find(|c| c.r#ref == *ref_id && c.off_page != Some(true));
-            let Some(comp_now) = comp_now else {
+            let Some((comp_now, expected_tok)) = self.registry.live_component_with_token(ref_id)
+            else {
                 // Control is absent or still retained `offPage` (e.g. user closed its
                 // enclosing dialog); skip rather than comparing against a stale offPage
                 // snapshot and reopening the dialog over a newer backing value.
@@ -626,9 +677,13 @@ impl AgentHistory {
                 skipped_due_to_conflict.insert(idx);
                 continue;
             }
-            let Some(step) =
-                resolve_inverse_step(&self.registry, ref_id, key, expected_prev.clone(), comp_now)
-            else {
+            let Some(step) = resolve_inverse_step(
+                &self.registry,
+                ref_id,
+                key,
+                expected_prev.clone(),
+                &comp_now,
+            ) else {
                 skipped_no_setter.insert(idx);
                 skipped += 1;
                 continue;
@@ -640,14 +695,13 @@ impl AgentHistory {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
+            let snap_now = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
+                include_off_page: Some(true),
+                limit: Some(0),
+                ..Default::default()
+            });
             let pre_step_by_ref: HashMap<&str, &crate::types::AgentComponent> =
                 snap_now.iter().map(|c| (c.r#ref.as_str(), c)).collect();
-            let expected_tok = self.registry.live_registration_token(ref_id);
-            let Some(expected_tok) = expected_tok else {
-                skipped_no_setter.insert(idx);
-                skipped += 1;
-                continue;
-            };
             let (step_res, sync_touched) = run_single_undo_step(&step, Some(expected_tok));
             let step_ok = step_res.ok;
             let step_changes = step_res.changes;
@@ -953,14 +1007,7 @@ impl AgentHistory {
                     skipped_due_to_conflict.insert(idx);
                     continue;
                 }
-                let snap_now = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
-                    include_off_page: Some(true),
-                    limit: Some(0),
-                    ..Default::default()
-                });
-                let Some(comp_now) = snap_now
-                    .iter()
-                    .find(|c| c.r#ref == *ref_id && c.off_page != Some(true))
+                let Some((comp_now, retry_tok)) = self.registry.live_component_with_token(ref_id)
                 else {
                     continue;
                 };
@@ -980,7 +1027,7 @@ impl AgentHistory {
                     ref_id,
                     key,
                     expected_prev.clone(),
-                    comp_now,
+                    &comp_now,
                 ) else {
                     continue;
                 };
@@ -988,11 +1035,13 @@ impl AgentHistory {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
+                let snap_now = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
+                    include_off_page: Some(true),
+                    limit: Some(0),
+                    ..Default::default()
+                });
                 let pre_retry_by_ref: HashMap<&str, &crate::types::AgentComponent> =
                     snap_now.iter().map(|c| (c.r#ref.as_str(), c)).collect();
-                let Some(retry_tok) = self.registry.live_registration_token(&step.r#ref) else {
-                    continue;
-                };
                 let (retry_res, sync_touched) = run_single_undo_step(&step, Some(retry_tok));
                 let mut retry_cascades: HashSet<(String, String)> = HashSet::new();
                 for ev in &retry_res.changes {
@@ -1098,14 +1147,7 @@ impl AgentHistory {
                 // newer edit made while an earlier repair settled is never overwritten with a stale value.
                 sync_protected_with_external(&mut protected_conflicts, &mut applied_ext_seq);
                 let (ref_id, key, preserved_val, restore_opt) = protected_conflicts[c_idx].clone();
-                let live_snap = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
-                    include_off_page: Some(true),
-                    limit: Some(0),
-                    ..Default::default()
-                });
-                let Some(comp_now) = live_snap
-                    .iter()
-                    .find(|c| c.r#ref == ref_id && c.off_page != Some(true))
+                let Some((comp_now, repair_tok)) = self.registry.live_component_with_token(&ref_id)
                 else {
                     continue;
                 };
@@ -1127,7 +1169,7 @@ impl AgentHistory {
                 // removed and could now accidentally match an unrelated option by label).
                 let _ = restore_opt;
                 let restore_step =
-                    resolve_inverse_step(&self.registry, &ref_id, &key, preserved_val, comp_now);
+                    resolve_inverse_step(&self.registry, &ref_id, &key, preserved_val, &comp_now);
                 if let Some(step) = restore_step {
                     repaired_conflict_indices.insert(c_idx);
                     made_progress = true;
@@ -1135,12 +1177,13 @@ impl AgentHistory {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .0;
+                    let live_snap = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
+                        include_off_page: Some(true),
+                        limit: Some(0),
+                        ..Default::default()
+                    });
                     let pre_repair_by_ref: HashMap<&str, &crate::types::AgentComponent> =
                         live_snap.iter().map(|c| (c.r#ref.as_str(), c)).collect();
-                    let Some(repair_tok) = self.registry.live_registration_token(&step.r#ref)
-                    else {
-                        continue;
-                    };
                     let (restore_res, sync_touched) = run_single_undo_step(&step, Some(repair_tok));
                     let mut repair_cascades: HashSet<(String, String)> = HashSet::new();
                     for ev in &restore_res.changes {
@@ -1259,14 +1302,7 @@ impl AgentHistory {
                     skipped_due_to_conflict.insert(idx);
                     continue;
                 }
-                let snap_now = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
-                    include_off_page: Some(true),
-                    limit: Some(0),
-                    ..Default::default()
-                });
-                let Some(comp_now) = snap_now
-                    .iter()
-                    .find(|c| c.r#ref == *ref_id && c.off_page != Some(true))
+                let Some((comp_now, retry_tok)) = self.registry.live_component_with_token(ref_id)
                 else {
                     continue;
                 };
@@ -1284,7 +1320,7 @@ impl AgentHistory {
                     ref_id,
                     key,
                     expected_prev.clone(),
-                    comp_now,
+                    &comp_now,
                 ) else {
                     continue;
                 };
@@ -1293,11 +1329,13 @@ impl AgentHistory {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
+                let snap_now = self.registry.snapshot(&crate::types::AgentSnapshotOptions {
+                    include_off_page: Some(true),
+                    limit: Some(0),
+                    ..Default::default()
+                });
                 let pre_retry_by_ref: HashMap<&str, &crate::types::AgentComponent> =
                     snap_now.iter().map(|c| (c.r#ref.as_str(), c)).collect();
-                let Some(retry_tok) = self.registry.live_registration_token(&step.r#ref) else {
-                    continue;
-                };
                 let (retry_res, sync_touched) = run_single_undo_step(&step, Some(retry_tok));
                 let mut retry_cascades: HashSet<(String, String)> = HashSet::new();
                 for ev in &retry_res.changes {

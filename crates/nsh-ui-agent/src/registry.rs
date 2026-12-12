@@ -2670,14 +2670,21 @@ impl AgentRegistry {
         self.act_batch_inner(steps, options, false, None).0
     }
 
-    /// Returns the live registration token for `ref_id` if currently mounted and visible.
-    pub(crate) fn live_registration_token(&self, ref_id: &str) -> Option<u64> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner
-            .entries_by_ref
-            .get(ref_id)
-            .filter(|e| !is_hidden(e))
-            .map(|e| e.token)
+    /// Returns the serialized live [`AgentComponent`] and its exact registration token
+    /// for `ref_id` if currently mounted and visible.
+    ///
+    /// Releases `self.inner` BEFORE evaluating `is_hidden` / `serialize_entry` so
+    /// visibility or state predicates that inspect registry state can never deadlock,
+    /// and binds both the serialized state and the token to the exact same `LiveEntry`.
+    pub(crate) fn live_component_with_token(&self, ref_id: &str) -> Option<(AgentComponent, u64)> {
+        let entry = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.entries_by_ref.get(ref_id).cloned()
+        }?;
+        if is_hidden(&entry) {
+            return None;
+        }
+        Some((serialize_entry(&entry), entry.token))
     }
 
     /// Executes an `act_batch` while also recording any synchronous silent state mutations

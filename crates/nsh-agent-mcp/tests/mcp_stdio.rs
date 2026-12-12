@@ -59,20 +59,20 @@ fn cli_arg_parsing_and_generic_socket_discovery() {
     let reg_a = AgentRegistry::new();
     reg_a.set_app_name("slowpage");
     reg_a.set_windows(vec!["Library".to_string(), "Reader".to_string()]);
-    let sock_a = dir.join("slowpage-1001.sock");
+    let sock_a = dir.join("nsh-agent-slowpage-1001.sock");
     let srv_a = IpcServer::bind(&sock_a, reg_a).unwrap();
 
     let reg_b = AgentRegistry::new();
     reg_b.set_app_name("m3");
     reg_b.set_windows(vec!["Workspace".to_string()]);
-    let sock_b = dir.join("m3-1002.sock");
+    let sock_b = dir.join("nsh-agent-m3-1002.sock");
     let srv_b = IpcServer::bind(&sock_b, reg_b).unwrap();
 
     // Stale regular file with .sock extension must be ignored.
-    std::fs::write(dir.join("stale-9999.sock"), b"not a socket").unwrap();
+    std::fs::write(dir.join("nsh-agent-stale-9999.sock"), b"not a socket").unwrap();
 
     // Incompatible protocol server must be skipped by discovery.
-    let bad_proto_sock = dir.join("m3-9998.sock");
+    let bad_proto_sock = dir.join("nsh-agent-m3-9998.sock");
     let bad_proto_srv = IpcServer::bind_with_dispatcher(&bad_proto_sock, |req| {
         nsh_ui_agent::ipc::IpcResponse::ok(
             req.id.clone(),
@@ -110,7 +110,7 @@ fn cli_arg_parsing_and_generic_socket_discovery() {
     // Ambiguous app (two live instances of same app) returns clear disambiguation error
     let reg_a2 = AgentRegistry::new();
     reg_a2.set_app_name("slowpage");
-    let sock_a2 = dir.join("slowpage-1003.sock");
+    let sock_a2 = dir.join("nsh-agent-slowpage-1003.sock");
     let srv_a2 = IpcServer::bind(&sock_a2, reg_a2).unwrap();
     let amb =
         parse_cli_args(["--app", "slowpage", "--socket-dir", dir.to_str().unwrap()]).unwrap_err();
