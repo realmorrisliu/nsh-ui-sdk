@@ -204,6 +204,22 @@ impl AccordionParts {
         self.clone()
     }
 
+    pub fn bind_root<V>(&self, view: V, label: impl Into<String>) -> V
+    where
+        V: Accessible,
+    {
+        let label: SharedString = label.into().into();
+        view.role(AccessibilityRole::Group).label(label)
+    }
+
+    pub fn bind_panel<V>(&self, view: V, label: impl Into<String>) -> V
+    where
+        V: Accessible,
+    {
+        let label: SharedString = label.into().into();
+        view.role(AccessibilityRole::Region).label(label)
+    }
+
     pub fn bind_trigger<V>(&self, view: V, key: impl Into<String>, label: impl Into<String>) -> V
     where
         V: Accessible + Interactive,
@@ -628,6 +644,14 @@ impl TreeParts {
         self.focused()
     }
 
+    pub fn bind_root<V>(&self, view: V, label: impl Into<String>) -> V
+    where
+        V: Accessible,
+    {
+        let label: SharedString = label.into().into();
+        view.role(AccessibilityRole::Tree).label(label)
+    }
+
     pub fn bind_item<V>(&self, view: V, id: impl Into<String>, label: impl Into<String>) -> V
     where
         V: Accessible + Interactive,
@@ -638,7 +662,7 @@ impl TreeParts {
         let state_this = self.clone();
         let state_id = id.clone();
         let disabled_fn = self.disabled_fn.clone();
-        view.role(AccessibilityRole::Option)
+        view.role(AccessibilityRole::TreeItem)
             .label(label)
             .focusable(move || !disabled_fn.as_ref().is_some_and(|f| f()))
             .accessibility_state(move || AccessibilityState {

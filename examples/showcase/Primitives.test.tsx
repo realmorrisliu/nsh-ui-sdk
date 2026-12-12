@@ -562,6 +562,13 @@ test("desktop primitives: slider, numberField, accordion, tree, and composed com
       createKeyEvent("ArrowLeft")
     );
     expect(tr.api.getFocused()).toBe("src");
+
+    // Verify native nsh 0.9.0 AccessibilityRole alignment across TSX primitives
+    expect(sl.slots.thumb.bindings!(sl.store.get(), sl.part("thumb", {})).role).toBe("adjustable");
+    expect(nf.slots.input.bindings!(nf.store.get(), nf.part("input", {})).role).toBe("spinbutton");
+    expect(acc.slots.root.bindings!(acc.store.get(), acc.part("root", {})).role).toBe("group");
+    expect(tr.slots.root.bindings!(tr.store.get(), tr.part("root", {})).role).toBe("tree");
+    expect(tr.slots.item.bindings!(tr.store.get(), srcPart).role).toBe("treeitem");
   } finally {
     unbindGp();
     unbindSet();

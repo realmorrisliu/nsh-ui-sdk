@@ -157,7 +157,12 @@ export const accordion = definePrimitive({
     };
   },
   slots: (slot) => ({
-    root: slot({}),
+    root: slot({
+      bindings: (_state, part) => ({
+        role: "group",
+        accessibilityLabel: part.api.internal.options().accessibilityLabel,
+      }),
+    }),
     trigger: slot<AccordionItemSlotProps, { expanded: boolean }>({
       props: { value: "string", label: "string", disabled: "boolean" },
       selects: selects<AccordionState, any, AccordionItemSlotProps>({

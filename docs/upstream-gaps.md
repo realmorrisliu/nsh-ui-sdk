@@ -88,3 +88,10 @@ The following 11 legacy helpers in `crates/nsh-ui-nsh/src/inline.rs` have been r
 - [x] Run `cargo test --manifest-path crates/Cargo.toml --all-features` and `cargo clippy --manifest-path crates/Cargo.toml --all-targets --all-features -- -D warnings`.
 - [x] Run `cd examples/showcase && nsh test`.
 - Note: Verified against crates.io (`cargo search nsh-core`) that `nsh-core 0.9.0` remains the latest published release; items §1 (`AccessibilityRole::Status`, `#5101`) and §2 (`KeyEvent.isComposing`, `#5104`) remain queued for `nsh 0.9.1` / `0.10.0`.
+
+### 5. Native `nsh-core 0.9.0` AccessibilityRole Alignment (Completed)
+- [x] `Slider` -> `AccessibilityRole::Adjustable` / `"adjustable"`
+- [x] `NumberField` -> `AccessibilityRole::Spinbutton` / `"spinbutton"`
+- [x] `Accordion` -> `AccessibilityRole::Group` / `"group"` + panel `Region` / `"region"`
+- [x] `Tree` -> `AccessibilityRole::Tree` / `"tree"` + item `TreeItem` / `"treeitem"`
+- [ ] `Tooltip` -> `AccessibilityRole::Tooltip` is not yet in `nsh-core 0.9.0`; maps to `Summary` / `"summary"` until upstream adds `Tooltip`.

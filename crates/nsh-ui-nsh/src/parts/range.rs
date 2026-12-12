@@ -310,7 +310,7 @@ impl SliderParts {
         let test_id = effective_test_id_for(&self.0.test_id_slot, &self.0.id);
         let guard = Arc::new(TestIdBindingGuard::acquire(&self.0.test_id_slot, &test_id));
         let disabled_for_focus = disabled_fn.clone();
-        view.role(AccessibilityRole::Button)
+        view.role(AccessibilityRole::Adjustable)
             .label(label)
             .focusable(move || !disabled_for_focus.as_ref().is_some_and(|f| f()))
             .accessibility_state(move || {
@@ -370,6 +370,27 @@ impl NumberFieldParts {
     pub fn with_test_id(&self, test_id: impl Into<String>) -> Self {
         set_custom_test_id(&self.0.test_id_slot, &test_id.into());
         self.clone()
+    }
+
+    pub fn bind_input<V>(&self, view: V) -> V
+    where
+        V: Accessible + Interactive,
+    {
+        let label: SharedString = self.0.label.clone().into();
+        let disabled_fn = self.0.disabled_fn.clone();
+        let disabled_for_focus = disabled_fn.clone();
+        let test_id = effective_test_id_for(&self.0.test_id_slot, &self.0.id);
+        let guard = Arc::new(TestIdBindingGuard::acquire(&self.0.test_id_slot, &test_id));
+        view.role(AccessibilityRole::Spinbutton)
+            .label(label)
+            .focusable(move || !disabled_for_focus.as_ref().is_some_and(|f| f()))
+            .accessibility_state(move || {
+                guard.mark_mounted();
+                AccessibilityState {
+                    disabled: disabled_fn.as_ref().is_some_and(|f| f()),
+                    ..Default::default()
+                }
+            })
     }
 
     pub fn bind_increment<V>(&self, view: V) -> V
