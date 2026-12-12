@@ -397,3 +397,115 @@ test("Experiment 6 (Secret Anti-Side-Channel): eliminates guessing oracle (100% 
     unregTabs();
   }
 });
+
+test("Experiment 7 (Cancellable act/allow): AbortSignal cancels hanging confirmation, skips trailing steps, and unblocks queued batches", async () => {
+  const agent = createAgent();
+  let step1Count = 0;
+  let step2Count = 0;
+  let batch2Count = 0;
+
+  const unreg1 = registerExternal({
+    id: "exp7-s1",
+    explicitId: true,
+    component: "button",
+    label: () => "Dangerous Action",
+    confirm: "Confirm dangerous action?",
+    state: () => ({ count: step1Count }),
+    actions: {
+      press: () => {
+        step1Count++;
+        return true;
+      },
+    },
+  });
+  const unreg2 = registerExternal({
+    id: "exp7-s2",
+    explicitId: true,
+    component: "button",
+    label: () => "Follow Up",
+    state: () => ({ count: step2Count }),
+    actions: {
+      press: () => {
+        step2Count++;
+        return true;
+      },
+    },
+  });
+  const unreg3 = registerExternal({
+    id: "exp7-b2",
+    explicitId: true,
+    component: "button",
+    label: () => "Queued Action",
+    state: () => ({ count: batch2Count }),
+    actions: {
+      press: () => {
+        batch2Count++;
+        return true;
+      },
+    },
+  });
+
+  try {
+    const ctrl = new AbortController();
+    let allowSignalAborted = false;
+    let allowStarted!: () => void;
+    const allowStartedPromise = new Promise<void>((resolve) => {
+      allowStarted = resolve;
+    });
+
+    // Batch 1 hangs inside async `allow` awaiting human confirmation.
+    const batch1Promise = agent.actBatch(
+      [
+        { ref: "Dangerous Action", action: "press" },
+        { ref: "Follow Up", action: "press" },
+      ],
+      {
+        signal: ctrl.signal,
+        allow: (_req, ctx) => {
+          ctx?.signal.addEventListener("abort", () => {
+            allowSignalAborted = true;
+          });
+          allowStarted();
+          return new Promise<boolean>(() => {
+            // Never resolves unless aborted!
+          });
+        },
+      }
+    );
+
+    // Queue Batch 2 behind Batch 1.
+    const batch2Promise = agent.actBatch([{ ref: "Queued Action", action: "press" }]);
+
+    await allowStartedPromise;
+    ctrl.abort();
+
+    const [b1, b2] = await Promise.all([batch1Promise, batch2Promise]);
+    expect(b1.ok).toBe(false);
+    expect(b1.stoppedAt).toBe(0);
+    expect(b1.results[0].error).toBe("canceled");
+    expect(allowSignalAborted).toBe(true);
+    expect(step1Count).toBe(0);
+    expect(step2Count).toBe(0);
+    expect(b2.ok).toBe(true);
+    expect(batch2Count).toBe(1);
+
+    // Timeout cancellation also works without an external AbortController.
+    const timedOut = await agent.actBatch(
+      [{ ref: "Dangerous Action", action: "press" }],
+      {
+        allowTimeoutMs: 15,
+        allow: () => new Promise<boolean>(() => {}),
+      }
+    );
+    expect(timedOut.ok).toBe(false);
+    expect(timedOut.results[0].error).toBe("canceled");
+    expect(timedOut.results[0].detail).toBe("Authorization timed out");
+    console.log(
+      `[Exp7] allowSignalAborted: ${allowSignalAborted} | trailingStepsExecuted: ${step2Count} | queuedBatch2Ok: ${b2.ok}`
+    );
+  } finally {
+    unreg3();
+    unreg2();
+    unreg1();
+  }
+});
