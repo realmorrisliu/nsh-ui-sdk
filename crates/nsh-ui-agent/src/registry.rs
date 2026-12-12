@@ -111,6 +111,8 @@ pub enum ApprovalStatus {
 pub struct PendingApprovalInfo {
     pub id: String,
     pub request: AgentActionRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<String>,
     pub expires_at_secs: u64,
     pub status: ApprovalStatus,
 }
@@ -126,7 +128,6 @@ pub type HostApprovalHook = Arc<dyn Fn(&str, &AgentActionRequest) + Send + Sync>
 struct PendingApprovalRecord {
     info: PendingApprovalInfo,
     canonical_args: Vec<u8>,
-    row: Option<String>,
 }
 
 /// Execution context passed to [`ComponentDescriptor::action_with_context`] handlers.
@@ -1624,6 +1625,9 @@ impl AgentRegistry {
                 .map_err(|_| ConfirmTokenError::Mismatch)?
         };
         let verified = verify_confirm_token_claims_with_key(token, req, &key)?;
+        if verified.expiry_secs < now_secs {
+            return Err(ConfirmTokenError::Expired);
+        }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.prune_expired_nonces(now_secs);
         if inner.used_confirm_nonces.contains_key(&verified.nonce) {
@@ -2465,7 +2469,7 @@ impl AgentRegistry {
                             || rec.info.request.component != auth_req.component
                             || rec.info.request.label != auth_req.label
                             || rec.info.request.section != auth_req.section
-                            || rec.row != row_owned
+                            || rec.info.row != row_owned
                             || rec.info.request.action != auth_req.action
                             || rec.canonical_args != req_args_bytes
                             || rec.info.request.confirm != auth_req.confirm
@@ -2524,7 +2528,7 @@ impl AgentRegistry {
                                     && r.info.request.component == auth_req.component
                                     && r.info.request.label == auth_req.label
                                     && r.info.request.section == auth_req.section
-                                    && r.row == row_owned
+                                    && r.info.row == row_owned
                                     && r.info.request.action == auth_req.action
                                     && r.canonical_args == req_args_bytes
                                     && r.info.request.confirm == auth_req.confirm
@@ -2566,11 +2570,11 @@ impl AgentRegistry {
                                 info: PendingApprovalInfo {
                                     id: id.clone(),
                                     request: auth_req.clone(),
+                                    row: row_owned,
                                     expires_at_secs: now_secs.saturating_add(ttl_secs),
                                     status: ApprovalStatus::Pending,
                                 },
                                 canonical_args: req_args_bytes,
-                                row: row_owned,
                             };
                             inner.host_approvals.insert(id.clone(), record);
                             (id, true)
@@ -3660,9 +3664,14 @@ fn infer_state_mutation(
     }
 }
 
+static MONOTONIC_WALL_SECS: AtomicU64 = AtomicU64::new(0);
+
 fn now_unix_secs() -> u64 {
-    SystemTime::now()
+    let wall = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .unwrap_or(0);
+    MONOTONIC_WALL_SECS
+        .fetch_max(wall, Ordering::Relaxed)
+        .max(wall)
 }

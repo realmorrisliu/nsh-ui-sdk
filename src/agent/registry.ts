@@ -1416,10 +1416,53 @@ async function expandRevealChain(
         if (decision !== "allow") {
           return false;
         }
+        // Revalidate live revealer identity, confirm prompt, and closed options after
+        // awaiting async policy so drift during authorization cannot bypass guardrails.
+        if (
+          entriesById.get(revealer.id) !== revealer ||
+          isHidden(revealer) ||
+          isDisabled(revealer) ||
+          readLabel(revealer) !== revReq.label ||
+          revealer.scope.section !== revReq.section ||
+          revealer.scope.confirm !== revReq.confirm
+        ) {
+          return false;
+        }
+        const postState = readRawState(revealer);
+        const postResolved = resolveActionSynonym(
+          revealAction,
+          [link.value],
+          listActions(revealer),
+          postState
+        );
+        const postClosed = Boolean(
+          revealer.external?.closed ?? revealer.instance?.agent?.closed
+        );
+        const postItems = readItems(revealer);
+        if (
+          !postResolved ||
+          postResolved.action !== revReq.action ||
+          validateClosedItem(
+            postClosed,
+            postItems,
+            postResolved.action,
+            postResolved.args
+          )
+        ) {
+          return false;
+        }
+        const postArgs = [...postResolved.args];
+        if (
+          postClosed &&
+          (postResolved.action === "setValue" || postResolved.action === "select")
+        ) {
+          const canonical = resolveClosedItemValue(postItems, postArgs[0]);
+          if (canonical !== undefined) postArgs[0] = canonical;
+        }
+        if (!sameValue(postArgs, revReq.args)) {
+          return false;
+        }
       } else if (revReq.confirm !== undefined) {
-        return false;
-      }
-      if (entriesById.get(revealer.id) !== revealer || isHidden(revealer) || isDisabled(revealer)) {
         return false;
       }
 
@@ -1588,6 +1631,7 @@ export type ApprovalStatus = "pending" | "approved" | "denied";
 export interface PendingApprovalInfo {
   id: string;
   request: AgentActionRequest;
+  row?: string;
   expiresAtSecs: number;
   status: ApprovalStatus;
 }
@@ -1601,13 +1645,21 @@ interface PendingApprovalRecord {
   info: PendingApprovalInfo;
   argsJson: string;
   originalArgsJson: string;
-  row?: string;
 }
 
 const MAX_PENDING_HOST_APPROVALS = 64;
 const MAX_APPROVAL_ARGS_BYTES = 64 * 1024;
 const sharedHostApprovals = new Map<string, PendingApprovalRecord>();
 const sharedUsedConfirmNonces = new Map<string, number>();
+let lastMonotonicWallSecs = 0;
+
+function monotonicWallSecs(): number {
+  const now = Math.floor(Date.now() / 1000);
+  if (now > lastMonotonicWallSecs) {
+    lastMonotonicWallSecs = now;
+  }
+  return lastMonotonicWallSecs;
+}
 
 function pruneSharedExpiredApprovals(nowSecs: number) {
   for (const [id, rec] of sharedHostApprovals.entries()) {
@@ -1629,9 +1681,12 @@ function verifyAndConsumeConfirmToken(
   token: string,
   req: AgentActionRequest
 ): { ok: true } | { ok: false; reason: ConfirmTokenError } {
+  const nowSecs = monotonicWallSecs();
   const verified = verifyConfirmToken(token, req);
   if (!verified.ok) return verified;
-  const nowSecs = Math.floor(Date.now() / 1000);
+  if (verified.expirySecs < nowSecs) {
+    return { ok: false, reason: "expired" };
+  }
   pruneSharedExpiredNonces(nowSecs);
   if (sharedUsedConfirmNonces.has(verified.nonce)) {
     return { ok: false, reason: "replayed" };
@@ -1942,7 +1997,7 @@ export function createAgentRegistryApi(): Agent {
             detail: "Host approval requires strictly JSON-native arguments",
           };
         }
-        const nowSecs = Math.floor(Date.now() / 1000);
+        const nowSecs = monotonicWallSecs();
         pruneSharedExpiredApprovals(nowSecs);
         const prompt = guarded.snapshotReq.confirm ?? "Host approval required";
         if (step.approvalId !== undefined) {
@@ -1961,7 +2016,7 @@ export function createAgentRegistryApi(): Agent {
             rec.info.request.component !== guarded.snapshotReq.component ||
             rec.info.request.label !== guarded.snapshotReq.label ||
             rec.info.request.section !== guarded.snapshotReq.section ||
-            rec.row !== targetRow ||
+            rec.info.row !== targetRow ||
             rec.info.request.action !== guarded.snapshotReq.action ||
             rec.argsJson !== guarded.argsJson ||
             rec.info.request.confirm !== guarded.snapshotReq.confirm
@@ -2016,7 +2071,7 @@ export function createAgentRegistryApi(): Agent {
               rec.info.request.component === guarded.snapshotReq.component &&
               rec.info.request.label === guarded.snapshotReq.label &&
               rec.info.request.section === guarded.snapshotReq.section &&
-              rec.row === targetRow &&
+              rec.info.row === targetRow &&
               rec.info.request.action === guarded.snapshotReq.action &&
               rec.argsJson === guarded.argsJson &&
               rec.info.request.confirm === guarded.snapshotReq.confirm
@@ -2055,12 +2110,12 @@ export function createAgentRegistryApi(): Agent {
             info: {
               id: approvalId,
               request: guarded.snapshotReq,
+              ...(targetRow !== undefined ? { row: targetRow } : {}),
               expiresAtSecs: nowSecs + ttlSecs,
               status: "pending",
             },
             argsJson: guarded.argsJson,
             originalArgsJson: guarded.originalArgsJson,
-            row: targetRow,
           });
           effectiveHostHook?.(approvalId, {
             ...guarded.snapshotReq,
@@ -2376,7 +2431,7 @@ export function createAgentRegistryApi(): Agent {
         finalArgs.splice(0, finalArgs.length, ...approvedValidatedArgs);
       }
     } else if (
-      entry.scope.confirm &&
+      entry.scope.confirm !== undefined &&
       entry.scope.confirm !== authReq.confirm
     ) {
       return {
@@ -2661,7 +2716,7 @@ export function createAgentRegistryApi(): Agent {
     },
 
     approveRequest(approvalId) {
-      const nowSecs = Math.floor(Date.now() / 1000);
+      const nowSecs = monotonicWallSecs();
       pruneSharedExpiredApprovals(nowSecs);
       const rec = sharedHostApprovals.get(approvalId);
       if (!rec || rec.info.status !== "pending") return false;
@@ -2670,7 +2725,7 @@ export function createAgentRegistryApi(): Agent {
     },
 
     denyRequest(approvalId) {
-      const nowSecs = Math.floor(Date.now() / 1000);
+      const nowSecs = monotonicWallSecs();
       pruneSharedExpiredApprovals(nowSecs);
       const rec = sharedHostApprovals.get(approvalId);
       if (!rec || rec.info.status !== "pending") return false;
@@ -2679,7 +2734,7 @@ export function createAgentRegistryApi(): Agent {
     },
 
     pendingApprovals() {
-      const nowSecs = Math.floor(Date.now() / 1000);
+      const nowSecs = monotonicWallSecs();
       pruneSharedExpiredApprovals(nowSecs);
       const out: PendingApprovalInfo[] = [];
       for (const rec of sharedHostApprovals.values()) {
