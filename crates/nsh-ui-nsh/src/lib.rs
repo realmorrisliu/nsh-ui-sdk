@@ -102,7 +102,10 @@ pub use nsh_ui_agent;
 pub use nsh_ui_behaviors;
 
 #[cfg(all(feature = "ipc-unix", unix))]
-pub use nsh_ui_agent::ipc::{IpcClient, IpcServer, IpcSession, default_socket_path};
+pub use nsh_ui_agent::ipc::{
+    DiscoveredSocket, IpcClient, IpcServer, IpcSession, app_socket_path, default_socket_dir,
+    default_socket_path, discover_sockets, discover_sockets_in,
+};
 #[cfg(feature = "mcp")]
 pub use nsh_ui_agent::mcp_tool_definitions;
 pub use nsh_ui_agent::{
