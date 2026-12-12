@@ -980,9 +980,24 @@ fn discover_sockets_in_bounded(
     (found, complete)
 }
 
-/// Scans [`default_socket_dir()`] for live `nsh-agent/0.3` Unix domain sockets.
+/// Scans [`default_discovery_dirs()`] for live `nsh-agent/0.3` Unix domain sockets.
 pub fn discover_sockets(probe_timeout: Duration) -> Vec<DiscoveredSocket> {
-    discover_sockets_in(&default_socket_dir(), probe_timeout)
+    let mut found = Vec::new();
+    let mut seen_paths = std::collections::HashSet::<PathBuf>::new();
+    for dir in default_discovery_dirs() {
+        for sock in discover_sockets_in(&dir, probe_timeout) {
+            if seen_paths.insert(sock.path.clone()) {
+                found.push(sock);
+            }
+        }
+    }
+    found.sort_by(|a, b| {
+        a.app
+            .cmp(&b.app)
+            .then_with(|| a.pid.cmp(&b.pid))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    found
 }
 
 /// Maximum number of steps permitted in a single IPC `act` batch so that one-to-one step

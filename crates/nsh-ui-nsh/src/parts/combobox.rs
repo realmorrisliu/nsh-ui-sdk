@@ -411,7 +411,6 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
     let label = config.label.clone();
 
     let test_id_bindings = new_test_id_slot();
-    let has_clear_selection = config.on_clear_selection.is_some();
 
     let handle = with_agent_scope(scope, || {
         let mut controlled = vec!["value"];
@@ -433,14 +432,10 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
             .items_fn(move || items_state())
             .state_fn(move || {
                 let mut map = extra_state.as_ref().map_or_else(BTreeMap::new, |f| f());
-                // When `on_clear_selection` is configured, distinguish unselected (`None` -> `null`)
-                // from a real empty-string option (`Some("")` -> `""`) so `clearSelection`
-                // verification and `AgentHistory` first-selection undo work unambiguously.
-                let val = match get_state() {
-                    Some(s) => Value::String(s),
-                    None if has_clear_selection => Value::Null,
-                    None => Value::String(String::new()),
-                };
+                // Always distinguish unselected (`None` -> `null`) from an explicit
+                // empty-string value (`Some("")` -> `""`) so `clearSelection` verification
+                // and `AgentHistory` first-selection undo never turn `None` into `Some("")`.
+                let val = get_state().map(Value::String).unwrap_or(Value::Null);
                 map.insert("value".to_string(), val);
                 if let Some(ref of) = open_state {
                     map.insert("open".to_string(), Value::Bool(of()));

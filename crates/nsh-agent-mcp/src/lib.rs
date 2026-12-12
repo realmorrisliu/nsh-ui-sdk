@@ -1902,61 +1902,83 @@ impl McpBridge {
                                     // control holds canonical resolution): re-resolve canonically
                                     // before retaining so the wrong control never enters `changes`.
                                     let recheck_id = next_req_id();
-                                    if let Ok(Some((is_ok, new_canon))) =
-                                        check_expect(&mut wait_client, recheck_id, r, exp, deadline)
-                                    {
-                                        let prev_verified_tail =
-                                            verified_named_refs.contains(&ev.data.r#ref);
-                                        if let Some(ref c) = new_canon {
-                                            verified_named_refs.insert(c.clone());
+                                    match check_expect(
+                                        &mut wait_client,
+                                        recheck_id,
+                                        r,
+                                        exp,
+                                        deadline,
+                                    ) {
+                                        Ok(Some((is_ok, new_canon))) => {
+                                            let prev_verified_tail =
+                                                verified_named_refs.contains(&ev.data.r#ref);
+                                            if let Some(ref c) = new_canon {
+                                                verified_named_refs.insert(c.clone());
+                                            }
+                                            resolved_runtime_ref = new_canon.clone();
+                                            let is_canon_event = match new_canon.as_deref() {
+                                                Some(c) => c == ev.data.r#ref || prev_verified_tail,
+                                                // Remounted control emitted a matching event and
+                                                // unmounted before canonical recheck: retain by
+                                                // emit-time metadata (already verified above).
+                                                None => true,
+                                            };
+                                            if is_canon_event {
+                                                push_wait_change(
+                                                    &mut changes,
+                                                    &mut changes_bytes,
+                                                    &mut changes_truncated,
+                                                    ev.data.clone(),
+                                                );
+                                            }
+                                            if is_ok {
+                                                let unsub_id = next_req_id();
+                                                if !unobserve_within_budget(
+                                                    &mut wait_client,
+                                                    unsub_id,
+                                                    deadline,
+                                                ) {
+                                                    changes_truncated = true;
+                                                }
+                                                let payload_canon = if target_is_literal_ref {
+                                                    new_canon
+                                                        .as_deref()
+                                                        .or(resolved_runtime_ref.as_deref())
+                                                } else {
+                                                    new_canon.as_deref()
+                                                };
+                                                let singular_change = match new_canon.as_deref() {
+                                                    Some(c) => {
+                                                        (c == ev.data.r#ref).then_some(ev.data)
+                                                    }
+                                                    None => is_canon_event.then_some(ev.data),
+                                                };
+                                                return build_wait_payload(
+                                                    &mut wait_client,
+                                                    true,
+                                                    false,
+                                                    singular_change,
+                                                    payload_canon,
+                                                    &verified_named_refs,
+                                                    &mut changes,
+                                                    &mut changes_bytes,
+                                                    &mut changes_truncated,
+                                                );
+                                            }
                                         }
-                                        resolved_runtime_ref = new_canon.clone();
-                                        let is_canon_event = match new_canon.as_deref() {
-                                            Some(c) => c == ev.data.r#ref || prev_verified_tail,
-                                            // Remounted control emitted a matching event and
-                                            // unmounted before canonical recheck: retain by
-                                            // emit-time metadata (already verified above).
-                                            None => true,
-                                        };
-                                        if is_canon_event {
-                                            push_wait_change(
-                                                &mut changes,
-                                                &mut changes_bytes,
-                                                &mut changes_truncated,
-                                                ev.data.clone(),
-                                            );
+                                        Ok(None) => {
+                                            // Deadline expired before canonical verification of
+                                            // this candidate remount event could complete.
+                                            changes_truncated = true;
                                         }
-                                        if is_ok {
+                                        Err(e) => {
                                             let unsub_id = next_req_id();
-                                            if !unobserve_within_budget(
+                                            unobserve_within_budget(
                                                 &mut wait_client,
                                                 unsub_id,
                                                 deadline,
-                                            ) {
-                                                changes_truncated = true;
-                                            }
-                                            let payload_canon = if target_is_literal_ref {
-                                                new_canon
-                                                    .as_deref()
-                                                    .or(resolved_runtime_ref.as_deref())
-                                            } else {
-                                                new_canon.as_deref()
-                                            };
-                                            let singular_change = match new_canon.as_deref() {
-                                                Some(c) => (c == ev.data.r#ref).then_some(ev.data),
-                                                None => is_canon_event.then_some(ev.data),
-                                            };
-                                            return build_wait_payload(
-                                                &mut wait_client,
-                                                true,
-                                                false,
-                                                singular_change,
-                                                payload_canon,
-                                                &verified_named_refs,
-                                                &mut changes,
-                                                &mut changes_bytes,
-                                                &mut changes_truncated,
                                             );
+                                            return Err(e);
                                         }
                                     }
                                 }
