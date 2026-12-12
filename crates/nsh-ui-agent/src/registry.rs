@@ -2669,21 +2669,31 @@ impl AgentRegistry {
                 (mounted, commit, change)
             };
 
-            if !is_pending && mutation.verifiable && !mutation.is_idempotent && still_mounted {
+            if !is_pending
+                && mutation.verifiable
+                && (!mutation.is_idempotent || mutation.expect_cleared)
+                && still_mounted
+            {
                 let after_state = read_raw_state(&entry);
-                let after_version = entry.version.as_ref().map(|f| f());
-                let state_changed = match mutation.key.as_deref() {
-                    Some(key) => after_state.get(key) != before_state.get(key),
-                    None => after_state != before_state || after_version != before_version,
-                };
-                let is_controlled = mutation
-                    .key
-                    .as_deref()
-                    .is_some_and(|k| entry.controlled_keys.iter().any(|ck| ck == k));
-                let took = if is_controlled {
-                    state_changed
+                let took = if mutation.expect_cleared {
+                    after_state.get("value").is_none_or(Value::is_null)
                 } else {
-                    state_changed || after_commit != before_commit || after_change != before_change
+                    let after_version = entry.version.as_ref().map(|f| f());
+                    let state_changed = match mutation.key.as_deref() {
+                        Some(key) => after_state.get(key) != before_state.get(key),
+                        None => after_state != before_state || after_version != before_version,
+                    };
+                    let is_controlled = mutation
+                        .key
+                        .as_deref()
+                        .is_some_and(|k| entry.controlled_keys.iter().any(|ck| ck == k));
+                    if is_controlled {
+                        state_changed
+                    } else {
+                        state_changed
+                            || after_commit != before_commit
+                            || after_change != before_change
+                    }
                 };
                 if !took {
                     ok = false;
@@ -3938,6 +3948,7 @@ struct MutationCheck {
     verifiable: bool,
     key: Option<String>,
     is_idempotent: bool,
+    expect_cleared: bool,
 }
 
 fn extract_setter_key(action: &str) -> Option<String> {
@@ -3969,6 +3980,7 @@ fn infer_state_mutation(
                 verifiable: true,
                 key: Some(key),
                 is_idempotent,
+                expect_cleared: false,
             };
         }
     }
@@ -3978,6 +3990,19 @@ fn infer_state_mutation(
             verifiable: true,
             key: Some("value".to_string()),
             is_idempotent: before_state.get("value") == final_args.first(),
+            expect_cleared: false,
+        };
+    }
+
+    if resolved_action == "clearSelection"
+        && (before_state.contains_key("value")
+            || entry.controlled_keys.iter().any(|ck| ck == "value"))
+    {
+        return MutationCheck {
+            verifiable: true,
+            key: Some("value".to_string()),
+            is_idempotent: before_state.get("value").is_none_or(Value::is_null),
+            expect_cleared: true,
         };
     }
 
@@ -3986,6 +4011,7 @@ fn infer_state_mutation(
             verifiable: true,
             key: Some("open".to_string()),
             is_idempotent: before_state.get("open") == Some(&Value::Bool(true)),
+            expect_cleared: false,
         };
     }
 
@@ -3994,6 +4020,7 @@ fn infer_state_mutation(
             verifiable: true,
             key: Some("open".to_string()),
             is_idempotent: before_state.get("open") == Some(&Value::Bool(false)),
+            expect_cleared: false,
         };
     }
 
@@ -4012,6 +4039,7 @@ fn infer_state_mutation(
                 verifiable: true,
                 key: Some(k.to_string()),
                 is_idempotent: false,
+                expect_cleared: false,
             };
         }
     }
@@ -4037,6 +4065,7 @@ fn infer_state_mutation(
                 verifiable: true,
                 key: Some(k.to_string()),
                 is_idempotent,
+                expect_cleared: false,
             };
         }
     }
@@ -4046,6 +4075,7 @@ fn infer_state_mutation(
             verifiable: true,
             key: Some("order".to_string()),
             is_idempotent: before_state.get("order") == final_args.first(),
+            expect_cleared: false,
         };
     }
 
@@ -4068,6 +4098,7 @@ fn infer_state_mutation(
             verifiable: true,
             key: Some("order".to_string()),
             is_idempotent,
+            expect_cleared: false,
         };
     }
 
@@ -4075,6 +4106,7 @@ fn infer_state_mutation(
         verifiable: false,
         key: None,
         is_idempotent: false,
+        expect_cleared: false,
     }
 }
 

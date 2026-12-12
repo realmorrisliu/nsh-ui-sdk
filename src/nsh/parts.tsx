@@ -593,19 +593,22 @@ function createSlotRenderer<
         if (slotName === "root") {
           return rootTestId;
         }
-        if (
-          rootTestId &&
-          (typeof own.value === "string" || typeof own.value === "number")
-        ) {
+        const itemKey =
+          typeof own.id === "string" && own.id.length > 0
+            ? own.id
+            : typeof own.value === "string" || typeof own.value === "number"
+              ? String(own.value)
+              : undefined;
+        if (rootTestId && itemKey !== undefined) {
           if (
             slotName === "tab" ||
             slotName === "item" ||
             slotName === "option"
           ) {
-            return `${rootTestId}.${own.value}`;
+            return `${rootTestId}.${itemKey}`;
           }
           if (slotName === "panel") {
-            return `${rootTestId}.panel.${own.value}`;
+            return `${rootTestId}.panel.${itemKey}`;
           }
         }
         return undefined;
