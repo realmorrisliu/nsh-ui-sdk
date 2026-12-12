@@ -1,10 +1,14 @@
 [package]
 name = "nsh-ui-behaviors"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Pure-Rust headless UI state machines and interaction behaviors for nsh-ui-sdk"
+homepage = "https://realmorrisliu.github.io/nsh-ui-sdk/"
 repository = "https://github.com/realmorrisliu/nsh-ui-sdk"
+keywords = ["nsh", "native-shell", "headless-ui", "ui", "state-machine"]
+categories = ["gui"]
+exclude = ["tests/fixtures_conformance.rs"]
 
 [features]
 default = ["serde"]

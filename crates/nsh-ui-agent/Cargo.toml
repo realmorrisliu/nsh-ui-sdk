@@ -1,9 +1,14 @@
 [package]
 name = "nsh-ui-agent"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Pure-Rust semantic Agent Bridge implementing the nsh-agent/0.3 protocol."
+homepage = "https://realmorrisliu.github.io/nsh-ui-sdk/"
+repository = "https://github.com/realmorrisliu/nsh-ui-sdk"
+keywords = ["nsh", "native-shell", "agent", "mcp", "ui"]
+categories = ["gui"]
+exclude = ["tests/fixtures_conformance.rs"]
 
 [features]
 default = ["ipc-unix"]

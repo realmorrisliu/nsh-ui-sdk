@@ -1,0 +1,54 @@
+name: Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Native Shell CLI (v0.9.0)
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-linux-x86_64.tar.gz \
+            | tar -xz -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/nsh" --version
+
+      - name: Build static site and Shipyard Web Demo
+        run: |
+          mkdir -p _site/assets
+          cp website/index.html _site/index.html
+          cp docs/assets/showcase-demo.gif docs/assets/showcase-light.png docs/assets/showcase-agent-act.png _site/assets/
+          touch _site/.nojekyll
+          nsh package --target web -o _site/_demo-build examples/showcase
+          mv _site/_demo-build/Showcase _site/demo
+          rm -rf _site/_demo-build
+          ls -la _site _site/demo
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

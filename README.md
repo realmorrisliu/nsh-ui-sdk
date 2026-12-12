@@ -2,8 +2,10 @@
 
 Composable headless UI primitives, behaviors, contract testing, and a semantic runtime Agent Bridge (`nsh-agent/0.3`) for [Native Shell (NSH)](https://nsh.dev), inspired by [`vercel-labs/ui`](https://github.com/vercel-labs/ui).
 
-- **TSX-first package at the repo root**: `nsh.json` only, **10 headless TSX primitives** on top of `nsh` / `nsh/base`, zero DOM globals, and zero Rust toolchain required for TSX users.
-- **Native Rust workspace under `crates/` (`v0.9.0`, `nsh-core 0.9.0`)**: 10 modular Headless Parts, ambient `use_part` lookup with lazy `offPage` scope flushing, standard RFC 2104 HMAC-SHA256 single-use `confirmToken` + out-of-band host `approvalId` guardrails, release opt-in `0o600` IPC (`IpcExposurePolicy::DebugOrEnv`), and the universal `nsh-agent-mcp` server.
+**[Website & Live Web Demo →](https://realmorrisliu.github.io/nsh-ui-sdk/)** · **[Interactive Shipyard Demo →](https://realmorrisliu.github.io/nsh-ui-sdk/demo/)**
+
+- **TSX-first package at the repo root (`v0.10.0`, `nsh >=0.9`)**: `nsh.json` only, **15 headless TSX primitives** on top of `nsh` / `nsh/base`, zero DOM globals, and zero Rust toolchain required for TSX users.
+- **Native Rust workspace on crates.io (`v0.10.0`, `nsh-core 0.9.0`)**: 15 modular Headless Parts (`nsh-ui-nsh`), pure-Rust state machines (`nsh-ui-behaviors`), semantic Agent Bridge (`nsh-ui-agent`) with RFC 2104 HMAC-SHA256 single-use `confirmToken` + out-of-band host `approvalId` guardrails, release opt-in `0o600` IPC (`IpcExposurePolicy::DebugOrEnv`), and the universal `nsh-agent-mcp` server.
 
 ---
 
@@ -82,11 +84,18 @@ Run the showcase & primitive contract suite:
 cd examples/showcase && nsh test
 ```
 
-> **AI coding agents:** Install or point your agent at [`skills/nsh-ui-sdk/SKILL.md`](skills/nsh-ui-sdk/SKILL.md) for hardened NSH TSX rules, all 10 headless primitives, and `nsh-agent/0.3` integration patterns.
+> **AI coding agents:** Install or point your agent at [`skills/nsh-ui-sdk/SKILL.md`](skills/nsh-ui-sdk/SKILL.md) for hardened NSH TSX rules, headless primitives, and `nsh-agent/0.3` integration patterns.
 
-### Rust (`nsh-core 0.9.0` + `nsh-agent-mcp 0.9.0`)
+### Rust (`nsh-core 0.9.0` + `nsh-agent-mcp`)
 
-Add `nsh-ui-nsh` from `crates/nsh-ui-nsh` and bind your UI + agent semantics in one controller:
+Install from [crates.io](https://crates.io/crates/nsh-ui-nsh):
+
+```sh
+cargo add nsh-ui-nsh
+cargo install nsh-agent-mcp
+```
+
+Bind your UI + agent semantics in one controller:
 
 ```rust
 use nsh_core::prelude::*;
@@ -138,22 +147,22 @@ nsh add github:realmorrisliu/nsh-ui-sdk
 ```
 
 - `nsh-ui-sdk`: `definePrimitive`, `defineFeature`, `createParts`, `usePrimitive`, `createController`, `createChange`, `createCommit`, `selects`, `subscribePart`, `withSource`, `isDismissal`
-- `nsh-ui-sdk/behaviors`: `createSelection`, `createRovingFocus`, `createTypeahead`, `createFocusRecovery`, `createPopup`, `createLayerStack`, `defaultLayerStack`, `createReorder`, `computeDragDelta`, `arrayMove`
+- `nsh-ui-sdk/behaviors`: `createSelection`, `createRovingFocus`, `createTypeahead`, `createFocusRecovery`, `createPopup`, `createLayerStack`, `defaultLayerStack`, `createReorder`, `computeDragDelta`, `arrayMove`, `fuzzyScore`, `fuzzyFilter`, `spatialMove`, `nearestInDirection`, `createListbox`
 - `nsh-ui-sdk/agent`: `createAgent`, `AgentScope`, `WithAgent`, `useAgentBinding`, `REDACTED`
 - `nsh-ui-sdk/observe`: `observe`
-- `nsh-ui-sdk/primitives` (10 headless primitives): `searchField`, `tabs`, `combobox`, `sortableList`, `menu`, `dialog`, `switchControl` (also exported as `switch`), `select`, `disclosure`, `status`
+- `nsh-ui-sdk/primitives` (15 headless primitives): `searchField`, `tabs`, `combobox`, `sortableList`, `menu`, `dialog`, `switchControl` (also exported as `switch`), `select`, `disclosure`, `status`, `slider`, `numberField`, `accordion`, `tree`, `commandPalette`
 - `nsh-ui-sdk/testing`: `checkPattern`, `assertPattern`, `checkRovingFocus`, `checkEscapeDismissal`, `checkSelectsIsolation`, `createMockViewRef`, `createKeyEvent`, `createPanEvent`
 
 ---
 
-## Rust Crates (`crates/`) — `v0.9.0`
+## Rust Crates (`crates/`) — `v0.10.0`
 
-The repository root stays a pure TSX `nshm` (`nsh.json` only, no root `Cargo.toml`) so TSX users need no Rust toolchain. Native Rust `nsh-core 0.9.0` apps can depend on the Cargo workspace under `crates/Cargo.toml`:
+The repository root stays a pure TSX `nshm` (`nsh.json` only, no root `Cargo.toml`) so TSX users need no Rust toolchain. Native Rust `nsh-core 0.9.0` apps can install directly from crates.io (`cargo add nsh-ui-nsh`, `cargo install nsh-agent-mcp`) or depend on the Cargo workspace under `crates/Cargo.toml`:
 
-- `crates/nsh-ui-agent`: Pure-Rust `nsh-agent/0.3` semantic Agent Bridge (`AgentRegistry`, `ActionContext`, multi-listener RAII `on_settle` -> `SettleGuard`, `offPage`/`reveals` + `query({ closed: true })` fail-closed probing, first-class `pending`/`error` state keys, incremental redacted `act` `changes`, RFC 2104 HMAC-SHA256 single-use `confirmToken` + out-of-band host `approvalId` guardrails, `[redacted]` masking, `0o600` Unix socket `ipc-unix` NDJSON `IpcServer`/`IpcClient`/`IpcSession` + generic `discover_sockets_in`, optional `mcp` tool schemas) with zero `nsh-core`/UI dependencies.
-- `crates/nsh-ui-behaviors`: Pure-Rust headless UI state machines (`SelectionModel`, `Typeahead`, `Reorder`, `PopupState`/`LayerStack`, `UndoStack`) with zero `nsh-core`/UI dependencies.
-- `crates/nsh-ui-nsh`: `nsh-core 0.9.0` integration providing root bootstrap (`use_agent_root`), IPC safety helpers (`host_approval_confirm_policy`, `fail_closed_confirm_policy`, `dispatch_ipc_request`, release opt-in `spawn_agent_ipc_if_enabled` / `IpcExposurePolicy::DebugOrEnv` — in-memory `AgentRegistry` runs in debug & release while Unix socket IPC is opt-in via `NSH_AGENT_IPC=1` or explicit user preference in release builds), **10 modular Headless Parts** under `crates/nsh-ui-nsh/src/parts/` (`use_tabs_parts`, `use_select_parts`, `use_switch_parts`, `use_dialog_parts`, `use_list_parts`, `use_input_parts` including `bind_text_input`, `use_button_parts`, `use_disclosure_parts`, `use_combobox_parts`, `use_status_parts` — with opt-in `bind_*_with_test_id` / `.with_test_id(...)` and `pending_fn`/`error_fn`), ambient lookup (`use_part`, `use_part_in`) with automatic lazy scope flushing (`revealed.rs` + `parts_store.rs`), declarative `offPage` child mounting (`use_revealed_scope` / `use_revealed_scope_unit`), and bespoke domain control escape hatch (`register_control`).
-- `crates/nsh-agent-mcp`: Auto-reconnecting MCP stdio-to-Unix-socket server (`nsh_ping`, `nsh_snapshot`, `nsh_query`, `nsh_act`, `nsh_wait`) with generic socket discovery (`--list`, `--app <name>`, `--socket-dir`) for `nsh-agent/0.3` desktop and mobile apps.
+- `nsh-ui-agent` (`crates/nsh-ui-agent`): Pure-Rust `nsh-agent/0.3` semantic Agent Bridge (`AgentRegistry`, `ActionContext`, cancellable `act`/`allow`, multi-listener RAII `on_settle` -> `SettleGuard`, `offPage`/`reveals` + `query({ closed: true })` fail-closed probing, first-class `pending`/`error` state keys, incremental redacted `act` `changes`, RFC 2104 HMAC-SHA256 single-use `confirmToken` + out-of-band host `approvalId` guardrails, anti-side-channel `[redacted]` masking, `0o600` Unix socket `ipc-unix` NDJSON `IpcServer`/`IpcClient`/`IpcSession` + generic `discover_sockets_in`, optional `mcp` tool schemas) with zero `nsh-core`/UI dependencies.
+- `nsh-ui-behaviors` (`crates/nsh-ui-behaviors`): Pure-Rust headless UI state machines (`SelectionModel`, `Typeahead`, `Reorder`, `PopupState`/`LayerStack`, `UndoStack`, `fuzzy_score`, `spatial_move`, `ListboxEngine`) with zero `nsh-core`/UI dependencies.
+- `nsh-ui-nsh` (`crates/nsh-ui-nsh`): `nsh-core 0.9.0` integration providing root bootstrap (`use_agent_root`), IPC safety helpers (`host_approval_confirm_policy`, `fail_closed_confirm_policy`, `dispatch_ipc_request`, release opt-in `spawn_agent_ipc_if_enabled` / `IpcExposurePolicy::DebugOrEnv`), **15 modular Headless Parts** under `crates/nsh-ui-nsh/src/parts/` (`use_tabs_parts`, `use_select_parts`, `use_switch_parts`, `use_dialog_parts`, `use_list_parts`, `use_input_parts` including `bind_text_input`, `use_button_parts`, `use_disclosure_parts`, `use_combobox_parts`, `use_status_parts`, `use_slider_parts`, `use_number_field_parts`, `use_accordion_parts`, `use_tree_parts`, `use_command_palette_parts` — aligned with native `nsh-core 0.9.0` `AccessibilityRole` variants, opt-in `bind_*_with_test_id` / `.with_test_id(...)`, and `pending_fn`/`error_fn`), ambient lookup (`use_part`, `use_part_in`) with automatic lazy scope flushing (`revealed.rs` + `parts_store.rs`), declarative `offPage` child mounting (`use_revealed_scope` / `use_revealed_scope_unit`), and bespoke domain control escape hatch (`register_control`).
+- `nsh-agent-mcp` (`crates/nsh-agent-mcp`): Auto-reconnecting MCP stdio-to-Unix-socket server (`nsh_ping`, `nsh_snapshot`, `nsh_query`, `nsh_act`, `nsh_wait`) with generic socket discovery (`--list`, `--app <name>`, `--socket-dir`) for `nsh-agent/0.3` desktop and mobile apps.
 
 ```sh
 cargo test --manifest-path crates/Cargo.toml --all-features
