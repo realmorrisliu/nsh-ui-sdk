@@ -22,9 +22,7 @@ jobs:
 
       - name: Install Native Shell CLI (v0.9.0)
         run: |
-          mkdir -p "$HOME/.local/bin"
-          curl -fsSL https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-linux-x86_64.tar.gz \
-            | tar -xz -C "$HOME/.local/bin"
+          NSH_VERSION=v0.9.0 curl -fsSL https://github.com/longbridge/nsh/releases/download/v0.9.0/install.sh | NSH_VERSION=v0.9.0 sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/nsh" --version
 
