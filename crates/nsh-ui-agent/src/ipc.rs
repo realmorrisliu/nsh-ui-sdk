@@ -836,6 +836,10 @@ fn discover_sockets_in_bounded(
     let mut complete = true;
     let mut candidate_paths: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
+        if overall_deadline.is_some_and(|dl| Instant::now() >= dl) {
+            complete = false;
+            break;
+        }
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("sock") {
             continue;

@@ -1507,6 +1507,65 @@ impl McpBridge {
                     "IPC observe subscription `{sub_id}` was dropped by server due to event overflow while waiting"
                 ));
             }
+            // For named waits resolved to a live `canon_ref`, exclude events from any prior
+            // verified ref that is still live & visible (i.e. shadowed by a higher-precedence
+            // label match rather than genuinely unmounted/remounted).
+            if !target_is_literal_ref && let Some(c) = canon_ref {
+                let candidate_old_refs: Vec<String> = list
+                    .iter()
+                    .map(|ev| ev.r#ref.as_str())
+                    .filter(|r| *r != c && verified_refs.contains(*r))
+                    .map(str::to_string)
+                    .collect::<std::collections::HashSet<_>>()
+                    .into_iter()
+                    .collect();
+                if !candidate_old_refs.is_empty() {
+                    let probe_budget = remaining_budget(deadline)
+                        .unwrap_or(Duration::from_millis(50))
+                        .min(Duration::from_millis(200));
+                    let probe_deadline = Instant::now() + probe_budget;
+                    let mut shadowed_refs = std::collections::HashSet::<String>::new();
+                    for (offset, old_ref) in candidate_old_refs.into_iter().enumerate() {
+                        let req_id = IpcId::Number(1_000_000 + offset as i64);
+                        let old_is_absent = client
+                            .send_until(
+                                &IpcRequest::new(
+                                    req_id,
+                                    "act",
+                                    json!({
+                                        "steps": [{
+                                            "ref": &old_ref,
+                                            "action": "expect",
+                                            "args": [{ "visible": false }]
+                                        }]
+                                    }),
+                                ),
+                                probe_deadline,
+                            )
+                            .ok()
+                            .is_some_and(|r| {
+                                r.ok && r
+                                    .result
+                                    .as_ref()
+                                    .and_then(|v| v.get("ok"))
+                                    .and_then(Value::as_bool)
+                                    == Some(true)
+                            });
+                        if !old_is_absent {
+                            shadowed_refs.insert(old_ref);
+                        }
+                    }
+                    if !shadowed_refs.is_empty() {
+                        list.retain(|ev| !shadowed_refs.contains(&ev.r#ref));
+                        if change
+                            .as_ref()
+                            .is_some_and(|ch| shadowed_refs.contains(&ch.r#ref))
+                        {
+                            change = None;
+                        }
+                    }
+                }
+            }
             if matched && change.is_none() {
                 change = match canon_ref {
                     Some(c) => list.iter().rev().find(|ev| ev.r#ref == c).cloned(),

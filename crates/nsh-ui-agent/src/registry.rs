@@ -47,6 +47,7 @@ struct ActiveBatchCollector {
     unmounted_secret_refs: HashSet<String>,
     unmounted_hidden_refs: HashSet<String>,
     track_sync_cascades: bool,
+    undo_expected_token: Option<u64>,
     sync_touched: HashMap<(String, String), Value>,
 }
 
@@ -2666,19 +2667,31 @@ impl AgentRegistry {
     /// Executes semantic action steps sequentially and returns the full [`ActResult`]
     /// summary (`ok`, `stopped_at`, `appeared`, `changes`, and `results`).
     pub fn act_batch(&self, steps: &[AgentStep], options: ActOptions<'_>) -> ActResult {
-        self.act_batch_inner(steps, options, false).0
+        self.act_batch_inner(steps, options, false, None).0
+    }
+
+    /// Returns the live registration token for `ref_id` if currently mounted and visible.
+    pub(crate) fn live_registration_token(&self, ref_id: &str) -> Option<u64> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .entries_by_ref
+            .get(ref_id)
+            .filter(|e| !is_hidden(e))
+            .map(|e| e.token)
     }
 
     /// Executes an `act_batch` while also recording any synchronous silent state mutations
     /// occurring strictly within each action handler's invocation window (before `run_settle`),
     /// allowing `AgentHistory` undo to catch silent sibling cascades without attributing
-    /// independent settle updates to undo.
+    /// independent settle updates to undo, and restricting target resolution strictly to the
+    /// exact live registration (never reopening `offPage` controls or falling back to labels/IDs).
     pub(crate) fn act_batch_for_undo(
         &self,
         steps: &[AgentStep],
         options: ActOptions<'_>,
+        expected_token: Option<u64>,
     ) -> (ActResult, HashMap<(String, String), Value>) {
-        self.act_batch_inner(steps, options, true)
+        self.act_batch_inner(steps, options, true, expected_token)
     }
 
     fn act_batch_inner(
@@ -2686,6 +2699,7 @@ impl AgentRegistry {
         steps: &[AgentStep],
         options: ActOptions<'_>,
         track_sync_cascades: bool,
+        undo_expected_token: Option<u64>,
     ) -> (ActResult, HashMap<(String, String), Value>) {
         let initial_refs: HashSet<String> = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2699,7 +2713,11 @@ impl AgentRegistry {
             finished: bool,
         }
         impl BatchCollectorGuard {
-            fn enter(registry: AgentRegistry, track_sync_cascades: bool) -> Self {
+            fn enter(
+                registry: AgentRegistry,
+                track_sync_cascades: bool,
+                undo_expected_token: Option<u64>,
+            ) -> Self {
                 let registry_id = registry.instance_id();
                 {
                     let mut inner = registry.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2725,6 +2743,7 @@ impl AgentRegistry {
                         unmounted_secret_refs: HashSet::new(),
                         unmounted_hidden_refs: HashSet::new(),
                         track_sync_cascades,
+                        undo_expected_token,
                         sync_touched: HashMap::new(),
                     })
                 });
@@ -2807,7 +2826,8 @@ impl AgentRegistry {
             }
         }
 
-        let collector = BatchCollectorGuard::enter(self.clone(), track_sync_cascades);
+        let collector =
+            BatchCollectorGuard::enter(self.clone(), track_sync_cascades, undo_expected_token);
         let mut results = Vec::with_capacity(steps.len());
         let mut stopped_at = None;
 
@@ -2915,7 +2935,23 @@ impl AgentRegistry {
             )
         };
 
-        let mut live_entry =
+        let undo_exact_live = ACTIVE_BATCH_CHANGES.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .filter(|col| col.registry_id == self.instance_id() && col.track_sync_cascades)
+                .map(|col| col.undo_expected_token)
+        });
+
+        let mut live_entry = if let Some(expected_tok) = undo_exact_live {
+            live_entries
+                .iter()
+                .find(|e| {
+                    e.r#ref == step.r#ref
+                        && !is_hidden(e)
+                        && expected_tok.is_none_or(|t| e.token == t)
+                })
+                .cloned()
+        } else {
             match resolve_live_target(&live_entries, &step.r#ref, row_filter.as_deref()) {
                 TargetMatch::Found(e) => Some(e),
                 TargetMatch::Ambiguous(detail) => {
@@ -2927,9 +2963,10 @@ impl AgentRegistry {
                     .with_detail(detail);
                 }
                 TargetMatch::NotFound => None,
-            };
+            }
+        };
 
-        let off_page_entry = if live_entry.is_none() {
+        let off_page_entry = if live_entry.is_none() && undo_exact_live.is_none() {
             match resolve_off_page_target(&off_page_entries, &step.r#ref, row_filter.as_deref()) {
                 TargetMatch::Found(e) => Some(e.clone()),
                 TargetMatch::Ambiguous(detail) => {

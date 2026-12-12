@@ -478,6 +478,9 @@ export function definePrimitive<
                 emit();
               }
             } finally {
+              // Discard any remaining queued notifications if a subscriber or options
+              // listener threw so stale events never replay during a later unrelated sync.
+              pendingSyncEvents.length = 0;
               drainingSyncEvents = false;
             }
           } else if (synced) {
