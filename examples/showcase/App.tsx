@@ -189,9 +189,27 @@ const isDesktop =
   platform.os === "windows" ||
   platform.os === "linux";
 
+const SHOWCASE_TOKENS = {
+  white: "#FFFFFF",
+  surfaceLight: "#EFEFF4",
+  borderLight: "#D1D1D6",
+  muted: "#6E6E73",
+  borderDark: "#3A3A3C",
+  surfaceDark: "#1C1C1E",
+  ink: "#111111",
+  accent: "#007AFF",
+  accentDark: "#60A5FA",
+  accentWashLight: "#E5EEFF",
+  accentWashDark: "#10203D",
+  danger: "#D92D20",
+  ok: "#0E8A42",
+  scrim: "#00000058",
+} as const;
+
 function tk(skin: () => SkinMode) {
   const dark = colorScheme() === "dark";
   const ed = skin() === "editorial";
+  const T = SHOWCASE_TOKENS;
 
   return {
     dark,
@@ -199,27 +217,27 @@ function tk(skin: () => SkinMode) {
     radius: ed ? 0 : 8,
     btnRadius: ed ? 0 : 6,
     modalRadius: ed ? 0 : 12,
-    sidebarBg: ed ? (dark ? "#0A0A0A" : "#FFFFFF") : dark ? "#161618" : "#F5F5F7",
-    mainBg: ed ? (dark ? "#0A0A0A" : "#FFFFFF") : dark ? "#1C1C1E" : "#FFFFFF",
-    topbarBg: ed ? (dark ? "#0A0A0A" : "#FFFFFF") : dark ? "#1C1C1E" : "#FAFAFC",
-    surfaceBg: ed ? (dark ? "#141414" : "#F7F7F7") : dark ? "#242426" : "#EFEFF4",
-    groupBg: ed ? "transparent" : dark ? "#242428" : "#F8F8FA",
-    inputBg: ed ? (dark ? "#0A0A0A" : "#FFFFFF") : dark ? "#161618" : "#FFFFFF",
-    hairline: ed ? (dark ? "#262626" : "#E5E5E5") : dark ? "#2C2C2E" : "#E5E5EA",
-    strongBorder: ed ? (dark ? "#FAFAFA" : "#111111") : dark ? "#3A3A3C" : "#D1D1D6",
-    text: dark ? "#FAFAFA" : "#111111",
-    muted: dark ? "#8E8E93" : "#6E6E73",
-    accent: ed ? (dark ? "#3B82F6" : "#0052FF") : dark ? "#0A84FF" : "#007AFF",
-    accentWash: ed ? (dark ? "#10203D" : "#EEF3FF") : dark ? "#0D2440" : "#EDF5FF",
-    accentText: ed ? (dark ? "#60A5FA" : "#0052FF") : dark ? "#409CFF" : "#0066CC",
-    danger: dark ? "#FF6961" : "#D92D20",
-    dangerWash: dark ? "#2E1212" : "#FEF3F2",
-    ok: dark ? "#30D158" : "#0E8A42",
+    sidebarBg: ed ? (dark ? T.ink : T.white) : dark ? T.ink : T.surfaceLight,
+    mainBg: ed ? (dark ? T.ink : T.white) : dark ? T.surfaceDark : T.white,
+    topbarBg: ed ? (dark ? T.ink : T.white) : dark ? T.surfaceDark : T.surfaceLight,
+    surfaceBg: ed ? (dark ? T.surfaceDark : T.surfaceLight) : dark ? T.surfaceDark : T.surfaceLight,
+    groupBg: ed ? "transparent" : dark ? T.surfaceDark : T.surfaceLight,
+    inputBg: ed ? (dark ? T.ink : T.white) : dark ? T.ink : T.white,
+    hairline: dark ? T.borderDark : T.borderLight,
+    strongBorder: ed ? (dark ? T.white : T.ink) : dark ? T.borderDark : T.borderLight,
+    text: dark ? T.white : T.ink,
+    muted: T.muted,
+    accent: dark ? T.accentDark : T.accent,
+    accentWash: dark ? T.accentWashDark : T.accentWashLight,
+    accentText: dark ? T.accentDark : T.accent,
+    danger: T.danger,
+    dangerWash: dark ? T.surfaceDark : T.surfaceLight,
+    ok: T.ok,
     modalShadow: ed
       ? undefined
       : dark
-        ? "0 20px 48px #00000088"
-        : "0 18px 42px #00000024",
+        ? `0 20px 48px ${T.scrim}`
+        : `0 18px 42px ${T.scrim}`,
   };
 }
 
@@ -359,11 +377,11 @@ function AutoDeployRow(props: {
               ? tk(props.skin).accent
               : tk(props.skin).ok
             : tk(props.skin).dark
-              ? "#3A3A3C"
-              : "#D1D1D6",
+              ? SHOWCASE_TOKENS.borderDark
+              : SHOWCASE_TOKENS.borderLight,
         }}
         thumbClass="size-5 rounded-full checked:translate-x-5"
-        thumbStyle={{ backgroundColor: "#FFFFFF" }}
+        thumbStyle={{ backgroundColor: SHOWCASE_TOKENS.white }}
       >
         <Text style={{ fontSize: 12, fontWeight: "600", color: tk(props.skin).text }}>
           {props.checked() ? "Auto-Deploy ON" : "OFF"}
@@ -548,7 +566,7 @@ function MenuOptionLabel(props: {
           color: props.focused()
             ? tk(props.skin).ed
               ? tk(props.skin).mainBg
-              : "#FFFFFF"
+              : SHOWCASE_TOKENS.white
             : tk(props.skin).text,
         }}
       >
@@ -1220,7 +1238,7 @@ function App() {
                       fontWeight: item().state === "done" ? "500" : "700",
                       color:
                         item().state === "active" && tk(skin).ed
-                          ? "#FFFFFF"
+                          ? SHOWCASE_TOKENS.white
                           : item().state === "blocked"
                             ? tk(skin).danger
                             : item().state === "active"
@@ -1236,7 +1254,7 @@ function App() {
                       fontSize: 10,
                       color:
                         item().state === "active" && tk(skin).ed
-                          ? "#E5EEFF"
+                          ? SHOWCASE_TOKENS.accentWashLight
                           : item().state === "blocked"
                             ? tk(skin).danger
                             : tk(skin).muted,
@@ -1312,7 +1330,7 @@ function App() {
                       paddingBottom: 6,
                     }}
                   >
-                    <Text style={{ fontSize: 12, fontWeight: "600", color: "#FFFFFF" }}>
+                    <Text style={{ fontSize: 12, fontWeight: "600", color: SHOWCASE_TOKENS.white }}>
                       Approve
                     </Text>
                   </Button>
@@ -1450,7 +1468,7 @@ function App() {
               paddingBottom: 7,
             }}
           >
-            <Text style={{ fontSize: 12, fontWeight: "600", color: "#FFFFFF" }}>
+            <Text style={{ fontSize: 12, fontWeight: "600", color: SHOWCASE_TOKENS.white }}>
               {running() ? "Running..." : "Run Agent"}
             </Text>
           </Button>
@@ -1781,7 +1799,7 @@ function App() {
                                       color: st().highlighted
                                         ? tk(skin).ed
                                           ? tk(skin).mainBg
-                                          : "#FFFFFF"
+                                          : SHOWCASE_TOKENS.white
                                         : tk(skin).text,
                                     }}
                                   >
@@ -1795,7 +1813,7 @@ function App() {
                                         color: st().highlighted
                                           ? tk(skin).ed
                                             ? tk(skin).mainBg
-                                            : "#FFFFFF"
+                                            : SHOWCASE_TOKENS.white
                                           : tk(skin).accentText,
                                       }}
                                     >
@@ -2150,7 +2168,7 @@ function App() {
           left: 0,
           right: 0,
           bottom: 0,
-          backgroundColor: "#00000058",
+          backgroundColor: SHOWCASE_TOKENS.scrim,
         }}
       />
       <View
