@@ -1451,3 +1451,82 @@ fn query_closed_invokes_readonly_probe_hook_without_mutating_live_revealers() {
     assert_eq!(probed.components[0].off_page, Some(true));
     assert_eq!(mutations.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+#[test]
+fn secret_controls_prevent_equality_oracle_redact_error_and_skip_offpage() {
+    let registry = AgentRegistry::new();
+    let _tabs = registry.register(
+        ComponentDescriptor::new("tabs")
+            .id("sec.tabs")
+            .label("Tabs")
+            .reveals(true)
+            .state(map_of(&[("value", json!("creds"))])),
+    );
+
+    let pin = Arc::new(Mutex::new("482913".to_string()));
+    let pin_r = Arc::clone(&pin);
+    let pin_w = Arc::clone(&pin);
+    // Deliberately controlled / rejecting handler to test did-not-take oracle resistance.
+    let g_pin = registry.register(
+        ComponentDescriptor::new("input")
+            .id("vault.pin")
+            .label("Vault PIN")
+            .secret(true)
+            .auto_observe(true)
+            .controlled_keys(["value"])
+            .error_fn(|| Some("PIN 482913 failed policy check".to_string()))
+            .scope(AgentScopeMeta {
+                reveal: Some(AgentRevealBinding::new("sec.tabs", json!("creds"))),
+                ..Default::default()
+            })
+            .state_fn(move || map_of(&[("value", json!(pin_r.lock().unwrap().clone()))]))
+            .action("setValue", move |args| {
+                // Simulate a controlled parent that ignores writes (would normally trigger
+                // `did-not-take` on wrong guesses vs `is_idempotent` ok on exact match!).
+                let _ = (args, &pin_w);
+                ActionOutcome::Ok
+            }),
+    );
+
+    // 1. Secret error text MUST be redacted in snapshot.
+    let snap = registry.snapshot(&AgentSnapshotOptions::default());
+    let comp = snap
+        .iter()
+        .find(|c| c.label.as_deref() == Some("Vault PIN"))
+        .expect("Vault PIN mounted");
+    assert_eq!(
+        comp.state.get("value"),
+        Some(&json!(nsh_ui_agent::REDACTED))
+    );
+    assert_eq!(
+        comp.state.get("error"),
+        Some(&json!(nsh_ui_agent::REDACTED))
+    );
+    assert!(!serde_json::to_string(comp).unwrap().contains("482913"));
+
+    // 2. Guessing wrong vs guessing the exact secret produces bit-for-bit identical results.
+    let wrong_guess = registry.act_batch(
+        &[AgentStep::new("vault.pin", "setValue").with_arg("000000")],
+        ActOptions::default(),
+    );
+    let exact_guess = registry.act_batch(
+        &[AgentStep::new("vault.pin", "setValue").with_arg("482913")],
+        ActOptions::default(),
+    );
+    assert!(wrong_guess.ok);
+    assert!(exact_guess.ok);
+    assert_eq!(wrong_guess, exact_guess);
+
+    // 3. Unmounting a secret control MUST NOT retain an `offPage` entry.
+    drop(g_pin);
+    let after_unmount = registry.snapshot(&AgentSnapshotOptions {
+        include_off_page: Some(true),
+        ..Default::default()
+    });
+    assert!(
+        !after_unmount
+            .iter()
+            .any(|c| c.label.as_deref() == Some("Vault PIN")),
+        "secret control must not be retained in offPage: {after_unmount:?}"
+    );
+}

@@ -1484,15 +1484,25 @@ impl AgentRegistry {
         let entry_label = read_label(&entry);
         let reveal_chain = snapshot_reveal_chain(&entry.scope, &live_snapshot, &off_page_snapshot);
         let immediate_revealer = reveal_chain.last();
+        // Check static secret flags before reading reactive state so full app/runtime
+        // teardown never evaluates signal getters when there is no live revealer.
+        let static_secret = entry.secret || entry.scope.secret.unwrap_or(false);
         let should_retain = !hidden
+            && !static_secret
             && immediate_revealer
                 .is_some_and(|link| revealer_exists(link, &live_snapshot, &off_page_snapshot));
 
         if should_retain {
+            let raw_state = read_raw_state(&entry);
+            // Also skip `offPage` retention if runtime state marks the control `masked: true`.
+            if is_secret(&entry, &raw_state) {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.purge_off_page_depending_on(&entry.id, &entry.r#ref, entry_label.as_deref());
+                return;
+            }
             let mut snap = serialize_entry(&entry);
             snap.off_page = Some(true);
             snap.test_id = None;
-            let raw_state = read_raw_state(&entry);
             let off_entry = OffPageEntry {
                 declared_token: None,
                 r#ref: entry.r#ref.clone(),
@@ -2202,6 +2212,11 @@ impl AgentRegistry {
                         if is_reserved_component_field(key) {
                             continue;
                         }
+                        // Never compare raw secret values in silent diff synthesis so a
+                        // guessed write cannot use `ActResult.changes` as an equality oracle.
+                        if secret_event && is_redacted_field(key) {
+                            continue;
+                        }
                         if list[step_change_start..]
                             .iter()
                             .any(|ev| ev.r#ref == *ref_id && ev.key == *key)
@@ -2702,7 +2717,12 @@ impl AgentRegistry {
             }
 
             if ok && !is_pending && still_mounted {
-                self.emit_auto_observe_diff(&entry, &before_state, before_change);
+                self.emit_auto_observe_diff(
+                    &entry,
+                    &before_state,
+                    before_change,
+                    mutation.key.as_deref(),
+                );
             }
         }
 
@@ -3142,7 +3162,7 @@ impl AgentRegistry {
                     return false;
                 }
                 self.run_settle(options);
-                self.emit_auto_observe_diff(&revealer, &current_state, before_change);
+                self.emit_auto_observe_diff(&revealer, &current_state, before_change, state_key);
             }
         }
         true
@@ -3153,6 +3173,7 @@ impl AgentRegistry {
         entry: &LiveEntry,
         before_state: &BTreeMap<String, Value>,
         before_change: u64,
+        mutated_key: Option<&str>,
     ) {
         if !entry.auto_observe || is_hidden(entry) {
             return;
@@ -3171,6 +3192,9 @@ impl AgentRegistry {
             .chain(after_state.keys())
             .cloned()
             .collect();
+        if let Some(mk) = mutated_key {
+            keys.push(mk.to_string());
+        }
         keys.sort();
         keys.dedup();
         let normalize = |k: &str, v: Option<&Value>| -> Value {
@@ -3184,6 +3208,24 @@ impl AgentRegistry {
             }
         };
         for key in keys {
+            // For `secret` controls, never compare raw before/after values on redacted
+            // fields (which would leak an equality oracle). Emit a uniform redacted event
+            // unconditionally for the targeted redacted key and skip other redacted keys.
+            if secret_event && is_redacted_field(&key) {
+                if mutated_key == Some(key.as_str()) {
+                    self.emit_change_internal(
+                        &entry.id,
+                        Some(entry.token),
+                        key,
+                        Value::String(REDACTED.to_string()),
+                        Value::String(REDACTED.to_string()),
+                        "agent-action",
+                        ChangeSource::Agent,
+                        true,
+                    );
+                }
+                continue;
+            }
             let prev = normalize(&key, before_state.get(&key));
             let next = normalize(&key, after_state.get(&key));
             if prev != next {
@@ -3362,7 +3404,12 @@ fn serialize_entry(entry: &LiveEntry) -> AgentComponent {
         }
         if k == "error" {
             if let Some(msg) = v.as_str().filter(|s| !s.is_empty()) {
-                state_out.insert(k, Value::String(msg.to_string()));
+                let err_val = if secret {
+                    Value::String(REDACTED.to_string())
+                } else {
+                    Value::String(msg.to_string())
+                };
+                state_out.insert(k, err_val);
             }
             continue;
         }
@@ -3965,6 +4012,26 @@ fn extract_setter_key(action: &str) -> Option<String> {
 }
 
 fn infer_state_mutation(
+    resolved_action: &str,
+    final_args: &[Value],
+    before_state: &BTreeMap<String, Value>,
+    entry: &LiveEntry,
+) -> MutationCheck {
+    let check = infer_state_mutation_inner(resolved_action, final_args, before_state, entry);
+    // Never compare caller arguments against a `secret` control's raw value (`is_idempotent`
+    // or `did-not-take` would act as a brute-force value-guessing oracle).
+    if is_secret(entry, before_state) && check.key.as_deref().is_some_and(is_redacted_field) {
+        return MutationCheck {
+            verifiable: false,
+            key: check.key,
+            is_idempotent: false,
+            expect_cleared: false,
+        };
+    }
+    check
+}
+
+fn infer_state_mutation_inner(
     resolved_action: &str,
     final_args: &[Value],
     before_state: &BTreeMap<String, Value>,
