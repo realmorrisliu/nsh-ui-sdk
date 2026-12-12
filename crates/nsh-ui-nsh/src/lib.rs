@@ -25,7 +25,6 @@ pub mod agent;
 pub mod base;
 pub mod behaviors;
 pub mod focus;
-pub mod inline;
 #[cfg(all(feature = "ipc-unix", unix))]
 pub mod ipc;
 pub mod parts;
@@ -58,14 +57,6 @@ pub use behaviors::{
 pub use focus::{
     FocusDismissSource, FocusRestorePolicy, FocusScopeHandle, FocusScopeOptions,
     provide_focus_scope, use_focus_scope, use_focus_scope_context,
-};
-#[allow(deprecated)]
-pub use inline::{
-    AgentActionBinding, AgentComboboxBinding, AgentCommandPaletteOptions,
-    AgentDisclosureLayerOptions, AgentListBinding, AgentSelectBinding, AgentStatusBinding,
-    AgentTextBinding, AgentToggleBinding, use_agent_action_ctl, use_agent_combobox_ctl,
-    use_agent_command_palette, use_agent_disclosure_layer, use_agent_list, use_agent_select,
-    use_agent_status, use_agent_tabs, use_agent_tabs_group, use_agent_text, use_agent_toggle,
 };
 #[cfg(all(feature = "ipc-unix", unix))]
 pub use ipc::{

@@ -66,16 +66,20 @@ function ReactivityFixture(): JSX.Element {
   const comboboxVal = signal<string | null>("rust");
 
   const recordNestedRef = () => {
+    const outer = agent.snapshot().find((c) => c.label === "Outer Nav");
     const comp = agent
       .snapshot()
       .find((c) => c.label === "Nested Dynamic Tabs" && !c.offPage);
     if (!comp) return;
     const prev = firstChildRef();
+    const tid = outer?.testId ?? "none";
     if (!prev) {
       firstChildRef.set(comp.ref);
-      childRefs.set(`Refs: first=${comp.ref}`);
+      childRefs.set(`Refs: first=${comp.ref} outerTestId=${tid}`);
     } else {
-      childRefs.set(`Refs: first=${prev} second=${comp.ref} same=${prev === comp.ref}`);
+      childRefs.set(
+        `Refs: first=${prev} second=${comp.ref} same=${prev === comp.ref} outerTestId=${tid}`
+      );
     }
   };
 
@@ -84,6 +88,7 @@ function ReactivityFixture(): JSX.Element {
       <AgentScope section="Outer">
         <Tabs.Root
           accessibilityLabel="Outer Nav"
+          testID="outer.tabs"
           value={outerTab()}
           onValueChange={(v) => outerTab.set(v)}
         >

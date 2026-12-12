@@ -185,14 +185,31 @@ impl TabsPartsConfig {
 /// accessibility props, and `AgentRegistry`.
 #[derive(Clone)]
 pub struct TabsParts {
+    id: String,
     handle: Option<AgentControlHandle>,
     roving: RovingFocus,
     orientation: RovingOrientation,
     get: StringGetter,
     on_select: StringSetter,
+    test_id_bindings: TestIdBindingSlot,
 }
 
 impl TabsParts {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Overrides the shared `test_id` used by [`Self::bind_list_with_test_id`]
+    /// (defaults to [`Self::id`]).
+    pub fn with_test_id(self, test_id: impl Into<String>) -> Self {
+        set_custom_test_id(&self.test_id_bindings, &test_id.into());
+        self
+    }
+
+    fn effective_test_id(&self) -> String {
+        effective_test_id_for(&self.test_id_bindings, &self.id)
+    }
+
     pub fn handle(&self) -> Option<&AgentControlHandle> {
         self.handle.as_ref()
     }
@@ -227,6 +244,19 @@ impl TabsParts {
     pub fn bind_list<V: Accessible>(&self, view: V) -> V {
         view.role(AccessibilityRole::Tablist)
             .accessibility_orientation(axis_for_orientation(self.orientation))
+    }
+
+    /// Attaches tablist ARIA role, shared `test_id` (defaulting to [`Self::id`]), and orientation to an interactive tab group container.
+    pub fn bind_list_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
+        let tid = self.effective_test_id();
+        let test_id_guard = TestIdBindingGuard::acquire(&self.test_id_bindings, &tid);
+        let axis = axis_for_orientation(self.orientation);
+        view.role(AccessibilityRole::Tablist)
+            .test_id(&tid)
+            .accessibility_orientation(move || {
+                test_id_guard.mark_mounted();
+                axis
+            })
     }
 
     /// Binds a custom tab trigger view with `Tab` role, label, reactive `selected` state,
@@ -267,6 +297,19 @@ impl TabsParts {
 
         member.bind(bound)
     }
+
+    /// Binds a custom tab trigger view and attaches the derived `<testId>.<key>` selector
+    /// for dual-track `nsh test --attach` workflows (`id:<testId>.<key>`).
+    pub fn bind_trigger_with_test_id<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        key: impl Into<String>,
+        label: impl Into<SharedString>,
+    ) -> V {
+        let key = key.into();
+        let item_tid = format!("{}.{key}", self.effective_test_id());
+        self.bind_trigger(view, key, label).test_id(&item_tid)
+    }
 }
 
 /// Mounts a [`TabsParts`] controller on the ambient [`AgentRegistry`] and active `Owner`.
@@ -283,9 +326,12 @@ pub fn use_tabs_parts(config: TabsPartsConfig) -> TabsParts {
     let extra_state = config.extra_state_fn.clone();
     let closed = config.closed;
 
+    let test_id_bindings = new_test_id_slot();
+
     let handle = with_agent_scope(scope.clone(), || {
         let mut desc = ComponentDescriptor::new("tabs")
             .id(config.id)
+            .test_id_fn(test_id_provider(&test_id_bindings))
             .label(config.label)
             .closed(closed)
             .reveals(config.reveals)
@@ -339,11 +385,13 @@ pub fn use_tabs_parts(config: TabsPartsConfig) -> TabsParts {
     provide_roving_focus(roving.clone());
 
     let parts = TabsParts {
+        id: part_id.clone(),
         handle,
         roving,
         orientation: config.roving_options.orientation,
         get: get_val,
         on_select: set_ui,
+        test_id_bindings,
     };
     register_part_handle(&part_id, parts.clone());
     parts

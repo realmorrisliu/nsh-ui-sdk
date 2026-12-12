@@ -148,11 +148,23 @@ pub struct DisclosureParts {
     disabled_fn: Option<BoolPredicate>,
     trigger_ref: Arc<Mutex<Option<ElementRef>>>,
     content_ref: Arc<Mutex<Option<ElementRef>>>,
+    test_id_bindings: TestIdBindingSlot,
 }
 
 impl DisclosureParts {
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Overrides the shared `test_id` used by [`Self::bind_trigger_with_test_id`]
+    /// (defaults to [`Self::id`]).
+    pub fn with_test_id(self, test_id: impl Into<String>) -> Self {
+        set_custom_test_id(&self.test_id_bindings, &test_id.into());
+        self
+    }
+
+    fn effective_test_id(&self) -> String {
+        effective_test_id_for(&self.test_id_bindings, &self.id)
     }
 
     pub fn handle(&self) -> Option<&AgentControlHandle> {
@@ -198,10 +210,11 @@ impl DisclosureParts {
     }
 
     /// Binds a toggle trigger button with `expanded` ARIA state and `accessibility_controls`.
-    pub fn bind_trigger<V: Accessible + Interactive>(
+    fn bind_trigger_inner<V: Accessible + Interactive>(
         &self,
         view: V,
         label: impl Into<SharedString>,
+        test_id_guard: Option<TestIdBindingGuard>,
     ) -> V {
         let get_state = Arc::clone(&self.get);
         let disabled_fn = self.disabled_fn.clone();
@@ -213,14 +226,41 @@ impl DisclosureParts {
             .label(label.into())
             .element_ref(&trigger_ref)
             .accessibility_controls(Some(content_ref))
-            .accessibility_state(move || AccessibilityState {
-                disabled: disabled_fn.as_ref().is_some_and(|f| f()),
-                expanded: Some(get_state()),
-                ..Default::default()
+            .accessibility_state(move || {
+                if let Some(ref g) = test_id_guard {
+                    g.mark_mounted();
+                }
+                AccessibilityState {
+                    disabled: disabled_fn.as_ref().is_some_and(|f| f()),
+                    expanded: Some(get_state()),
+                    ..Default::default()
+                }
             })
             .on_press(move || {
                 let _ = this.toggle();
             })
+    }
+
+    /// Binds a disclosure trigger button without overwriting any `test_id` already set on `view`.
+    pub fn bind_trigger<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        label: impl Into<SharedString>,
+    ) -> V {
+        self.bind_trigger_inner(view, label, None)
+    }
+
+    /// Binds a disclosure trigger button and attaches the shared `test_id` (defaulting to [`Self::id`])
+    /// to both the native element and the semantic snapshot for the element's mounted lifetime.
+    pub fn bind_trigger_with_test_id<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        label: impl Into<SharedString>,
+    ) -> V {
+        let tid = self.effective_test_id();
+        let guard = TestIdBindingGuard::acquire(&self.test_id_bindings, &tid);
+        self.bind_trigger_inner(view, label, Some(guard))
+            .test_id(&tid)
     }
 
     /// Binds the collapsible content region and attaches `content_ref`.
@@ -247,9 +287,12 @@ pub fn use_disclosure_parts(config: DisclosurePartsConfig) -> DisclosureParts {
     let disabled_ui = config.disabled_fn.clone();
     let reveals = config.reveals || !config.off_page.is_empty();
 
+    let test_id_bindings = new_test_id_slot();
+
     let handle = with_agent_scope(scope, || {
         let mut desc = ComponentDescriptor::new(config.component)
             .id(config.id)
+            .test_id_fn(test_id_provider(&test_id_bindings))
             .label(config.label)
             .reveals(reveals)
             .auto_observe(true)
@@ -299,6 +342,7 @@ pub fn use_disclosure_parts(config: DisclosurePartsConfig) -> DisclosureParts {
         disabled_fn: disabled_ui,
         trigger_ref: Arc::new(Mutex::new(None)),
         content_ref: Arc::new(Mutex::new(None)),
+        test_id_bindings,
     };
     register_part_handle(&part_id, parts.clone());
     parts

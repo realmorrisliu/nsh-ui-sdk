@@ -131,14 +131,14 @@ fn DemoRoot() -> impl IntoElement {
 
     view()
         .child(
-            tabs.bind_list(view())
-                .child(tabs.bind_trigger(view(), "inbox", "Inbox"))
-                .child(tabs.bind_trigger(view(), "settings", "Settings")),
+            tabs.bind_list_with_test_id(view())
+                .child(tabs.bind_trigger_with_test_id(view(), "inbox", "Inbox"))
+                .child(tabs.bind_trigger_with_test_id(view(), "settings", "Settings")),
         )
-        .child(search.bind_text_input(input().value(move || query.get())))
-        .child(dialog.bind_trigger(view(), "Open Settings"))
-        .child(summary.bind_status(view()))
-        .child(reset.bind_trigger(view()))
+        .child(search.bind_text_input_with_test_id(input().value(move || query.get())))
+        .child(dialog.bind_trigger_with_test_id(view(), "Open Settings"))
+        .child(summary.bind_status_with_test_id(view()))
+        .child(reset.bind_trigger_with_test_id(view()))
 }
 
 fn ipc(c: &mut IpcClient, id: &str, method: &str, params: Value) -> Result<Value, String> {

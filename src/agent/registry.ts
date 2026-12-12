@@ -49,6 +49,7 @@ export interface AgentComponent {
   ref: string;
   component: string;
   label?: string;
+  testId?: string;
   section?: string;
   row?: string;
   confirm?: string;
@@ -119,6 +120,7 @@ export interface ExternalAgentTarget {
   explicitId?: boolean;
   component: string;
   label?: () => string | undefined;
+  testId?: string;
   state: () => Record<string, unknown>;
   actions: Record<string, (...args: any[]) => unknown>;
   items?: () => AgentItem[];
@@ -409,6 +411,7 @@ const RESERVED_COMPONENT_FIELDS = new Set([
   "ref",
   "component",
   "label",
+  "testId",
   "section",
   "row",
   "confirm",
@@ -435,6 +438,14 @@ function extractRedactedState(comp: AgentComponent): Record<string, unknown> | u
 function serializeEntry(entry: RegistryEntry): AgentComponent {
   const secret = isSecret(entry);
   const label = readLabel(entry);
+  const rawTestId = entry.external
+    ? entry.external.testId
+    : (entry.instance?.options() as Record<string, unknown> | undefined)
+        ?.testID;
+  const testId =
+    typeof rawTestId === "string" && rawTestId.trim()
+      ? rawTestId.trim()
+      : undefined;
   const items = readItems(entry);
   const actions = listActions(entry);
 
@@ -442,6 +453,7 @@ function serializeEntry(entry: RegistryEntry): AgentComponent {
     ref: entry.ref,
     component: entry.component,
     ...(label ? { label } : {}),
+    ...(testId ? { testId } : {}),
     ...(entry.scope.section ? { section: entry.scope.section } : {}),
     ...(entry.scope.row ? { row: entry.scope.row } : {}),
     ...(entry.scope.confirm ? { confirm: entry.scope.confirm } : {}),
@@ -740,6 +752,7 @@ function handleEntryUnmount(entry: RegistryEntry) {
   if (!isHidden(entry) && immediateRevealer && revealerExists(immediateRevealer)) {
     const snap = serializeEntry(entry);
     snap.offPage = true;
+    delete snap.testId;
     const rawItems = readItems(entry);
     offPageByRef.set(entry.ref, {
       ref: entry.ref,

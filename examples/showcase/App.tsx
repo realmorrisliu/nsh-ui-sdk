@@ -1466,6 +1466,7 @@ function App() {
       contentClass="p-6 gap-4"
     >
       <Tabs.Root
+        testID="shipyard.tabs"
         accessibilityLabel="Workspace Tabs"
         controller={tabsCtrl}
         value={activeTab()}

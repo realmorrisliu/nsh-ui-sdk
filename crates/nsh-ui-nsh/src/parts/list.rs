@@ -133,15 +133,32 @@ impl ListPartsConfig {
 /// `RovingFocus`, accessibility props, and `AgentRegistry`.
 #[derive(Clone)]
 pub struct ListParts {
+    id: String,
     handle: Option<AgentControlHandle>,
     roving: RovingFocus,
     orientation: RovingOrientation,
     selected_fn: Option<StringOptGetter>,
     on_select: StringSetter,
     on_open: Option<StringSetter>,
+    test_id_bindings: TestIdBindingSlot,
 }
 
 impl ListParts {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Overrides the shared `test_id` used by [`Self::bind_list_with_test_id`]
+    /// (defaults to [`Self::id`]).
+    pub fn with_test_id(self, test_id: impl Into<String>) -> Self {
+        set_custom_test_id(&self.test_id_bindings, &test_id.into());
+        self
+    }
+
+    fn effective_test_id(&self) -> String {
+        effective_test_id_for(&self.test_id_bindings, &self.id)
+    }
+
     pub fn handle(&self) -> Option<&AgentControlHandle> {
         self.handle.as_ref()
     }
@@ -178,9 +195,23 @@ impl ListParts {
         }
     }
 
+    /// Attaches list ARIA role and orientation to a list container (including `ListElement`).
     pub fn bind_list<V: Accessible>(&self, view: V) -> V {
         view.role(AccessibilityRole::List)
             .accessibility_orientation(axis_for_orientation(self.orientation))
+    }
+
+    /// Attaches list ARIA role, shared `test_id` (defaulting to [`Self::id`]), and orientation to an interactive list container.
+    pub fn bind_list_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
+        let tid = self.effective_test_id();
+        let test_id_guard = TestIdBindingGuard::acquire(&self.test_id_bindings, &tid);
+        let axis = axis_for_orientation(self.orientation);
+        view.role(AccessibilityRole::List)
+            .test_id(&tid)
+            .accessibility_orientation(move || {
+                test_id_guard.mark_mounted();
+                axis
+            })
     }
 
     /// Binds a list row item view with `Option` role, label, reactive `selected`
@@ -223,6 +254,19 @@ impl ListParts {
 
         member.bind(bound)
     }
+
+    /// Binds a list row item view and attaches the derived `<testId>.<key>` selector
+    /// for dual-track `nsh test --attach` workflows (`id:<testId>.<key>`).
+    pub fn bind_item_with_test_id<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        key: impl Into<String>,
+        label: impl Into<SharedString>,
+    ) -> V {
+        let key = key.into();
+        let item_tid = format!("{}.{key}", self.effective_test_id());
+        self.bind_item(view, key, label).test_id(&item_tid)
+    }
 }
 
 /// Mounts a [`ListParts`] controller on the ambient [`AgentRegistry`] and active `Owner`.
@@ -241,9 +285,12 @@ pub fn use_list_parts(config: ListPartsConfig) -> ListParts {
     let on_open_ui = config.on_open.clone();
     let closed = config.closed;
 
+    let test_id_bindings = new_test_id_slot();
+
     let handle = with_agent_scope(scope, || {
         let mut desc = ComponentDescriptor::new("list")
             .id(config.id)
+            .test_id_fn(test_id_provider(&test_id_bindings))
             .label(config.label)
             .closed(closed)
             .auto_observe(true)
@@ -309,12 +356,14 @@ pub fn use_list_parts(config: ListPartsConfig) -> ListParts {
     provide_roving_focus(roving.clone());
 
     let parts = ListParts {
+        id: part_id.clone(),
         handle,
         roving,
         orientation: config.roving_options.orientation,
         selected_fn: sel_ui,
         on_select: select_ui,
         on_open: on_open_ui,
+        test_id_bindings,
     };
     register_part_handle(&part_id, parts.clone());
     parts

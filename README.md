@@ -3,7 +3,7 @@
 Composable headless UI primitives, behaviors, contract testing, and a semantic runtime Agent Bridge (`nsh-agent/0.3`) for [Native Shell (NSH)](https://nsh.dev), inspired by [`vercel-labs/ui`](https://github.com/vercel-labs/ui).
 
 - **TSX-first package at the repo root**: `nsh.json` only, **10 headless TSX primitives** on top of `nsh` / `nsh/base`, zero DOM globals, and zero Rust toolchain required for TSX users.
-- **Native Rust workspace under `crates/` (`v0.9.0`, `nsh-core 0.9.0`)**: 10 modular Headless Parts, ambient `use_part` lookup with lazy `offPage` scope flushing, fail-closed two-phase HMAC `confirmToken` IPC, and the universal `nsh-agent-mcp` server.
+- **Native Rust workspace under `crates/` (`v0.9.0`, `nsh-core 0.9.0`)**: 10 modular Headless Parts, ambient `use_part` lookup with lazy `offPage` scope flushing, standard RFC 2104 HMAC-SHA256 single-use `confirmToken` + out-of-band host `approvalId` guardrails, release opt-in `0o600` IPC (`IpcExposurePolicy::DebugOrEnv`), and the universal `nsh-agent-mcp` server.
 
 ---
 
@@ -150,16 +150,31 @@ nsh add github:realmorrisliu/nsh-ui-sdk
 
 The repository root stays a pure TSX `nshm` (`nsh.json` only, no root `Cargo.toml`) so TSX users need no Rust toolchain. Native Rust `nsh-core 0.9.0` apps can depend on the Cargo workspace under `crates/Cargo.toml`:
 
-- `crates/nsh-ui-agent`: Pure-Rust `nsh-agent/0.3` semantic Agent Bridge (`AgentRegistry`, `ActionContext`, multi-listener RAII `on_settle` -> `SettleGuard`, `offPage`/`reveals`, two-phase HMAC `confirmToken` guardrails, `[redacted]` masking, `0o600` Unix socket `ipc-unix` NDJSON `IpcServer` / `IpcClient` / `IpcSession`, optional `mcp` tool schemas) with zero `nsh-core`/UI dependencies.
+- `crates/nsh-ui-agent`: Pure-Rust `nsh-agent/0.3` semantic Agent Bridge (`AgentRegistry`, `ActionContext`, multi-listener RAII `on_settle` -> `SettleGuard`, `offPage`/`reveals` + `query({ closed: true })` fail-closed probing, first-class `pending`/`error` state keys, incremental redacted `act` `changes`, RFC 2104 HMAC-SHA256 single-use `confirmToken` + out-of-band host `approvalId` guardrails, `[redacted]` masking, `0o600` Unix socket `ipc-unix` NDJSON `IpcServer`/`IpcClient`/`IpcSession` + generic `discover_sockets_in`, optional `mcp` tool schemas) with zero `nsh-core`/UI dependencies.
 - `crates/nsh-ui-behaviors`: Pure-Rust headless UI state machines (`SelectionModel`, `Typeahead`, `Reorder`, `PopupState`/`LayerStack`, `UndoStack`) with zero `nsh-core`/UI dependencies.
-- `crates/nsh-ui-nsh`: `nsh-core 0.9.0` integration providing root bootstrap (`use_agent_root`), fail-closed IPC helpers (`fail_closed_confirm_policy`, `dispatch_ipc_request`), **10 modular Headless Parts** under `crates/nsh-ui-nsh/src/parts/` (`use_tabs_parts`, `use_select_parts`, `use_switch_parts`, `use_dialog_parts`, `use_list_parts`, `use_input_parts` including `bind_text_input`, `use_button_parts`, `use_disclosure_parts`, `use_combobox_parts`, `use_status_parts`), ambient lookup (`use_part`, `use_part_in`) with automatic lazy scope flushing (`revealed.rs` + `parts_store.rs`), declarative `offPage` child mounting (`use_revealed_scope` / `use_revealed_scope_unit`), and bespoke domain control escape hatch (`register_control`). Legacy overlapping `inline.rs` helpers are `#[deprecated(since = "0.9.0")]` in favor of `use_*_parts`.
-- `crates/nsh-agent-mcp`: Auto-reconnecting MCP stdio-to-Unix-socket server (`nsh_snapshot`, `nsh_query`, `nsh_act`) for `nsh-agent/0.3` desktop and mobile apps.
+- `crates/nsh-ui-nsh`: `nsh-core 0.9.0` integration providing root bootstrap (`use_agent_root`), IPC safety helpers (`host_approval_confirm_policy`, `fail_closed_confirm_policy`, `dispatch_ipc_request`, release opt-in `spawn_agent_ipc_if_enabled` / `IpcExposurePolicy::DebugOrEnv` — in-memory `AgentRegistry` runs in debug & release while Unix socket IPC is opt-in via `NSH_AGENT_IPC=1` or explicit user preference in release builds), **10 modular Headless Parts** under `crates/nsh-ui-nsh/src/parts/` (`use_tabs_parts`, `use_select_parts`, `use_switch_parts`, `use_dialog_parts`, `use_list_parts`, `use_input_parts` including `bind_text_input`, `use_button_parts`, `use_disclosure_parts`, `use_combobox_parts`, `use_status_parts` — with opt-in `bind_*_with_test_id` / `.with_test_id(...)` and `pending_fn`/`error_fn`), ambient lookup (`use_part`, `use_part_in`) with automatic lazy scope flushing (`revealed.rs` + `parts_store.rs`), declarative `offPage` child mounting (`use_revealed_scope` / `use_revealed_scope_unit`), and bespoke domain control escape hatch (`register_control`).
+- `crates/nsh-agent-mcp`: Auto-reconnecting MCP stdio-to-Unix-socket server (`nsh_ping`, `nsh_snapshot`, `nsh_query`, `nsh_act`, `nsh_wait`) with generic socket discovery (`--list`, `--app <name>`, `--socket-dir`) for `nsh-agent/0.3` desktop and mobile apps.
 
 ```sh
 cargo test --manifest-path crates/Cargo.toml --all-features
 ```
 
 ---
+
+## Security & Guardrails Threat Model
+
+`nsh-ui-sdk` separates **two-step intent confirmation** from **out-of-band human approval** and enforces **release opt-in IPC exposure**:
+
+- **Two-step intent confirmation (`confirmToken` / `fail_closed_confirm_policy`)**: Mints a single-use RFC 2104 HMAC-SHA256 token (`ct2.<expiry>.<nonce>.<hmac>`) with a CSPRNG process key and anti-replay nonce tracking, returning it to the caller on `"confirmation-required"`. This prevents accidental one-shot calls and lets an MCP client intercept the prompt to ask a human, but is **not** cryptographic isolation against a prompt-injected or untrusted caller that can read the tool response and retry.
+- **Out-of-band host human approval (`approvalId` / `host_approval_confirm_policy`)**: When an untrusted or remote agent must not be able to self-approve, use `AllowDecision::RequireHostApproval` (`"require-host-approval"` in TSX). The runtime returns `"pending-approval"` with an opaque `approvalId` and **no** executable token, notifies the host via `set_host_approval_hook` / `onHostApprovalRequest`, and rejects retries until the host explicitly approves in-process via `approve_request(approvalId)` (single-use; there is intentionally no IPC method to approve an `approvalId`).
+- **Debug vs. Release IPC exposure (`IpcExposurePolicy::DebugOrEnv`)**: The in-memory `AgentRegistry` is safe to run in both debug and release builds, while out-of-process `0o600` same-UID Unix socket IPC (`spawn_agent_ipc_if_enabled`) defaults to `DebugOrEnv` — enabled automatically in debug builds, and disabled in packaged release builds unless opted in via `NSH_AGENT_IPC=1` or gated behind an explicit user preference with `IpcExposurePolicy::Always`.
+
+## Dual-Track Workflow (`nsh-ui-sdk` + `nsh test --attach`)
+
+`nsh-ui-sdk` is a **semantic runtime bridge** (structured state, `secret`/`hidden` redaction, single-use `confirmToken` + out-of-band host `approvalId`) and intentionally does **not** synthesize OS pointer/keyboard events or capture screenshots/video.
+
+- **Dev / QA visual & input verification:** Rust `use_*_parts` provides opt-in `bind_*_with_test_id` / `.with_test_id(...)` (attaching `<testId>` and derived `<testId>.<value>` on items via `nsh-core` and publishing `AgentComponent.testId` while mounted); TSX `createParts` forwards root `testID` to derived `<testID>.<value>` / `<testID>.panel.<value>` slots. Agents can inspect semantic state via `nsh-ui-sdk` and hand `id:<testId>` directly to `nsh test --attach` when real hit-testing or screenshots are needed.
+- **Production / runtime agent control:** Run `nsh-ui-sdk` standalone with in-memory `AgentRegistry` + opt-in release IPC (`IpcExposurePolicy::DebugOrEnv`, enabled via `NSH_AGENT_IPC=1` or explicit user preference) and `host_approval_confirm_policy()`.
 
 ## Specs & Notes
 
