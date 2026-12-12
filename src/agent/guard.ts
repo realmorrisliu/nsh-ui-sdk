@@ -32,8 +32,14 @@ export type AllowDecision =
   | "require-confirmation"
   | "require-host-approval";
 
+export interface AllowContext {
+  /** Aborts when the caller cancels `act()` or when `allowTimeoutMs` expires. */
+  readonly signal: AbortSignal;
+}
+
 export type AllowCallback = (
-  action: AgentActionRequest
+  action: AgentActionRequest,
+  context?: AllowContext
 ) => AllowDecision | Promise<AllowDecision>;
 
 export type ConfirmTokenError = "malformed" | "expired" | "mismatch" | "replayed";
@@ -468,17 +474,56 @@ export function resolveClosedItemValue(
 
 export async function authorizeActionDecision(
   request: AgentActionRequest,
-  allow?: AllowCallback
-): Promise<"allow" | "deny" | "require-confirmation" | "require-host-approval"> {
+  allow?: AllowCallback,
+  context?: AllowContext
+): Promise<
+  | "allow"
+  | "deny"
+  | "require-confirmation"
+  | "require-host-approval"
+  | "aborted"
+> {
+  if (context?.signal.aborted) {
+    return "aborted";
+  }
+  const invokeAllow = async (cb: AllowCallback) => {
+    const raw = cb(request, context);
+    if (!context || !(raw instanceof Promise)) {
+      return raw;
+    }
+    if (context.signal.aborted) {
+      return "aborted" as const;
+    }
+    return new Promise<AllowDecision | "aborted">((resolve, reject) => {
+      const onAbort = () => resolve("aborted");
+      context.signal.addEventListener("abort", onAbort, { once: true });
+      raw.then(
+        (v) => {
+          context.signal.removeEventListener("abort", onAbort);
+          resolve(context.signal.aborted ? "aborted" : v);
+        },
+        (err) => {
+          context.signal.removeEventListener("abort", onAbort);
+          if (context.signal.aborted) {
+            resolve("aborted");
+          } else {
+            reject(err);
+          }
+        }
+      );
+    });
+  };
   if (request.confirm !== undefined) {
     if (!allow) return "deny";
-    const res = await allow(request);
+    const res = await invokeAllow(allow);
+    if (res === "aborted") return "aborted";
     if (res === "require-confirmation") return "require-confirmation";
     if (res === "require-host-approval") return "require-host-approval";
     return res ? "allow" : "deny";
   }
   if (allow) {
-    const res = await allow(request);
+    const res = await invokeAllow(allow);
+    if (res === "aborted") return "aborted";
     if (res === "require-confirmation") return "require-confirmation";
     if (res === "require-host-approval") return "require-host-approval";
     return res ? "allow" : "deny";
@@ -488,7 +533,8 @@ export async function authorizeActionDecision(
 
 export async function authorizeAction(
   request: AgentActionRequest,
-  allow?: AllowCallback
+  allow?: AllowCallback,
+  context?: AllowContext
 ): Promise<boolean> {
-  return (await authorizeActionDecision(request, allow)) === "allow";
+  return (await authorizeActionDecision(request, allow, context)) === "allow";
 }

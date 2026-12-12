@@ -7,9 +7,9 @@
 - [x] A.4 Update `spec/agent-protocol.md` + `spec/fixtures/guardrails.json`, add Rust/TSX unit tests + Experiment 6 (0% oracle distinguishability, 0% secret error leakage), run full CI, open PR A, and squash-merge to `main`.
 
 ## PR B — Cancellable `act` / `allow` (`AbortSignal` & Rust Cancel Token)
-- [ ] B.1 Add `signal?: AbortSignal` and `allowTimeoutMs?: number` to TSX `AgentActOptions`, pass `{ signal }` to `AllowCallback`, cancel queued/active batches cleanly without wedging `batchExecutionTail`.
-- [ ] B.2 Add `cancel: Option<&'a AtomicBool>` to Rust `ActOptions`, check before steps and reveal hops, and wire `PendingIpcRequest` cancellation in `crates/nsh-ui-nsh/src/ipc.rs`.
-- [ ] B.3 Add Rust/TSX cancellation tests + Experiment 7 (instant queue unlock & 0 trailing step execution), run full CI, open PR B, and squash-merge to `main`.
+- [x] B.1 Add `signal?: AbortSignal` and `allowTimeoutMs?: number` to TSX `AgentActOptions`, pass `{ signal }` to `AllowCallback`, cancel queued/active batches cleanly without wedging `batchExecutionTail`.
+- [x] B.2 Add `cancel: Option<&'a AtomicBool>` to Rust `ActOptions`, check before steps and reveal hops, and wire `PendingIpcRequest` cancellation in `crates/nsh-ui-nsh/src/ipc.rs`.
+- [x] B.3 Add Rust/TSX cancellation tests + Experiment 7 (instant queue unlock & 0 trailing step execution), run full CI, open PR B, and squash-merge to `main`.
 
 ## PR C — Core Behaviors (`fuzzyScore`, `spatialMove`, `ListboxEngine`)
 - [ ] C.1 Implement `fuzzy_score` / `fuzzy_filter`, `nearest_in_direction` / `spatial_move`, and `ListboxEngine` in `crates/nsh-ui-behaviors`.

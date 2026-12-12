@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -645,7 +645,13 @@ pub struct ActOptions<'a> {
     pub allow: Option<&'a dyn Fn(&AgentActionRequest) -> bool>,
     pub allow_decision: Option<&'a dyn Fn(&AgentActionRequest) -> AllowDecision>,
     pub settle: Option<&'a dyn Fn()>,
+    /// Optional cooperative cancellation flag checked before each step and reveal hop.
+    pub cancel: Option<&'a AtomicBool>,
     pub continue_on_error: bool,
+}
+
+fn is_cancelled(options: &ActOptions<'_>) -> bool {
+    options.cancel.is_some_and(|c| c.load(Ordering::Acquire))
 }
 
 #[derive(Clone)]
@@ -2071,6 +2077,7 @@ impl AgentRegistry {
                 allow,
                 allow_decision: None,
                 settle: None,
+                cancel: None,
                 continue_on_error: false,
             },
         )
@@ -2154,6 +2161,14 @@ impl AgentRegistry {
         let mut stopped_at = None;
 
         for (idx, step) in steps.iter().enumerate() {
+            if is_cancelled(&options) {
+                results.push(
+                    AgentStepResult::failure(&step.r#ref, &step.action, AgentErrorCode::Canceled)
+                        .with_detail("Canceled"),
+                );
+                stopped_at = Some(idx);
+                break;
+            }
             // Read-only `expect` assertions never mutate state; skip full-registry
             // before/after diff snapshots so periodic `nsh_wait` checks stay O(1).
             if step.action == "expect" {
@@ -2484,6 +2499,14 @@ impl AgentRegistry {
             && let Some(off) = &off_page_entry
         {
             if !self.expand_reveal_chain(&off.reveal_chain, options) {
+                if is_cancelled(options) {
+                    return AgentStepResult::failure(
+                        &off.r#ref,
+                        &step.action,
+                        AgentErrorCode::Canceled,
+                    )
+                    .with_detail("Canceled");
+                }
                 return AgentStepResult::failure(
                     &off.r#ref,
                     &step.action,
@@ -3046,6 +3069,9 @@ impl AgentRegistry {
 
     fn expand_reveal_chain(&self, chain: &[ResolvedRevealLink], options: &ActOptions<'_>) -> bool {
         for link in chain {
+            if is_cancelled(options) {
+                return false;
+            }
             let live_entries = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 inner.snapshot_live_entries()

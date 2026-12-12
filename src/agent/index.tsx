@@ -140,6 +140,7 @@ export {
   type AgentActionRequest,
   type AgentErrorCode,
   type AllowCallback,
+  type AllowContext,
   type AllowDecision,
   type ConfirmTokenError,
   type ResolvedAction,

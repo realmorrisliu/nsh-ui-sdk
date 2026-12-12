@@ -811,13 +811,110 @@ let activeObserverWrittenKeys: Set<string> | undefined;
 let deliveringToObservers = 0;
 let batchExecutionTail: Promise<void> = Promise.resolve();
 
-function withSerializedBatch<T>(fn: () => Promise<T>): Promise<T> {
+function createLinkedAbort(
+  parent?: AbortSignal,
+  timeoutMs?: number
+): {
+  signal: AbortSignal;
+  timedOut: () => boolean;
+  cleanup: () => void;
+} {
+  const ctrl = new AbortController();
+  let didTimeout = false;
+  const onParentAbort = () => {
+    if (!ctrl.signal.aborted) ctrl.abort();
+  };
+  if (parent) {
+    if (parent.aborted) {
+      ctrl.abort();
+    } else {
+      parent.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (
+    timeoutMs !== undefined &&
+    timeoutMs > 0 &&
+    !ctrl.signal.aborted &&
+    typeof setTimeout === "function"
+  ) {
+    timer = setTimeout(() => {
+      didTimeout = true;
+      if (!ctrl.signal.aborted) ctrl.abort();
+    }, timeoutMs);
+  }
+  return {
+    signal: ctrl.signal,
+    timedOut: () => didTimeout,
+    cleanup: () => {
+      if (timer !== undefined && typeof clearTimeout === "function") {
+        clearTimeout(timer);
+      }
+      parent?.removeEventListener("abort", onParentAbort);
+    },
+  };
+}
+
+function withSerializedBatch<T>(
+  signal: AbortSignal | undefined,
+  onAborted: () => T,
+  fn: () => Promise<T>
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.resolve(onAborted());
+  }
   const prev = batchExecutionTail;
   let release!: () => void;
   batchExecutionTail = new Promise<void>((resolve) => {
     release = resolve;
   });
-  return prev.then(fn).finally(() => release());
+
+  if (!signal) {
+    return prev.then(fn).finally(() => release());
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      resolve(onAborted());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    prev.then(
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        if (settled || signal.aborted) {
+          release();
+          if (!settled) {
+            settled = true;
+            resolve(onAborted());
+          }
+          return;
+        }
+        fn().then(
+          (val) => {
+            release();
+            if (!settled) {
+              settled = true;
+              resolve(val);
+            }
+          },
+          (err) => {
+            release();
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          }
+        );
+      },
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        release();
+      }
+    );
+  });
 }
 
 function dispatchObservedChange(change: ObservedChange) {
@@ -1522,8 +1619,22 @@ async function expandRevealChain(
         args: revArgs,
         confirm: revealer.scope.confirm,
       };
+      if (options.signal?.aborted) {
+        return false;
+      }
       if (options.allow) {
-        const decision = await authorizeActionDecision(revReq, options.allow);
+        const linked = createLinkedAbort(
+          options.signal,
+          options.allowTimeoutMs
+        );
+        let decision: Awaited<ReturnType<typeof authorizeActionDecision>>;
+        try {
+          decision = await authorizeActionDecision(revReq, options.allow, {
+            signal: linked.signal,
+          });
+        } finally {
+          linked.cleanup();
+        }
         if (decision !== "allow") {
           return false;
         }
@@ -1891,6 +2002,10 @@ function snapshotJsonNativeValue(
 
 export interface AgentActOptions {
   allow?: AllowCallback;
+  /** Optional `AbortSignal` to cancel queued or in-flight `act()` / `allow()` waits. */
+  signal?: AbortSignal;
+  /** Optional timeout (ms) for awaiting async `allow` callbacks before aborting. */
+  allowTimeoutMs?: number;
   /** When `true`, continue executing remaining steps after a failure instead of fail-fast. */
   continueOnError?: boolean;
   /** Override registry-level stateless two-phase `confirmToken` mode for this batch. */
@@ -2116,8 +2231,35 @@ export function createAgentRegistryApi(): Agent {
     let approvedArgsJson: string | undefined;
     let approvedValidatedArgs: unknown[] | undefined;
 
+    if (options.signal?.aborted) {
+      return {
+        ok: false,
+        ref: targetRef,
+        action: step.action,
+        error: "canceled",
+        detail: "Aborted",
+      };
+    }
+
     if (options.allow) {
-      const decision = await authorizeActionDecision(authReq, options.allow);
+      const linked = createLinkedAbort(options.signal, options.allowTimeoutMs);
+      let decision: Awaited<ReturnType<typeof authorizeActionDecision>>;
+      try {
+        decision = await authorizeActionDecision(authReq, options.allow, {
+          signal: linked.signal,
+        });
+      } finally {
+        linked.cleanup();
+      }
+      if (decision === "aborted") {
+        return {
+          ok: false,
+          ref: targetRef,
+          action: step.action,
+          error: "canceled",
+          detail: linked.timedOut() ? "Authorization timed out" : "Aborted",
+        };
+      }
       if (decision === "deny") {
         return {
           ok: false,
@@ -2445,6 +2587,15 @@ export function createAgentRegistryApi(): Agent {
     // If target was offPage, expand its revealer chain outermost -> innermost.
     if (!liveEntry && offPageEntry) {
       const expanded = await expandRevealChain(offPageEntry.revealChain, options);
+      if (options.signal?.aborted) {
+        return {
+          ok: false,
+          ref: offPageEntry.ref,
+          action: step.action,
+          error: "canceled",
+          detail: "Aborted",
+        };
+      }
       if (!expanded) {
         return {
           ok: false,
@@ -2804,7 +2955,27 @@ export function createAgentRegistryApi(): Agent {
     },
 
     actBatch(steps, options = {}) {
-      return withSerializedBatch(async () => {
+      const makeAbortedBatch = (): AgentActBatchResult => {
+        if (steps.length === 0) {
+          return { ok: true, appeared: [], changes: [], results: [] };
+        }
+        return {
+          ok: false,
+          stoppedAt: 0,
+          appeared: [],
+          changes: [],
+          results: [
+            {
+              ok: false,
+              ref: steps[0].ref,
+              action: steps[0].action,
+              error: "canceled",
+              detail: "Aborted",
+            },
+          ],
+        };
+      };
+      return withSerializedBatch(options.signal, makeAbortedBatch, async () => {
       const initialRefs = new Set<string>(entriesByRef.keys());
       const results: AgentStepResult[] = [];
       const changes: ObservedChange[] = [];
@@ -2856,6 +3027,17 @@ export function createAgentRegistryApi(): Agent {
       activeObserverWrittenKeys = observerWrittenKeys;
       try {
         for (let idx = 0; idx < steps.length; idx++) {
+          if (options.signal?.aborted) {
+            results.push({
+              ok: false,
+              ref: steps[idx].ref,
+              action: steps[idx].action,
+              error: "canceled",
+              detail: "Aborted",
+            });
+            stoppedAt = idx;
+            break;
+          }
           const beforeSnap = snapshotVisible();
           const stepChangeStart = changes.length;
           observerWrittenKeys.clear();

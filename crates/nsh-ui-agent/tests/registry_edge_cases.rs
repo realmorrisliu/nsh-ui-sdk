@@ -1530,3 +1530,51 @@ fn secret_controls_prevent_equality_oracle_redact_error_and_skip_offpage() {
         "secret control must not be retained in offPage: {after_unmount:?}"
     );
 }
+
+#[test]
+fn act_batch_stops_immediately_when_cancel_flag_is_set() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let registry = AgentRegistry::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_w = Arc::clone(&cancel);
+    let step2_runs = Arc::new(AtomicUsize::new(0));
+    let s2_w = Arc::clone(&step2_runs);
+
+    let _g1 = registry.register(
+        ComponentDescriptor::new("button")
+            .id("step.one")
+            .label("Step One")
+            .action("press", move |_| {
+                cancel_w.store(true, Ordering::SeqCst);
+                ActionOutcome::Ok
+            }),
+    );
+    let _g2 = registry.register(
+        ComponentDescriptor::new("button")
+            .id("step.two")
+            .label("Step Two")
+            .action("press", move |_| {
+                s2_w.fetch_add(1, Ordering::SeqCst);
+                ActionOutcome::Ok
+            }),
+    );
+
+    let res = registry.act_batch(
+        &[
+            AgentStep::new("step.one", "press"),
+            AgentStep::new("step.two", "press"),
+            AgentStep::new("step.two", "press"),
+        ],
+        ActOptions {
+            cancel: Some(cancel.as_ref()),
+            ..Default::default()
+        },
+    );
+    assert!(!res.ok);
+    assert_eq!(res.stopped_at, Some(1));
+    assert_eq!(res.results.len(), 2);
+    assert!(res.results[0].ok);
+    assert_eq!(res.results[1].error, Some(AgentErrorCode::Canceled));
+    assert_eq!(step2_runs.load(Ordering::SeqCst), 0);
+}
