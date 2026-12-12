@@ -75,6 +75,8 @@ export interface SelectOptions<T extends string = string> {
   closeOnSelect?: boolean;
   placeholder?: string;
   disabled?: boolean;
+  pending?: boolean;
+  error?: string;
   dismissible?: boolean;
   accessibilityLabel?: string;
   offPage?: OffPageDescriptor[];
@@ -116,6 +118,8 @@ export const select = definePrimitive({
     closeOnSelect: "boolean",
     placeholder: "string",
     disabled: "boolean",
+    pending: "boolean",
+    error: "string",
     dismissible: "boolean",
     accessibilityLabel: "string",
     offPage: "value",

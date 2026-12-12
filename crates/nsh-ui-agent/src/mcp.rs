@@ -68,6 +68,11 @@ pub fn mcp_tool_definitions() -> Value {
                         "type": "boolean",
                         "default": true,
                         "description": "When false, excludes retained offPage: true entries."
+                    },
+                    "closed": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, invokes any host-registered read-only closed-probe hook to lazily declare cold-start offPage controls before querying (strictly read-only; never invokes state-mutating actions)."
                     }
                 },
                 "additionalProperties": false

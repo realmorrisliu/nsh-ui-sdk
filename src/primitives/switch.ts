@@ -28,6 +28,8 @@ export interface SwitchOptions {
   ) => void;
   disabled?: boolean;
   readonly?: boolean;
+  pending?: boolean;
+  error?: string;
   accessibilityLabel?: string;
   accessibilityHint?: string;
   controller?: SwitchController;
@@ -55,6 +57,8 @@ export const switchControl = definePrimitive({
     onCheckedChange: "callback",
     disabled: "boolean",
     readonly: "boolean",
+    pending: "boolean",
+    error: "string",
     accessibilityLabel: "string",
     accessibilityHint: "string",
     controller: "value",

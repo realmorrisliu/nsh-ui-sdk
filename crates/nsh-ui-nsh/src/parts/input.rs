@@ -22,6 +22,8 @@ pub struct InputPartsConfig {
     extra_state_fn: Option<ExtraStateProvider>,
     disabled_fn: Option<BoolPredicate>,
     hidden_fn: Option<BoolPredicate>,
+    pending_fn: Option<BoolPredicate>,
+    error_fn: Option<StringOptGetter>,
     actions: Vec<(String, ActionRunner)>,
 }
 
@@ -48,6 +50,8 @@ impl InputPartsConfig {
             extra_state_fn: None,
             disabled_fn: None,
             hidden_fn: None,
+            pending_fn: None,
+            error_fn: None,
             actions: Vec::new(),
         }
     }
@@ -156,6 +160,22 @@ impl InputPartsConfig {
         F: Fn() -> bool + Send + Sync + 'static,
     {
         self.hidden_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn pending_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.pending_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn error_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        self.error_fn = Some(Arc::new(f));
         self
     }
 
@@ -407,11 +427,19 @@ pub fn use_input_parts(config: InputPartsConfig) -> InputParts {
         if let Some(hf) = config.hidden_fn {
             desc = desc.hidden_fn(move || hf());
         }
+        if let Some(pf) = config.pending_fn.clone() {
+            desc = desc.pending_fn(move || pf());
+        }
+        if let Some(ef) = config.error_fn.clone() {
+            desc = desc.error_fn(move || ef());
+        }
         for (name, runner) in config.actions {
             desc = desc.action(name, move |args| runner(args));
         }
 
-        register_control(desc)
+        let h = register_control(desc);
+        attach_status_observers(&h, config.pending_fn, config.error_fn);
+        h
     });
 
     let parts = InputParts {

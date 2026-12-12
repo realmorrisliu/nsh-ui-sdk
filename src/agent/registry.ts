@@ -90,6 +90,7 @@ export interface AgentActBatchResult {
   ok: boolean;
   stoppedAt?: number;
   appeared: string[];
+  changes: ObservedChange[];
   results: AgentStepResult[];
 }
 
@@ -128,6 +129,8 @@ export interface ExternalAgentTarget {
   confirm?: string;
   row?: string;
   disabled?: () => boolean;
+  pending?: () => boolean;
+  error?: () => string | null | undefined;
   revealBy?: string | PrimitiveInstance;
   revealValue?: unknown;
   revealAction?: string;
@@ -204,6 +207,8 @@ const STATE_FIELDS = [
   "query",
   "order",
   "disabled",
+  "pending",
+  "error",
   "multiple",
   "placeholder",
   "min",
@@ -375,11 +380,27 @@ function readItems(entry: RegistryEntry): AgentItem[] | undefined {
 
 function readRawState(entry: RegistryEntry): Record<string, unknown> {
   if (entry.external) {
-    return { ...entry.external.state() };
+    const out: Record<string, unknown> = { ...entry.external.state() };
+    if (entry.external.pending) {
+      out.pending = Boolean(entry.external.pending());
+    }
+    if (entry.external.error) {
+      const err = entry.external.error();
+      out.error = typeof err === "string" && err.length > 0 ? err : null;
+    }
+    return out;
   }
   if (entry.instance) {
     const state = entry.instance.store.get() as Record<string, unknown>;
-    return { ...state };
+    const opts = entry.instance.options() as Record<string, unknown>;
+    const out: Record<string, unknown> = { ...state };
+    if (!("pending" in out) && opts.pending !== undefined) {
+      out.pending = opts.pending;
+    }
+    if (!("error" in out) && opts.error !== undefined) {
+      out.error = opts.error;
+    }
+    return out;
   }
   return {};
 }
@@ -434,9 +455,37 @@ function serializeEntry(entry: RegistryEntry): AgentComponent {
       if (v !== undefined) {
         if (k === "text" && Array.isArray(v)) {
           out.text = secret ? [REDACTED] : [...v];
+        } else if (k === "pending") {
+          if (v === true) out.pending = true;
+        } else if (k === "error") {
+          if (typeof v === "string" && v.length > 0) out.error = v;
+        } else if (k === "disabled") {
+          if (v === true) out.disabled = true;
         } else if (!RESERVED_COMPONENT_FIELDS.has(k)) {
           out[k] = REDACTED_FIELDS.has(k) ? redactValue(v, secret) : v;
         }
+      }
+    }
+    if (entry.external.disabled) {
+      if (entry.external.disabled()) {
+        out.disabled = true;
+      } else {
+        delete out.disabled;
+      }
+    }
+    if (entry.external.pending) {
+      if (entry.external.pending()) {
+        out.pending = true;
+      } else {
+        delete out.pending;
+      }
+    }
+    if (entry.external.error) {
+      const err = entry.external.error();
+      if (typeof err === "string" && err.length > 0) {
+        out.error = err;
+      } else {
+        delete out.error;
       }
     }
   } else if (entry.instance) {
@@ -447,7 +496,15 @@ function serializeEntry(entry: RegistryEntry): AgentComponent {
     for (const key of STATE_FIELDS) {
       const val = key in state ? state[key] : opts[key];
       if (val !== undefined) {
-        out[key] = REDACTED_FIELDS.has(key) ? redactValue(val, secret) : val;
+        if (key === "pending") {
+          if (val === true) out.pending = true;
+        } else if (key === "error") {
+          if (typeof val === "string" && val.length > 0) out.error = val;
+        } else if (key === "disabled") {
+          if (val === true) out.disabled = true;
+        } else {
+          out[key] = REDACTED_FIELDS.has(key) ? redactValue(val, secret) : val;
+        }
       }
     }
 
@@ -726,25 +783,44 @@ export function captureScopeFor(
   return merged;
 }
 
+let activeBatchCollector: ObservedChange[] | undefined;
+let activeObserverWrittenKeys: Set<string> | undefined;
+let deliveringToObservers = 0;
+
 function dispatchObservedChange(change: ObservedChange) {
-  for (const sub of [...observeSubscriptions]) {
-    const opts = sub.options;
-    if (opts) {
-      if (opts.ref && change.ref !== opts.ref) continue;
-      if (
-        opts.component &&
-        change.component.toLowerCase() !== opts.component.trim().toLowerCase()
-      ) {
-        continue;
+  if (deliveringToObservers > 0) {
+    activeObserverWrittenKeys?.add(`${change.ref}:${change.key}`);
+  } else if (activeBatchCollector) {
+    activeBatchCollector.push({ ...change });
+  }
+  deliveringToObservers++;
+  try {
+    withSource("programmatic", () => {
+      for (const sub of [...observeSubscriptions]) {
+        const opts = sub.options;
+        if (opts) {
+          if (opts.ref && change.ref !== opts.ref) continue;
+          if (
+            opts.component &&
+            change.component.toLowerCase() !==
+              opts.component.trim().toLowerCase()
+          ) {
+            continue;
+          }
+          if (
+            opts.section &&
+            !change.section
+              ?.toLowerCase()
+              .includes(opts.section.trim().toLowerCase())
+          ) {
+            continue;
+          }
+        }
+        sub.listener(change);
       }
-      if (
-        opts.section &&
-        !change.section?.toLowerCase().includes(opts.section.trim().toLowerCase())
-      ) {
-        continue;
-      }
-    }
-    sub.listener(change);
+    });
+  } finally {
+    deliveringToObservers = Math.max(0, deliveringToObservers - 1);
   }
 }
 
@@ -1315,6 +1391,8 @@ function evaluateExpectStep(
       actual = targetComp.offPage !== true;
     } else if (key === "disabled") {
       actual = targetComp.disabled ?? false;
+    } else if (key === "pending") {
+      actual = targetComp.pending ?? false;
     } else if (key === "offPage") {
       actual = targetComp.offPage === true;
     } else {
@@ -1619,7 +1697,11 @@ export interface AgentQueryOptions {
   component?: string;
   section?: string;
   includeOffPage?: boolean;
+  /** When `true`, invokes any host-registered read-only probe hook to declare cold-start offPage entries. */
+  closed?: boolean;
 }
+
+export type ClosedProbeHook = () => void;
 
 export interface AgentQueryResult {
   components: AgentComponent[];
@@ -1784,6 +1866,7 @@ export interface Agent {
   setTwoPhaseConfirm(enabled: boolean, ttlMs?: number): void;
   onConfirmRequest(hook?: ConfirmRequestHook): void;
   onHostApprovalRequest(hook?: HostApprovalHook): void;
+  onClosedProbe(hook?: ClosedProbeHook): void;
   approveRequest(approvalId: string): boolean;
   denyRequest(approvalId: string): boolean;
   pendingApprovals(): PendingApprovalInfo[];
@@ -1808,6 +1891,7 @@ export function createAgentRegistryApi(): Agent {
   let confirmTokenTtlMs = DEFAULT_CONFIRM_TOKEN_TTL_MS;
   let confirmRequestHook: ConfirmRequestHook | undefined;
   let hostApprovalHook: HostApprovalHook | undefined;
+  let closedProbeHook: ClosedProbeHook | undefined;
 
   async function executeStep(
     step: AgentStep,
@@ -2589,6 +2673,9 @@ export function createAgentRegistryApi(): Agent {
     },
 
     query(options = {}) {
+      if (options.closed === true) {
+        closedProbeHook?.();
+      }
       if (options.within) {
         const liveMatch = resolveLiveTarget(options.within);
         if (liveMatch.kind === "found") {
@@ -2662,15 +2749,102 @@ export function createAgentRegistryApi(): Agent {
     async actBatch(steps, options = {}) {
       const initialRefs = new Set<string>(entriesByRef.keys());
       const results: AgentStepResult[] = [];
+      const changes: ObservedChange[] = [];
       let stoppedAt: number | undefined;
 
-      for (let idx = 0; idx < steps.length; idx++) {
-        const res = await executeStep(steps[idx], options);
-        results.push(res);
-        if (!res.ok && !options.continueOnError) {
-          stoppedAt = idx;
-          break;
+      const snapshotVisible = () => {
+        const map = new Map<
+          string,
+          { comp: AgentComponent; state: Record<string, unknown>; secret: boolean }
+        >();
+        for (const [ref, entry] of entriesByRef.entries()) {
+          if (isHidden(entry)) continue;
+          const comp = serializeEntry(entry);
+          map.set(ref, {
+            comp,
+            state: extractRedactedState(comp) ?? {},
+            secret: isSecret(entry),
+          });
         }
+        return map;
+      };
+
+      const normalizeEndpoint = (
+        key: string,
+        stateObj: Record<string, unknown>
+      ): unknown => {
+        if (key === "pending" || key === "disabled") {
+          return stateObj[key] === true;
+        }
+        if (key === "error") {
+          return typeof stateObj[key] === "string" &&
+            (stateObj[key] as string).length > 0
+            ? stateObj[key]
+            : null;
+        }
+        return key in stateObj ? stateObj[key] : null;
+      };
+
+      const prevCollector = activeBatchCollector;
+      const prevObsKeys = activeObserverWrittenKeys;
+      const observerWrittenKeys = new Set<string>();
+      activeBatchCollector = changes;
+      activeObserverWrittenKeys = observerWrittenKeys;
+      try {
+        for (let idx = 0; idx < steps.length; idx++) {
+          const beforeSnap = snapshotVisible();
+          const stepChangeStart = changes.length;
+          observerWrittenKeys.clear();
+          const res = await executeStep(steps[idx], options);
+          results.push(res);
+
+          // Synthesize redacted diff entries for any visible control whose public state
+          // (including `pending` / `error`) changed without emitting an explicit event,
+          // skipping keys explicitly written by observer callbacks.
+          const afterSnap = snapshotVisible();
+          for (const [ref, after] of afterSnap.entries()) {
+            const before = beforeSnap.get(ref);
+            if (!before) continue;
+            const entry = entriesByRef.get(ref);
+            if (!entry) continue;
+            const secretEvent = before.secret || after.secret;
+            const keys = new Set([
+              ...Object.keys(before.state),
+              ...Object.keys(after.state),
+            ]);
+            for (const key of keys) {
+              if (RESERVED_COMPONENT_FIELDS.has(key)) continue;
+              if (observerWrittenKeys.has(`${ref}:${key}`)) continue;
+              const alreadyEmitted = changes
+                .slice(stepChangeStart)
+                .some((ev) => ev.ref === ref && ev.key === key);
+              if (alreadyEmitted) continue;
+              const prevVal = normalizeEndpoint(key, before.state);
+              const nextVal = normalizeEndpoint(key, after.state);
+              if (sameValue(prevVal, nextVal)) continue;
+              changes.push({
+                ref,
+                component: after.comp.component,
+                id: entry.id,
+                ...(after.comp.label ? { label: after.comp.label } : {}),
+                ...(after.comp.section ? { section: after.comp.section } : {}),
+                key,
+                value: secretEvent ? REDACTED : nextVal,
+                previous: secretEvent ? REDACTED : prevVal,
+                reason: "agent-action",
+                source: "agent",
+              });
+            }
+          }
+
+          if (!res.ok && !options.continueOnError) {
+            stoppedAt = idx;
+            break;
+          }
+        }
+      } finally {
+        activeBatchCollector = prevCollector;
+        activeObserverWrittenKeys = prevObsKeys;
       }
 
       const appeared: string[] = [];
@@ -2684,6 +2858,7 @@ export function createAgentRegistryApi(): Agent {
         ok: results.every((r) => r.ok),
         ...(stoppedAt !== undefined ? { stoppedAt } : {}),
         appeared,
+        changes,
         results,
       };
     },
@@ -2713,6 +2888,10 @@ export function createAgentRegistryApi(): Agent {
 
     onHostApprovalRequest(hook) {
       hostApprovalHook = hook;
+    },
+
+    onClosedProbe(hook) {
+      closedProbeHook = hook;
     },
 
     approveRequest(approvalId) {

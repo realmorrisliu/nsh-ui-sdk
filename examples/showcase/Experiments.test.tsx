@@ -1,6 +1,6 @@
 import { expect, test } from "nsh/test";
-import { createAgent } from "nsh-ui-sdk/agent";
-import { registerExternal } from "../../src/agent/registry";
+import { createAgent, REDACTED } from "nsh-ui-sdk/agent";
+import { emitExternalChange, registerExternal } from "../../src/agent/registry";
 
 /**
  * Controlled before-vs-after security experiment proving P0 guardrails:
@@ -89,5 +89,228 @@ test("Experiment 1 (P0 Security): Host Out-of-Band Approval blocks prompt-inject
     expect(purgeCount).toBe(2);
   } finally {
     unreg();
+  }
+});
+
+test("Experiment 2 (P1 Efficiency): actBatch.changes + pending/error eliminates follow-up snapshot calls and cuts verification payload bytes", async () => {
+  const agent = createAgent();
+  let env = "staging";
+  let autoDeploy = false;
+  let signingKey = "nsh_live_old";
+  let pending = true;
+  let validationError: string | undefined = "Awaiting production region check";
+
+  const cleanups: (() => void)[] = [];
+  for (let i = 0; i < 30; i++) {
+    cleanups.push(
+      registerExternal({
+        id: `exp2-bg-${i}`,
+        explicitId: true,
+        component: "status",
+        label: () => `Cluster Node ${i} Health Status`,
+        state: () => ({ value: "healthy", region: `region-${i}`, latencyMs: 12 + i }),
+        actions: {},
+      })
+    );
+  }
+  let observerFlag = false;
+  cleanups.push(
+    registerExternal({
+      id: "exp2-env",
+      explicitId: true,
+      component: "select",
+      label: () => "Target Environment",
+      state: () => ({ value: env }),
+      pending: () => pending,
+      error: () => validationError,
+      actions: {
+        setValue: (next: string) => {
+          const prevEnv = env;
+          env = next;
+          autoDeploy = next === "production";
+          signingKey = "nsh_live_prod_rotated";
+          pending = false;
+          validationError = undefined;
+          emitExternalChange("exp2-env", "value", env, prevEnv, "agent-act");
+          emitExternalChange("exp2-deploy", "checked", autoDeploy, false, "cascade");
+          emitExternalChange("exp2-secret", "value", signingKey, "nsh_live_old", "cascade");
+          emitExternalChange("exp2-hidden", "checked", true, false, "cascade");
+        },
+      },
+    }),
+    registerExternal({
+      id: "exp2-deploy",
+      explicitId: true,
+      component: "switch",
+      label: () => "Auto-Deploy",
+      state: () => ({ checked: autoDeploy }),
+      actions: {},
+    }),
+    registerExternal({
+      id: "exp2-secret",
+      explicitId: true,
+      component: "input",
+      label: () => "Signing API Key",
+      secret: true,
+      state: () => ({ value: signingKey }),
+      actions: {},
+    }),
+    registerExternal({
+      id: "exp2-hidden",
+      explicitId: true,
+      component: "switch",
+      label: () => "Internal Debug",
+      hidden: true,
+      state: () => ({ checked: false }),
+      actions: {},
+    }),
+    registerExternal({
+      id: "exp2-observer-target",
+      explicitId: true,
+      component: "switch",
+      label: () => "Observer Side Effect",
+      state: () => ({ checked: observerFlag }),
+      actions: {},
+    })
+  );
+  cleanups.push(
+    agent.subscribe(
+      (ev) => {
+        if (ev.id === "exp2-env" && !observerFlag) {
+          observerFlag = true;
+          emitExternalChange(
+            "exp2-observer-target",
+            "checked",
+            true,
+            false,
+            "observer-sync",
+            "programmatic"
+          );
+        }
+      },
+      { component: "select" }
+    )
+  );
+
+  try {
+    const fullSnapshotBytes = JSON.stringify(agent.snapshot()).length;
+    const batch = await agent.actBatch([
+      { ref: "Target Environment", action: "setValue", args: ["production"] },
+      {
+        ref: "Target Environment",
+        action: "expect",
+        args: [{ pending: false, error: null }],
+      },
+    ]);
+    expect(batch.ok).toBe(true);
+
+    const changes = batch.changes ?? [];
+    expect(changes.some((c) => c.id === "exp2-deploy" && c.value === true)).toBe(true);
+    expect(
+      changes.some(
+        (c) =>
+          c.id === "exp2-env" &&
+          c.key === "pending" &&
+          c.previous === true &&
+          c.value === false
+      )
+    ).toBe(true);
+    expect(
+      changes.some(
+        (c) =>
+          c.id === "exp2-env" &&
+          c.key === "error" &&
+          c.previous === "Awaiting production region check" &&
+          c.value === null
+      )
+    ).toBe(true);
+    const secretEv = changes.find((c) => c.id === "exp2-secret");
+    expect(secretEv?.value).toBe(REDACTED);
+    expect(secretEv?.previous).toBe(REDACTED);
+    expect(changes.some((c) => c.id === "exp2-hidden")).toBe(false);
+    expect(changes.some((c) => c.id === "exp2-observer-target")).toBe(false);
+
+    const incrementalBytes = JSON.stringify(changes).length;
+    expect(incrementalBytes < fullSnapshotBytes).toBe(true);
+    console.log(
+      `[Exp2] followUpSnapshots: 1 -> 0 | payloadBytes: ${fullSnapshotBytes}B (full snapshot) -> ${incrementalBytes}B (incremental changes, -${Math.round((1 - incrementalBytes / fullSnapshotBytes) * 100)}%)`
+    );
+  } finally {
+    for (const fn of cleanups) fn();
+  }
+});
+
+test("Experiment 3 (P1 Cold-Start Discovery): query({ closed: true }) discovers cold-start closed panels via read-only probe hook with zero live UI mutation", async () => {
+  const agent = createAgent();
+  let activeTab = "pipeline";
+  let tabMutations = 0;
+  let dangerOpened = false;
+  let unregDeclared: (() => void) | undefined;
+
+  const unregTabs = registerExternal({
+    id: "exp3-tabs",
+    explicitId: true,
+    component: "tabs",
+    label: () => "Release Tabs",
+    reveals: true,
+    items: () => [
+      { value: "pipeline", label: "Pipeline" },
+      { value: "audit", label: "Audit Log" },
+    ],
+    state: () => ({ value: activeTab }),
+    actions: {
+      setValue: (next: string) => {
+        tabMutations++;
+        activeTab = next;
+      },
+    },
+  });
+
+  const unregDanger = registerExternal({
+    id: "exp3-danger",
+    explicitId: true,
+    component: "dialog",
+    label: () => "Production Override",
+    reveals: true,
+    confirm: "Open production override panel?",
+    state: () => ({ open: dangerOpened }),
+    actions: {
+      setOpen: (v: boolean) => {
+        dangerOpened = v;
+      },
+    },
+  });
+
+  agent.onClosedProbe(() => {
+    if (!unregDeclared) {
+      unregDeclared = agent.declareOffPage({
+        id: "exp3-audit-export",
+        component: "button",
+        label: "Export Audit CSV",
+        revealBy: "exp3-tabs",
+        revealValue: "audit",
+        actions: ["press"],
+      });
+    }
+  });
+
+  try {
+    const baseline = agent.query({ text: "Export Audit CSV" });
+    expect(baseline.components.length).toBe(0);
+
+    const probed = agent.query({ text: "Export Audit CSV", closed: true });
+    expect(probed.components.length).toBe(1);
+    expect(probed.components[0].offPage).toBe(true);
+    expect(tabMutations).toBe(0);
+    expect(activeTab).toBe("pipeline");
+    expect(dangerOpened).toBe(false);
+    console.log(
+      `[Exp3] coldStartDiscovery: ${baseline.components.length} -> ${probed.components.length} | liveSetterMutations: ${tabMutations} | confirmRevealerProbed: ${dangerOpened}`
+    );
+  } finally {
+    agent.onClosedProbe(undefined);
+    unregDeclared?.();
+    unregDanger();
+    unregTabs();
   }
 });

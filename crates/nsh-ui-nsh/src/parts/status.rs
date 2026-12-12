@@ -16,6 +16,8 @@ pub struct StatusPartsConfig {
     text_fn: Option<TextProvider>,
     disabled_fn: Option<BoolPredicate>,
     hidden_fn: Option<BoolPredicate>,
+    pending_fn: Option<BoolPredicate>,
+    error_fn: Option<StringOptGetter>,
     controlled_keys: Vec<String>,
     actions: Vec<(String, ContextActionRunner)>,
 }
@@ -36,6 +38,8 @@ impl StatusPartsConfig {
             text_fn: None,
             disabled_fn: None,
             hidden_fn: None,
+            pending_fn: None,
+            error_fn: None,
             controlled_keys: Vec::new(),
             actions: Vec::new(),
         }
@@ -89,6 +93,22 @@ impl StatusPartsConfig {
         F: Fn() -> bool + Send + Sync + 'static,
     {
         self.hidden_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn pending_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.pending_fn = Some(Arc::new(f));
+        self
+    }
+
+    pub fn error_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        self.error_fn = Some(Arc::new(f));
         self
     }
 
@@ -177,11 +197,19 @@ pub fn use_status_parts(config: StatusPartsConfig) -> StatusParts {
         if let Some(hf) = config.hidden_fn {
             desc = desc.hidden_fn(move || hf());
         }
+        if let Some(pf) = config.pending_fn.clone() {
+            desc = desc.pending_fn(move || pf());
+        }
+        if let Some(ef) = config.error_fn.clone() {
+            desc = desc.error_fn(move || ef());
+        }
         for (name, runner) in config.actions {
             desc = desc.action_with_context(name, move |ctx, args| runner(ctx, args));
         }
 
-        register_control(desc)
+        let h = register_control(desc);
+        attach_status_observers(&h, config.pending_fn, config.error_fn);
+        h
     });
 
     let parts = StatusParts {

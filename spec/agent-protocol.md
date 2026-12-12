@@ -71,7 +71,7 @@ Serialized representation of a single semantic UI control returned by `snapshot(
 | `more` | `number` | No | Count of omitted items beyond the 25-item cap (`totalItems - 25`). Omitted when `totalItems <= 25`. Use `query({ within, text })` to search the full uncapped list. |
 | `text` | `string[]` | No | Optional readable text lines exposed by `agent.text(state, api)`. Replaced with `["[redacted]"]` when `secret` is active. Omitted when empty. |
 | `actions` | `string[]` | Yes | Canonical callable action names. MUST be `[]` when the component is `disabled`. On `offPage: true` entries, retains the last known action list. |
-| `[state]` | `unknown` | No | Top-level state properties serialized from store/options/external state. Standard keys: `value`, `values`, `checked`, `pressed`, `open`, `query`, `order`, `disabled`, `multiple`, `placeholder`, `min`, `max`, `step`. Keys with value `undefined` are omitted. |
+| `[state]` | `unknown` | No | Top-level state properties serialized from store/options/external state. Standard keys: `value`, `values`, `checked`, `pressed`, `open`, `query`, `order`, `disabled`, `pending`, `error`, `multiple`, `placeholder`, `min`, `max`, `step`. `pending` is emitted only when `true` (evaluates as `false` in `expect` when omitted); `error` is emitted only when non-empty string (evaluates as `null` in `expect` when omitted). Keys with value `undefined` are omitted. |
 
 #### Redaction Rule (`"[redacted]"`)
 

@@ -176,6 +176,7 @@ pub struct AgentControlHandle {
     registry: AgentRegistry,
     ref_id: String,
     id: String,
+    token: u64,
 }
 
 impl AgentControlHandle {
@@ -192,6 +193,25 @@ impl AgentControlHandle {
     /// Returns the underlying [`AgentRegistry`].
     pub fn registry(&self) -> &AgentRegistry {
         &self.registry
+    }
+
+    /// Returns `true` if this handle's original registration is still live (not unmounted or replaced).
+    pub(crate) fn is_live(&self) -> bool {
+        self.registry.is_registration_live(&self.id, self.token)
+    }
+
+    /// Emits a state transition event ONLY if this handle's original registration is still live.
+    pub(crate) fn emit_change_if_live(
+        &self,
+        key: impl Into<String>,
+        value: Value,
+        previous: Value,
+        reason: impl Into<String>,
+        source: ChangeSource,
+    ) {
+        self.registry.emit_change_for_registration(
+            &self.id, self.token, key, value, previous, reason, source,
+        );
     }
 
     /// Emits a state transition event for this control to `observe()` listeners.
@@ -252,6 +272,7 @@ pub fn register_control_in(
         registry: registry.clone(),
         ref_id: guard.ref_id().to_string(),
         id: guard.id().to_string(),
+        token: guard.registration_token(),
     };
     cleanup(move || drop(guard));
     handle
@@ -1222,6 +1243,7 @@ pub fn declare_agent_off_page_in(
         registry: registry.clone(),
         ref_id: guard.ref_id().to_string(),
         id: guard.id().to_string(),
+        token: guard.registration_token(),
     };
     cleanup(move || drop(guard));
     handle

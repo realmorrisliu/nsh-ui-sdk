@@ -33,9 +33,9 @@ pub use guard::{
 pub use mcp::mcp_tool_definitions;
 pub use registry::{
     ActOptions, ActionContext, ActionHandler, ActionOutcome, AgentRegistry, ApprovalStatus,
-    ComponentDescriptor, ConfirmRequestHook, ContextActionHandler, HostApprovalHook, ObserveGuard,
-    OffPageDescriptor, PendingApprovalInfo, RegistrationGuard, SettleGuard, current_change_source,
-    with_source,
+    ClosedProbeHook, ComponentDescriptor, ConfirmRequestHook, ContextActionHandler,
+    HostApprovalHook, ObserveGuard, OffPageDescriptor, PendingApprovalInfo, RegistrationGuard,
+    SettleGuard, current_change_source, with_source,
 };
 pub use types::{
     AgentComponent, AgentErrorCode, AgentItem, AgentQueryOptions, AgentQueryResult,

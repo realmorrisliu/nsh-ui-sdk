@@ -137,6 +137,8 @@ pub struct AgentQueryOptions {
         skip_serializing_if = "Option::is_none"
     )]
     pub include_off_page: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<bool>,
 }
 
 impl AgentQueryOptions {
