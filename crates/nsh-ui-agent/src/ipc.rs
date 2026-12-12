@@ -622,16 +622,14 @@ fn try_private_socket_dir(candidate: PathBuf, euid: u32, max_dir_len: usize) -> 
 /// `$XDG_RUNTIME_DIR` if set, otherwise a `0o700` per-UID subdirectory under
 /// `$TMPDIR` / `std::env::temp_dir()`.
 pub fn default_socket_dir() -> PathBuf {
-    // Reserve space for `/nsh-agent-4294967295.sock` (26 bytes) so `default_socket_path()`
-    // always fits within the OS `sockaddr_un.sun_path` limit.
-    const MAX_DIR_LEN: usize = MAX_UNIX_SOCKET_PATH_BYTES - 26;
+    // Reserve space for `/nsh-agent-01234567-4294967295.sock` (35 bytes) so BOTH
+    // `default_socket_path()` and `app_socket_path()` (even with hash fallback) always fit
+    // within the OS `sockaddr_un.sun_path` limit.
+    const MAX_DIR_LEN: usize = MAX_UNIX_SOCKET_PATH_BYTES - 35;
 
     let euid = current_euid();
     if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(runtime_dir);
-        if let Some(dir) = try_private_socket_dir(p.join("nsh-agent"), euid, MAX_DIR_LEN) {
-            return dir;
-        }
         if p.as_os_str().len() <= MAX_DIR_LEN {
             return p;
         }
@@ -729,8 +727,17 @@ pub fn app_socket_prefix_in(dir: &Path, app: &str) -> String {
             } else {
                 format!("nsh-agent{hash_suffix}")
             }
+        } else if max_prefix_len >= "nsh-agent".len() {
+            let hash_hex = format!("{h:08x}");
+            let suffix_keep = max_prefix_len.saturating_sub("nsh-agent-".len());
+            if suffix_keep > 0 {
+                format!("nsh-agent-{}", &hash_hex[..suffix_keep.min(8)])
+            } else {
+                "nsh-agent".to_string()
+            }
         } else {
-            format!("nsh-agent{hash_suffix}")
+            let hash_hex = format!("{h:08x}");
+            hash_hex[..max_prefix_len.min(8)].to_string()
         }
     }
 }

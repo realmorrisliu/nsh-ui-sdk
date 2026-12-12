@@ -2670,6 +2670,12 @@ impl AgentRegistry {
         self.act_batch_inner(steps, options, false, None).0
     }
 
+    /// Returns the live registration token for `ref_id` without invoking any user predicates.
+    pub(crate) fn live_registration_token_for_ref(&self, ref_id: &str) -> Option<u64> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.entries_by_ref.get(ref_id).map(|e| e.token)
+    }
+
     /// Returns the serialized live [`AgentComponent`] and its exact registration token
     /// for `ref_id` if currently mounted and visible.
     ///

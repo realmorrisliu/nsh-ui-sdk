@@ -39,7 +39,7 @@ pub struct UndoBatchResult {
     pub results: Vec<AgentStepResult>,
 }
 
-type SequencedChange = (ObservedChange, u64);
+type SequencedChange = (ObservedChange, u64, Option<u64>);
 
 struct StoredHistoryBatch {
     changes: Vec<SequencedChange>,
@@ -64,15 +64,15 @@ impl HistoryState {
         self.batches.iter().any(|b| {
             b.changes
                 .iter()
-                .any(|(ch, _)| ch.r#ref == pair.0 && ch.key == pair.1)
+                .any(|(ch, _, _)| ch.r#ref == pair.0 && ch.key == pair.1)
         }) || self.active_batches.values().any(|(_, _, active)| {
             active
                 .iter()
-                .any(|(ch, _)| ch.r#ref == pair.0 && ch.key == pair.1)
+                .any(|(ch, _, _)| ch.r#ref == pair.0 && ch.key == pair.1)
         }) || self.deferred_groups.values().any(|deferred| {
             deferred
                 .iter()
-                .any(|(ch, _)| ch.r#ref == pair.0 && ch.key == pair.1)
+                .any(|(ch, _, _)| ch.r#ref == pair.0 && ch.key == pair.1)
         })
     }
 
@@ -82,17 +82,17 @@ impl HistoryState {
         }
         let mut live_keys: HashSet<(String, String)> = HashSet::new();
         for batch in &self.batches {
-            for (ch, _) in &batch.changes {
+            for (ch, _, _) in &batch.changes {
                 live_keys.insert((ch.r#ref.clone(), ch.key.clone()));
             }
         }
         for (_, _, active) in self.active_batches.values() {
-            for (ch, _) in active {
+            for (ch, _, _) in active {
                 live_keys.insert((ch.r#ref.clone(), ch.key.clone()));
             }
         }
         for deferred in self.deferred_groups.values() {
-            for (ch, _) in deferred {
+            for (ch, _, _) in deferred {
                 live_keys.insert((ch.r#ref.clone(), ch.key.clone()));
             }
         }
@@ -180,6 +180,7 @@ impl AgentHistory {
                 if is_redacted_value(&change.value) || is_redacted_value(&change.previous) {
                     return;
                 }
+                let reg_tok = reg_cb.live_registration_token_for_ref(&change.r#ref);
                 let mut st = state_cb.lock().unwrap_or_else(|e| e.into_inner());
                 st.event_seq = st.event_seq.saturating_add(1);
                 let seq = st.event_seq;
@@ -190,11 +191,11 @@ impl AgentHistory {
                 if let Some(gid) = matched_deferred
                     && let Some(deferred) = st.deferred_groups.get_mut(&gid)
                 {
-                    deferred.push((change.clone(), seq));
+                    deferred.push((change.clone(), seq, reg_tok));
                 } else if let Some((_, _, active)) = st.active_batches.get_mut(&tid) {
-                    active.push((change.clone(), seq));
+                    active.push((change.clone(), seq, reg_tok));
                 } else {
-                    st.push_batch(vec![(change.clone(), seq)]);
+                    st.push_batch(vec![(change.clone(), seq, reg_tok)]);
                 }
             },
             ObserveOptions::default(),
@@ -204,14 +205,14 @@ impl AgentHistory {
         let secret_unmount_guard = registry.on_secret_unmount(move |unmounted_ref| {
             let mut st = state_unmount.lock().unwrap_or_else(|e| e.into_inner());
             st.batches.retain_mut(|batch| {
-                batch.changes.retain(|(ch, _)| ch.r#ref != unmounted_ref);
+                batch.changes.retain(|(ch, _, _)| ch.r#ref != unmounted_ref);
                 !batch.changes.is_empty()
             });
             for (_, _, active) in st.active_batches.values_mut() {
-                active.retain(|(ch, _)| ch.r#ref != unmounted_ref);
+                active.retain(|(ch, _, _)| ch.r#ref != unmounted_ref);
             }
             for deferred in st.deferred_groups.values_mut() {
-                deferred.retain(|(ch, _)| ch.r#ref != unmounted_ref);
+                deferred.retain(|(ch, _, _)| ch.r#ref != unmounted_ref);
             }
             st.prune_non_agent_seqs();
         });
@@ -315,7 +316,7 @@ impl AgentHistory {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.batches
                 .iter()
-                .flat_map(|b| b.changes.iter().map(|(c, _)| c.r#ref.clone()))
+                .flat_map(|b| b.changes.iter().map(|(c, _, _)| c.r#ref.clone()))
                 .collect()
         };
         let secret_refs: HashSet<String> = candidate_refs
@@ -329,7 +330,7 @@ impl AgentHistory {
         for batch in &mut st.batches {
             batch
                 .changes
-                .retain(|(c, _)| !secret_refs.contains(&c.r#ref));
+                .retain(|(c, _, _)| !secret_refs.contains(&c.r#ref));
         }
         st.batches.retain(|b| !b.changes.is_empty());
         st.prune_non_agent_seqs();
@@ -360,7 +361,7 @@ impl AgentHistory {
             .batches
             .iter()
             .map(|b| AgentHistoryBatch {
-                changes: b.changes.iter().map(|(c, _)| c.clone()).collect(),
+                changes: b.changes.iter().map(|(c, _, _)| c.clone()).collect(),
             })
             .collect()
     }
@@ -389,21 +390,33 @@ impl AgentHistory {
 
         // For each (ref, key), record the earliest `previous` value, the final agent-written
         // `value`, whether any intervening non-agent edit broke the chain (`ch.previous != prior_val`),
-        // the index of its LAST mutation (for true last-mutation reverse order), and the monotonic
+        // the index of its LAST mutation (for true last-mutation reverse order), the monotonic
         // event sequence of its last agent write (so later non-agent edits that end back at the
-        // same value are still treated as conflicts).
-        let mut earliest_prev: Vec<(String, String, Value, Value, bool, usize, u64)> = Vec::new();
+        // same value are still treated as conflicts), and the original registration token so
+        // undo never mutates a replacement control that reclaimed the same `ref`.
+        #[allow(clippy::type_complexity)]
+        let mut earliest_prev: Vec<(
+            String,
+            String,
+            Value,
+            Value,
+            bool,
+            usize,
+            u64,
+            Option<u64>,
+        )> = Vec::new();
         let mut index_by_pair: std::collections::HashMap<(String, String), usize> =
             std::collections::HashMap::new();
-        for (pos, (ch, seq)) in batch.changes.iter().enumerate() {
+        for (pos, (ch, seq, reg_tok)) in batch.changes.iter().enumerate() {
             let pair = (ch.r#ref.clone(), ch.key.clone());
             if let Some(&idx) = index_by_pair.get(&pair) {
-                if ch.previous != earliest_prev[idx].3 {
+                if ch.previous != earliest_prev[idx].3 || earliest_prev[idx].7 != *reg_tok {
                     earliest_prev[idx].4 = true;
                 }
                 earliest_prev[idx].3 = ch.value.clone();
                 earliest_prev[idx].5 = pos;
                 earliest_prev[idx].6 = *seq;
+                earliest_prev[idx].7 = *reg_tok;
             } else {
                 let idx = earliest_prev.len();
                 index_by_pair.insert(pair, idx);
@@ -415,6 +428,7 @@ impl AgentHistory {
                     false,
                     pos,
                     *seq,
+                    *reg_tok,
                 ));
             }
         }
@@ -475,13 +489,14 @@ impl AgentHistory {
                 .map(|c| (c.r#ref.as_str(), c))
                 .collect();
 
-        let mut planned: Vec<(String, String, Value, Value)> = Vec::new();
+        let mut planned: Vec<(String, String, Value, Value, Option<u64>)> = Vec::new();
         // Conflicted keys whose live user-edited values must be protected if a cascading
         // inverse setter clobbers them during undo.
         let mut protected_conflicts: Vec<(String, String, Value, Option<AgentStep>)> = Vec::new();
         let mut skipped = 0usize;
         let mut conflicts = 0usize;
-        for (ref_id, key, prev, expected_current, broken_chain, _, last_agent_seq) in earliest_prev
+        for (ref_id, key, prev, expected_current, broken_chain, _, last_agent_seq, recorded_tok) in
+            earliest_prev
         {
             let Some(comp) = live_by_ref.get(ref_id.as_str()) else {
                 if broken_chain {
@@ -491,6 +506,13 @@ impl AgentHistory {
                 }
                 continue;
             };
+            // If the original registration unmounted and a replacement reclaimed the same
+            // runtime ref, skip undo rather than overwriting the replacement's state.
+            let live_tok = self.registry.live_registration_token_for_ref(&ref_id);
+            if recorded_tok.is_some() && live_tok != recorded_tok {
+                skipped += 1;
+                continue;
+            }
             let current_val = comp.state.get(&key).cloned().unwrap_or(Value::Null);
             let edited_after_agent = last_non_agent_seq
                 .get(&(ref_id.clone(), key.clone()))
@@ -511,7 +533,7 @@ impl AgentHistory {
             }
             // Defer inverse-setter resolution until this key's turn so an earlier inverse
             // step that unlocks/re-enables this control exposes its actions before execution.
-            planned.push((ref_id, key, prev, expected_current));
+            planned.push((ref_id, key, prev, expected_current, recorded_tok));
         }
 
         // Also protect reversible keys on ALL other visible non-planned controls so a
@@ -519,7 +541,7 @@ impl AgentHistory {
         // a sibling control edited by the user after the batch.
         let planned_pairs: HashSet<(String, String)> = planned
             .iter()
-            .map(|(r, k, _, _)| (r.clone(), k.clone()))
+            .map(|(r, k, _, _, _)| (r.clone(), k.clone()))
             .collect();
         let conflict_pairs: HashSet<(String, String)> = protected_conflicts
             .iter()
@@ -655,7 +677,7 @@ impl AgentHistory {
         // written by that inverse step (so silent cascades are caught while independent
         // settle edits arriving afterward are preserved rather than overwritten).
         let mut touched_by_undo_steps: HashMap<(String, String), Value> = HashMap::new();
-        for (idx, (ref_id, key, expected_prev, _)) in planned.iter().enumerate() {
+        for (idx, (ref_id, key, expected_prev, _, recorded_tok)) in planned.iter().enumerate() {
             let pair = (ref_id.clone(), key.clone());
             let ext_touched = external_edited_during_undo
                 .lock()
@@ -671,6 +693,11 @@ impl AgentHistory {
                 skipped += 1;
                 continue;
             };
+            if recorded_tok.is_some_and(|orig| orig != expected_tok) {
+                skipped_no_setter.insert(idx);
+                skipped += 1;
+                continue;
+            }
             let live_val = comp_now.state.get(key).cloned().unwrap_or(Value::Null);
             let expected_val = expected_live.get(&pair).cloned().unwrap_or(Value::Null);
             if ext_touched || live_val != expected_val {
@@ -761,7 +788,7 @@ impl AgentHistory {
                             .iter()
                             .enumerate()
                             .filter(|(other_idx, _)| *other_idx != idx)
-                            .find(|(_, (r, k, _, _))| r == &k_pair.0 && k == &k_pair.1)
+                            .find(|(_, (r, k, _, _, _))| r == &k_pair.0 && k == &k_pair.1)
                         {
                             let expected_before =
                                 expected_live.get(k_pair).cloned().unwrap_or(Value::Null);
@@ -900,7 +927,7 @@ impl AgentHistory {
                 .1;
             let mut unrestored = Vec::new();
             let mut settle_conflicts = 0usize;
-            for (idx, (ref_id, key, expected_prev, _)) in planned.iter().enumerate() {
+            for (idx, (ref_id, key, expected_prev, _, _)) in planned.iter().enumerate() {
                 if skipped_no_setter.contains(&idx) {
                     continue;
                 }
@@ -997,7 +1024,7 @@ impl AgentHistory {
             .collect();
         if !repairable.is_empty() && repairable.len() < planned.len() {
             for &idx in &repairable {
-                let (ref_id, key, expected_prev, _) = &planned[idx];
+                let (ref_id, key, expected_prev, _, recorded_tok) = &planned[idx];
                 let ext_touched = external_edited_during_undo
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1011,6 +1038,9 @@ impl AgentHistory {
                 else {
                     continue;
                 };
+                if recorded_tok.is_some_and(|orig| orig != retry_tok) {
+                    continue;
+                }
                 let live_val = comp_now.state.get(key).cloned().unwrap_or(Value::Null);
                 let expected_val = expected_live
                     .get(&(ref_id.clone(), key.clone()))
@@ -1081,7 +1111,7 @@ impl AgentHistory {
                                 .iter()
                                 .enumerate()
                                 .filter(|(other_idx, _)| *other_idx != idx)
-                                .find(|(_, (r, k, _, _))| r == &k_pair.0 && k == &k_pair.1)
+                                .find(|(_, (r, k, _, _, _))| r == &k_pair.0 && k == &k_pair.1)
                         {
                             let expected_before =
                                 expected_live.get(k_pair).cloned().unwrap_or(Value::Null);
@@ -1235,7 +1265,7 @@ impl AgentHistory {
                                 && let Some((planned_idx, _)) = planned
                                     .iter()
                                     .enumerate()
-                                    .find(|(_, (r, k, _, _))| r == &k_pair.0 && k == &k_pair.1)
+                                    .find(|(_, (r, k, _, _, _))| r == &k_pair.0 && k == &k_pair.1)
                             {
                                 let expected_before =
                                     expected_live.get(k_pair).cloned().unwrap_or(Value::Null);
@@ -1292,7 +1322,7 @@ impl AgentHistory {
                 if !restored_ok_indices.contains(&idx) || !clobbered_after_restore.contains(&idx) {
                     continue;
                 }
-                let (ref_id, key, expected_prev, _) = &planned[idx];
+                let (ref_id, key, expected_prev, _, recorded_tok) = &planned[idx];
                 let ext_touched = external_edited_during_undo
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1306,6 +1336,9 @@ impl AgentHistory {
                 else {
                     continue;
                 };
+                if recorded_tok.is_some_and(|orig| orig != retry_tok) {
+                    continue;
+                }
                 let live_val = comp_now.state.get(key).cloned().unwrap_or(Value::Null);
                 let expected_val = expected_live
                     .get(&(ref_id.clone(), key.clone()))
@@ -1383,7 +1416,7 @@ impl AgentHistory {
                             && let Some((planned_idx, _)) = planned
                                 .iter()
                                 .enumerate()
-                                .find(|(_, (r, k, _, _))| r == &k_pair.0 && k == &k_pair.1)
+                                .find(|(_, (r, k, _, _, _))| r == &k_pair.0 && k == &k_pair.1)
                         {
                             let expected_before =
                                 expected_live.get(k_pair).cloned().unwrap_or(Value::Null);
