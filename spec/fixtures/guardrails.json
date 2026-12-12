@@ -156,6 +156,15 @@
         "action": "setValue",
         "state": { "value": "same" }
       }
+    },
+    {
+      "id": "secret-anti-side-channel-redacts-error-and-skips-oracle",
+      "description": "Secret controls redact non-empty error text to [redacted] and skip did-not-take/idempotency equality comparison on writes.",
+      "expectedState": {
+        "value": "[redacted]",
+        "error": "[redacted]"
+      },
+      "expectedWriteOk": true
     }
   ]
 }
