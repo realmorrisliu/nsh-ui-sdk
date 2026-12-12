@@ -169,7 +169,7 @@ export const slider = definePrimitive({
         const disabled = Boolean(state.disabled);
         const largeStep = opts.largeStep ?? Math.max(1, Math.round((state.max - state.min) / (10 * state.step)));
         return {
-          role: "button",
+          role: "adjustable",
           focusable: !disabled,
           disabled,
           accessibilityLabel: opts.accessibilityLabel,
@@ -327,7 +327,7 @@ export const numberField = definePrimitive({
     root: slot({}),
     input: slot({
       bindings: (state, part) => ({
-        role: "textbox",
+        role: "spinbutton",
         value: state.text,
         disabled: Boolean(state.disabled),
         accessibilityLabel: part.api.internal.options().accessibilityLabel,

@@ -2800,7 +2800,7 @@ fn select_parts_on_clear_clears_selection_and_shares_test_id_with_use_part() {
 
 #[test]
 fn desktop_parts_slider_number_field_accordion_tree_and_command_palette_parity() {
-    use nsh_core::prelude::{signal, view};
+    use nsh_core::prelude::{ParentElement, signal, view};
     use nsh_ui_behaviors::ListboxItem;
     use nsh_ui_nsh::{
         AccordionPartsConfig, AgentCoreHarness, CommandPaletteParts, CommandPalettePartsConfig,
@@ -2826,10 +2826,10 @@ fn desktop_parts_slider_number_field_accordion_tree_and_command_palette_parity()
         let slider = use_slider_parts(
             RangePartsConfig::from_signal("vol", "Volume", vol).bounds(0.0, 100.0, 10.0),
         );
-        let _num = use_number_field_parts(
+        let num = use_number_field_parts(
             RangePartsConfig::from_signal("qty", "Quantity", qty).bounds(1.0, 10.0, 1.0),
         );
-        let _acc = use_accordion_parts(
+        let acc_parts = use_accordion_parts(
             AccordionPartsConfig::from_signal("faq", "FAQ", acc).multiple(true),
         );
         let tree = use_tree_parts(TreePartsConfig::from_signals(
@@ -2852,10 +2852,18 @@ fn desktop_parts_slider_number_field_accordion_tree_and_command_palette_parity()
             ],
             move |cmd| invoked_cb.lock().unwrap().push(cmd.to_string()),
         ));
+        let root = view()
+            .child(slider.bind_thumb(view()))
+            .child(num.bind_input(view()))
+            .child(acc_parts.bind_root(
+                view().child(acc_parts.bind_panel(view(), "FAQ Panel")),
+                "FAQ",
+            ))
+            .child(tree.bind_root(view().child(tree.bind_item(view(), "src", "src")), "Files"));
         *tree_slot_w.lock().unwrap() = Some(tree);
         *pal_slot_w.lock().unwrap() = Some(palette);
 
-        slider.bind_thumb(view())
+        root
     });
 
     let tree_parts = tree_slot.lock().unwrap().clone().expect("tree mounted");
