@@ -458,6 +458,7 @@ pub fn assert_ipc_socket_contract(
         registry.clone(),
         AgentIpcOptions {
             socket_path: Some(sock_path.clone()),
+            exposure: crate::ipc::IpcExposurePolicy::Always,
             two_phase_confirm: true,
             allow_decision: Some(Arc::new(|req| {
                 if req.confirm.is_some() {

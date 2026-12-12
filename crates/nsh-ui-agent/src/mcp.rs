@@ -118,7 +118,11 @@ pub fn mcp_tool_definitions() -> Value {
                                 },
                                 "confirmToken": {
                                     "type": "string",
-                                    "description": "Signed two-phase confirmation token returned from an earlier `confirmation-required` result."
+                                    "description": "Single-use HMAC-SHA256 two-phase confirmation token returned from an earlier `confirmation-required` result."
+                                },
+                                "approvalId": {
+                                    "type": "string",
+                                    "description": "Opaque host approval request id returned from an earlier `pending-approval` result; executes only after the host explicitly approves it out-of-band."
                                 }
                             },
                             "additionalProperties": false
