@@ -14,7 +14,7 @@ use std::time::Duration;
 use nsh_core::prelude::{cleanup, spawn};
 use nsh_ui_agent::ipc::{
     ActParams, AllowPolicy, IpcRequest, IpcResponse, IpcServer, default_socket_path,
-    dispatch_request, validate_ipc_act_params,
+    dispatch_request, fit_act_result_to_ipc_frame_for_id, validate_ipc_act_params,
 };
 use nsh_ui_agent::{ActOptions, AgentActionRequest, AgentRegistry, AllowDecision};
 
@@ -118,13 +118,16 @@ pub fn dispatch_ipc_request(
                 }
                 let decider_ref =
                     decision.as_ref() as &dyn Fn(&AgentActionRequest) -> AllowDecision;
-                let act_res = registry.act_batch(
-                    &params.steps,
-                    ActOptions {
-                        allow_decision: Some(decider_ref),
-                        continue_on_error: params.continue_on_error,
-                        ..Default::default()
-                    },
+                let act_res = fit_act_result_to_ipc_frame_for_id(
+                    &req.id,
+                    registry.act_batch(
+                        &params.steps,
+                        ActOptions {
+                            allow_decision: Some(decider_ref),
+                            continue_on_error: params.continue_on_error,
+                            ..Default::default()
+                        },
+                    ),
                 );
                 match serde_json::to_value(act_res) {
                     Ok(val) => IpcResponse::ok(req.id.clone(), val),

@@ -113,6 +113,7 @@ export {
   type AgentStep,
   type AgentStepResult,
   type ApprovalStatus,
+  type ClosedProbeHook,
   type ConfirmRequestHook,
   type ExternalAgentTarget,
   type HostApprovalHook,

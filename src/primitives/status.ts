@@ -19,6 +19,8 @@ export interface StatusOptions {
   busy?: boolean;
   liveRegion?: StatusLiveRegion;
   disabled?: boolean;
+  pending?: boolean;
+  error?: string;
   accessibilityLabel?: string;
   accessibilityDescription?: string;
   controller?: StatusController;
@@ -53,6 +55,8 @@ export const status = definePrimitive({
     busy: "boolean",
     liveRegion: "string",
     disabled: "boolean",
+    pending: "boolean",
+    error: "string",
     accessibilityLabel: "string",
     accessibilityDescription: "string",
     controller: "value",

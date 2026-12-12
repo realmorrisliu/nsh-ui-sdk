@@ -1304,3 +1304,150 @@ fn multi_listener_on_settle_runs_reentrantly_on_reveal_and_cleans_up_on_drop() {
     g1.unsubscribe();
     drop(child_guard);
 }
+
+#[test]
+fn act_batch_captures_cascading_changes_redacts_secrets_and_filters_hidden() {
+    let registry = AgentRegistry::new();
+    let env = Arc::new(Mutex::new("staging".to_string()));
+    let pending = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let err_msg = Arc::new(Mutex::new(Some("check pending".to_string())));
+
+    let e_r = Arc::clone(&env);
+    let e_w = Arc::clone(&env);
+    let p_r = Arc::clone(&pending);
+    let p_w = Arc::clone(&pending);
+    let err_r = Arc::clone(&err_msg);
+    let err_w = Arc::clone(&err_msg);
+    let reg_for_act = registry.clone();
+    let _g_env = registry.register(
+        ComponentDescriptor::new("select")
+            .id("env")
+            .label("Environment")
+            .pending_fn(move || p_r.load(std::sync::atomic::Ordering::SeqCst))
+            .error_fn(move || err_r.lock().unwrap().clone())
+            .auto_observe(true)
+            .state_fn(move || map_of(&[("value", json!(e_r.lock().unwrap().clone()))]))
+            .action("setValue", move |args| {
+                *e_w.lock().unwrap() = args[0].as_str().unwrap().to_string();
+                p_w.store(false, std::sync::atomic::Ordering::SeqCst);
+                *err_w.lock().unwrap() = None;
+                reg_for_act.emit_change(
+                    "secret-key",
+                    "value",
+                    json!("new-secret"),
+                    json!("old-secret"),
+                    "cascade",
+                    ChangeSource::Agent,
+                );
+                reg_for_act.emit_change(
+                    "hidden-flag",
+                    "checked",
+                    json!(true),
+                    json!(false),
+                    "cascade",
+                    ChangeSource::Agent,
+                );
+                ActionOutcome::Ok
+            }),
+    );
+
+    let _g_sec = registry.register(
+        ComponentDescriptor::new("input")
+            .id("secret-key")
+            .label("API Key")
+            .secret(true)
+            .state(map_of(&[("value", json!("old-secret"))])),
+    );
+    let _g_hid = registry.register(
+        ComponentDescriptor::new("switch")
+            .id("hidden-flag")
+            .label("Hidden")
+            .hidden(true)
+            .state(map_of(&[("checked", json!(false))])),
+    );
+
+    let batch = registry.act_batch(
+        &[
+            AgentStep::new("env", "setValue").with_arg("production"),
+            AgentStep::new("env", "expect").with_arg(json!({ "pending": false, "error": null })),
+        ],
+        ActOptions::default(),
+    );
+    assert!(batch.ok);
+    assert!(batch.changes.iter().any(|c| c.id == "env"
+        && c.key == "pending"
+        && c.previous == json!(true)
+        && c.value == json!(false)));
+    assert!(batch.changes.iter().any(|c| {
+        c.id == "env"
+            && c.key == "error"
+            && c.previous == json!("check pending")
+            && c.value == Value::Null
+    }));
+    let sec_ev = batch
+        .changes
+        .iter()
+        .find(|c| c.id == "secret-key")
+        .expect("secret change recorded redacted");
+    assert_eq!(sec_ev.value, json!(nsh_ui_agent::REDACTED));
+    assert_eq!(sec_ev.previous, json!(nsh_ui_agent::REDACTED));
+    assert!(!batch.changes.iter().any(|c| c.id == "hidden-flag"));
+}
+
+#[test]
+fn query_closed_invokes_readonly_probe_hook_without_mutating_live_revealers() {
+    let registry = AgentRegistry::new();
+    let mutations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let m_w = Arc::clone(&mutations);
+    let _tabs = registry.register(
+        ComponentDescriptor::new("tabs")
+            .id("main.tabs")
+            .label("Main Tabs")
+            .reveals(true)
+            .state(map_of(&[("value", json!("home"))]))
+            .action("setValue", move |_| {
+                m_w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ActionOutcome::Ok
+            }),
+    );
+
+    let declared: Arc<Mutex<Option<nsh_ui_agent::RegistrationGuard>>> = Arc::new(Mutex::new(None));
+    let d_hook = Arc::clone(&declared);
+    let reg_hook = registry.clone();
+    registry.set_closed_probe_hook(move || {
+        let mut slot = d_hook.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(
+                reg_hook.declare_off_page(
+                    nsh_ui_agent::OffPageDescriptor::new("button")
+                        .id("audit.export")
+                        .label("Export Audit")
+                        .actions(["press"])
+                        .scope(AgentScopeMeta {
+                            reveal: Some(AgentRevealBinding::new("main.tabs", json!("audit"))),
+                            ..Default::default()
+                        }),
+                ),
+            );
+        }
+    });
+
+    assert_eq!(
+        registry
+            .query(&AgentQueryOptions {
+                text: Some("Export Audit".to_string()),
+                ..Default::default()
+            })
+            .components
+            .len(),
+        0
+    );
+    let probed = registry.query(&AgentQueryOptions {
+        text: Some("Export Audit".to_string()),
+        closed: Some(true),
+        ..Default::default()
+    });
+    assert_eq!(probed.components.len(), 1);
+    assert_eq!(probed.components[0].off_page, Some(true));
+    assert_eq!(mutations.load(std::sync::atomic::Ordering::SeqCst), 0);
+}

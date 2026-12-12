@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,11 @@ use crate::wire::{ActResult, SnapshotResult};
 
 thread_local! {
     static ACTIVE_SOURCE: Cell<Option<ChangeSource>> = const { Cell::new(None) };
+    // Thread-local nesting depth while delivering events to `observe()` subscribers
+    // so observer-triggered writes are never captured into `ActResult.changes`.
+    static DELIVERING_TO_OBSERVERS: Cell<usize> = const { Cell::new(0) };
+    // Per-thread active batch change collector keyed by registry instance_id.
+    static ACTIVE_BATCH_CHANGES: RefCell<Option<(u64, Vec<ObservedChange>)>> = const { RefCell::new(None) };
 }
 
 struct SourceResetGuard(Option<ChangeSource>);
@@ -94,6 +99,7 @@ pub type BoolFn = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type VersionFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub type ObserveListener = Arc<dyn Fn(&ObservedChange) + Send + Sync>;
 pub type SettleHook = Arc<dyn Fn() + Send + Sync>;
+pub type ClosedProbeHook = Arc<dyn Fn() + Send + Sync>;
 pub type ConfirmRequestHook = Arc<dyn Fn(&AgentActionRequest, &str) + Send + Sync>;
 
 /// Lifecycle state of an out-of-band host human approval request.
@@ -206,6 +212,8 @@ pub struct ComponentDescriptor {
     pub text: Option<TextFn>,
     pub disabled: Option<BoolFn>,
     pub hidden: Option<BoolFn>,
+    pub pending: Option<BoolFn>,
+    pub error: Option<LabelFn>,
     pub secret: bool,
     pub closed: bool,
     pub reveals: bool,
@@ -230,6 +238,8 @@ impl ComponentDescriptor {
             text: None,
             disabled: None,
             hidden: None,
+            pending: None,
+            error: None,
             secret: false,
             closed: false,
             reveals: false,
@@ -341,6 +351,32 @@ impl ComponentDescriptor {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = Some(Arc::new(move || disabled));
+        self
+    }
+
+    pub fn pending(mut self, pending: bool) -> Self {
+        self.pending = Some(Arc::new(move || pending));
+        self
+    }
+
+    pub fn pending_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.pending = Some(Arc::new(f));
+        self
+    }
+
+    pub fn error(mut self, error: Option<String>) -> Self {
+        self.error = Some(Arc::new(move || error.clone()));
+        self
+    }
+
+    pub fn error_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        self.error = Some(Arc::new(f));
         self
     }
 
@@ -625,6 +661,8 @@ struct LiveEntry {
     text: Option<TextFn>,
     disabled: Option<BoolFn>,
     hidden: Option<BoolFn>,
+    pending: Option<BoolFn>,
+    error: Option<LabelFn>,
     secret: bool,
     closed: bool,
     reveals: bool,
@@ -687,6 +725,7 @@ struct RegistryInner {
     last_change_by_id: HashMap<String, u64>,
     settle_hook: Option<SettleHook>,
     settle_listeners: Vec<(u64, SettleHook)>,
+    closed_probe_hook: Option<ClosedProbeHook>,
     two_phase_confirm: bool,
     confirm_token_ttl: Duration,
     confirm_request_hook: Option<ConfirmRequestHook>,
@@ -717,6 +756,7 @@ impl RegistryInner {
             last_change_by_id: HashMap::new(),
             settle_hook: None,
             settle_listeners: Vec::new(),
+            closed_probe_hook: None,
             two_phase_confirm: false,
             confirm_token_ttl: DEFAULT_CONFIRM_TOKEN_TTL,
             confirm_request_hook: None,
@@ -857,6 +897,11 @@ impl RegistrationGuard {
     /// Returns the component's internal instance `id`.
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Returns the monotonic registration token uniquely identifying this mount instance.
+    pub fn registration_token(&self) -> u64 {
+        self.token
     }
 
     /// Emits a state transition event for this component.
@@ -1109,6 +1154,8 @@ impl AgentRegistry {
             text: descriptor.text,
             disabled: descriptor.disabled,
             hidden: descriptor.hidden,
+            pending: descriptor.pending,
+            error: descriptor.error,
             secret: descriptor.secret,
             closed: descriptor.closed,
             reveals: descriptor.reveals,
@@ -1430,11 +1477,55 @@ impl AgentRegistry {
         reason: impl Into<String>,
         source: ChangeSource,
     ) {
+        self.emit_change_internal(id, None, key, value, previous, reason, source, false);
+    }
+
+    /// Returns `true` if `id` is still live with the exact `token` from its registration.
+    pub fn is_registration_live(&self, id: &str, token: u64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .entries_by_id
+            .get(id)
+            .is_some_and(|entry| entry.token == token)
+    }
+
+    /// Emits a state transition event ONLY if `id` is still live with the exact registration `token`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_change_for_registration(
+        &self,
+        id: &str,
+        token: u64,
+        key: impl Into<String>,
+        value: Value,
+        previous: Value,
+        reason: impl Into<String>,
+        source: ChangeSource,
+    ) {
+        self.emit_change_internal(id, Some(token), key, value, previous, reason, source, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_change_internal(
+        &self,
+        id: &str,
+        expected_token: Option<u64>,
+        key: impl Into<String>,
+        value: Value,
+        previous: Value,
+        reason: impl Into<String>,
+        source: ChangeSource,
+        force_secret: bool,
+    ) {
         let (entry, subs) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = inner.entries_by_id.get(id).cloned() else {
                 return;
             };
+            if let Some(tok) = expected_token
+                && entry.token != tok
+            {
+                return;
+            }
             inner.change_seq += 1;
             let seq = inner.change_seq;
             inner.last_change_by_id.insert(id.to_string(), seq);
@@ -1446,7 +1537,7 @@ impl AgentRegistry {
         }
 
         let raw_state = read_raw_state(&entry);
-        let secret = is_secret(&entry, &raw_state);
+        let secret = force_secret || is_secret(&entry, &raw_state);
         let change = ObservedChange {
             r#ref: entry.r#ref.clone(),
             component: entry.component.clone(),
@@ -1460,11 +1551,33 @@ impl AgentRegistry {
             source,
         };
 
-        for sub in subs {
-            if matches_observe_options(&change, &sub.options) {
-                (sub.listener)(&change);
+        let from_observer = DELIVERING_TO_OBSERVERS.with(|c| c.get() > 0);
+        if !from_observer {
+            let reg_id = self.instance_id();
+            ACTIVE_BATCH_CHANGES.with(|slot| {
+                if let Some((col_reg_id, list)) = slot.borrow_mut().as_mut()
+                    && *col_reg_id == reg_id
+                {
+                    list.push(change.clone());
+                }
+            });
+        }
+
+        struct ObserverDepthGuard;
+        impl Drop for ObserverDepthGuard {
+            fn drop(&mut self) {
+                DELIVERING_TO_OBSERVERS.with(|c| c.set(c.get().saturating_sub(1)));
             }
         }
+        DELIVERING_TO_OBSERVERS.with(|c| c.set(c.get() + 1));
+        let _obs_guard = ObserverDepthGuard;
+        with_source(ChangeSource::Programmatic, || {
+            for sub in subs {
+                if matches_observe_options(&change, &sub.options) {
+                    (sub.listener)(&change);
+                }
+            }
+        });
     }
 
     /// Records a commit event on component `id` for settle verification.
@@ -1546,6 +1659,31 @@ impl AgentRegistry {
     pub fn clear_host_approval_hook(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.host_approval_hook = None;
+    }
+
+    /// Registers a strictly read-only probe hook invoked when [`Self::query`] is called
+    /// with `closed: Some(true)` so host apps can lazily call `declare_off_page(...)` for
+    /// cold-start closed panels/tabs without mutating any live UI state.
+    pub fn set_closed_probe_hook<F>(&self, hook: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        // Drop any replaced hook AFTER releasing `self.inner` so a hook owning
+        // `RegistrationGuard`s cannot deadlock on `remove_declared_off_page`.
+        let old = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.closed_probe_hook.replace(Arc::new(hook))
+        };
+        drop(old);
+    }
+
+    /// Clears any previously installed closed-probe hook.
+    pub fn clear_closed_probe_hook(&self) {
+        let old = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.closed_probe_hook.take()
+        };
+        drop(old);
     }
 
     /// Approves a pending out-of-band host approval request in-process so the next
@@ -1716,6 +1854,15 @@ impl AgentRegistry {
 
     /// Queries registered components or performs uncapped item search when `options.within` is set.
     pub fn query(&self, options: &AgentQueryOptions) -> AgentQueryResult {
+        if options.closed == Some(true) {
+            let hook = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.closed_probe_hook.clone()
+            };
+            if let Some(probe) = hook {
+                probe();
+            }
+        }
         if let Some(within) = options.within.as_deref().filter(|s| !s.is_empty()) {
             let include_off_page = options.include_off_page_or_default();
             let (live_entries, off_page_entries) = {
@@ -1858,26 +2005,153 @@ impl AgentRegistry {
     }
 
     /// Executes semantic action steps sequentially and returns the full [`ActResult`]
-    /// summary (`ok`, `stopped_at`, `appeared`, and `results`).
+    /// summary (`ok`, `stopped_at`, `appeared`, `changes`, and `results`).
     pub fn act_batch(&self, steps: &[AgentStep], options: ActOptions<'_>) -> ActResult {
         let initial_refs: HashSet<String> = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.live_order.iter().cloned().collect()
         };
 
+        struct BatchChangesGuard {
+            prev: Option<(u64, Vec<ObservedChange>)>,
+            prev_obs_depth: usize,
+            finished: bool,
+        }
+        impl BatchChangesGuard {
+            fn enter(reg_id: u64) -> Self {
+                let prev_obs_depth = DELIVERING_TO_OBSERVERS.with(|c| c.replace(0));
+                let prev = ACTIVE_BATCH_CHANGES
+                    .with(|slot| slot.borrow_mut().replace((reg_id, Vec::new())));
+                Self {
+                    prev,
+                    prev_obs_depth,
+                    finished: false,
+                }
+            }
+            fn finish(mut self) -> Vec<ObservedChange> {
+                self.finished = true;
+                let taken = ACTIVE_BATCH_CHANGES
+                    .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), self.prev.take()));
+                DELIVERING_TO_OBSERVERS.with(|c| c.set(self.prev_obs_depth));
+                taken.map(|(_, ch)| ch).unwrap_or_default()
+            }
+        }
+        impl Drop for BatchChangesGuard {
+            fn drop(&mut self) {
+                if self.finished {
+                    return;
+                }
+                let prev = self.prev.take();
+                ACTIVE_BATCH_CHANGES.with(|slot| {
+                    *slot.borrow_mut() = prev;
+                });
+                DELIVERING_TO_OBSERVERS.with(|c| c.set(self.prev_obs_depth));
+            }
+        }
+
+        type VisibleRawMap = HashMap<String, (Arc<LiveEntry>, BTreeMap<String, Value>, bool)>;
+        let snapshot_visible_raw = || -> VisibleRawMap {
+            let entries = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.snapshot_live_entries()
+            };
+            let mut out = HashMap::with_capacity(entries.len());
+            for e in entries {
+                if is_hidden(&e) {
+                    continue;
+                }
+                let raw = read_raw_state(&e);
+                let sec = is_secret(&e, &raw);
+                out.insert(e.r#ref.clone(), (e, raw, sec));
+            }
+            out
+        };
+
+        let collector = BatchChangesGuard::enter(self.instance_id());
         let mut results = Vec::with_capacity(steps.len());
         let mut stopped_at = None;
 
         for (idx, step) in steps.iter().enumerate() {
+            let before_visible = snapshot_visible_raw();
+            let step_change_start = ACTIVE_BATCH_CHANGES.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .map(|(_, list)| list.len())
+                    .unwrap_or(0)
+            });
             let result = self.execute_step(step, &options);
             let failed = !result.ok;
             results.push(result);
+
+            // Synthesize redacted deltas for any visible sibling control whose state changed
+            // silently during this step without emitting an explicit observe event.
+            let after_visible = snapshot_visible_raw();
+            let normalize = |k: &str, v: Option<&Value>| -> Value {
+                match k {
+                    "pending" | "disabled" => Value::Bool(v == Some(&Value::Bool(true))),
+                    "error" => match v.and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        Some(msg) => Value::String(msg.to_string()),
+                        None => Value::Null,
+                    },
+                    _ => v.cloned().unwrap_or(Value::Null),
+                }
+            };
+            let reg_id = self.instance_id();
+            ACTIVE_BATCH_CHANGES.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let Some((col_reg_id, list)) = guard.as_mut() else {
+                    return;
+                };
+                if *col_reg_id != reg_id {
+                    return;
+                }
+                for (ref_id, (entry, after_raw, after_sec)) in &after_visible {
+                    let Some((_, before_raw, before_sec)) = before_visible.get(ref_id) else {
+                        continue;
+                    };
+                    let secret_event = *before_sec || *after_sec;
+                    let mut keys: Vec<&String> =
+                        before_raw.keys().chain(after_raw.keys()).collect();
+                    keys.sort();
+                    keys.dedup();
+                    for key in keys {
+                        if is_reserved_component_field(key) {
+                            continue;
+                        }
+                        if list[step_change_start..]
+                            .iter()
+                            .any(|ev| ev.r#ref == *ref_id && ev.key == *key)
+                        {
+                            continue;
+                        }
+                        let prev = normalize(key, before_raw.get(key));
+                        let next = normalize(key, after_raw.get(key));
+                        if prev == next {
+                            continue;
+                        }
+                        list.push(ObservedChange {
+                            r#ref: entry.r#ref.clone(),
+                            component: entry.component.clone(),
+                            id: entry.id.clone(),
+                            label: read_label(entry),
+                            section: non_empty_opt(entry.scope.section.as_deref()),
+                            key: key.clone(),
+                            value: redact_value(next, secret_event),
+                            previous: redact_value(prev, secret_event),
+                            reason: "agent-action".to_string(),
+                            source: ChangeSource::Agent,
+                        });
+                    }
+                }
+            });
+
             if failed && !options.continue_on_error {
                 stopped_at = Some(idx);
                 break;
             }
         }
 
+        let changes = collector.finish();
         let appeared: Vec<String> = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner
@@ -1893,6 +2167,8 @@ impl AgentRegistry {
             ok,
             stopped_at,
             appeared,
+            changes,
+            changes_truncated: None,
             results,
         }
     }
@@ -2784,7 +3060,7 @@ impl AgentRegistry {
         before_state: &BTreeMap<String, Value>,
         before_change: u64,
     ) {
-        if !entry.auto_observe {
+        if !entry.auto_observe || is_hidden(entry) {
             return;
         }
         let after_change = {
@@ -2795,6 +3071,7 @@ impl AgentRegistry {
             return;
         }
         let after_state = read_raw_state(entry);
+        let secret_event = is_secret(entry, before_state) || is_secret(entry, &after_state);
         let mut keys: Vec<String> = before_state
             .keys()
             .chain(after_state.keys())
@@ -2802,17 +3079,29 @@ impl AgentRegistry {
             .collect();
         keys.sort();
         keys.dedup();
+        let normalize = |k: &str, v: Option<&Value>| -> Value {
+            match k {
+                "pending" | "disabled" => Value::Bool(v == Some(&Value::Bool(true))),
+                "error" => match v.and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    Some(msg) => Value::String(msg.to_string()),
+                    None => Value::Null,
+                },
+                _ => v.cloned().unwrap_or(Value::Null),
+            }
+        };
         for key in keys {
-            let prev = before_state.get(&key).cloned().unwrap_or(Value::Null);
-            let next = after_state.get(&key).cloned().unwrap_or(Value::Null);
+            let prev = normalize(&key, before_state.get(&key));
+            let next = normalize(&key, after_state.get(&key));
             if prev != next {
-                self.emit_change(
+                self.emit_change_internal(
                     &entry.id,
+                    Some(entry.token),
                     key,
                     next,
                     prev,
                     "agent-action",
                     ChangeSource::Agent,
+                    secret_event,
                 );
             }
         }
@@ -2861,7 +3150,18 @@ fn read_label(entry: &LiveEntry) -> Option<String> {
 }
 
 fn read_raw_state(entry: &LiveEntry) -> BTreeMap<String, Value> {
-    (entry.state)()
+    let mut map = (entry.state)();
+    if let Some(pf) = &entry.pending {
+        map.insert("pending".to_string(), Value::Bool(pf()));
+    }
+    if let Some(ef) = &entry.error {
+        let val = ef()
+            .filter(|s| !s.is_empty())
+            .map(Value::String)
+            .unwrap_or(Value::Null);
+        map.insert("error".to_string(), val);
+    }
+    map
 }
 
 fn read_items(entry: &LiveEntry) -> Option<Vec<AgentItem>> {
@@ -2950,6 +3250,21 @@ fn serialize_entry(entry: &LiveEntry) -> AgentComponent {
         if is_reserved_component_field(&k) {
             continue;
         }
+        if k == "pending" {
+            if v == Value::Bool(true) {
+                state_out.insert(k, Value::Bool(true));
+            }
+            continue;
+        }
+        if k == "error" {
+            if let Some(msg) = v.as_str().filter(|s| !s.is_empty()) {
+                state_out.insert(k, Value::String(msg.to_string()));
+            }
+            continue;
+        }
+        if k == "disabled" {
+            continue;
+        }
         let val = if is_redacted_field(&k) {
             redact_value(v, secret)
         } else {
@@ -2958,7 +3273,7 @@ fn serialize_entry(entry: &LiveEntry) -> AgentComponent {
         state_out.insert(k, val);
     }
 
-    if disabled && !state_out.contains_key("disabled") {
+    if disabled {
         state_out.insert("disabled".to_string(), Value::Bool(true));
     }
 
@@ -3042,6 +3357,10 @@ fn evaluate_expect_step(step: &AgentStep, target_comp: Option<&AgentComponent>) 
             "visible" => Value::Bool(comp.off_page != Some(true)),
             "disabled" => obj
                 .and_then(|m| m.get("disabled"))
+                .cloned()
+                .unwrap_or(Value::Bool(false)),
+            "pending" => obj
+                .and_then(|m| m.get("pending"))
                 .cloned()
                 .unwrap_or(Value::Bool(false)),
             "offPage" => Value::Bool(comp.off_page == Some(true)),

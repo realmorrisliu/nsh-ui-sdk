@@ -33,6 +33,8 @@ export interface SearchFieldOptions {
   placeholder?: string;
   disabled?: boolean;
   readonly?: boolean;
+  pending?: boolean;
+  error?: string;
   accessibilityLabel?: string;
   controller?: SearchFieldController;
 }
@@ -59,6 +61,8 @@ export const searchField = definePrimitive({
     placeholder: "string",
     disabled: "boolean",
     readonly: "boolean",
+    pending: "boolean",
+    error: "string",
     controller: "value",
   },
   state: (options: SearchFieldOptions): SearchFieldState => ({

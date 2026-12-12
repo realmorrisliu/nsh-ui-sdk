@@ -2894,3 +2894,59 @@ fn ipc_host_approval_policy_blocks_remote_self_approval_until_host_approves() {
     let _ = std::fs::remove_file(&sock);
     assert_eq!(presses.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn parts_expose_pending_and_error_state_keys_for_snapshot_and_expect() {
+    use nsh_core::prelude::signal;
+    use nsh_ui_nsh::{StatusPartsConfig, use_status_parts};
+
+    nsh_ui_nsh::AgentTestHarness::with_setup(
+        |registry| {
+            let is_pending = signal(true);
+            let err_text = signal(Some("rate limited".to_string()));
+            let observed = Arc::new(Mutex::new(Vec::<(String, Value, Value)>::new()));
+            let obs_w = Arc::clone(&observed);
+            let obs_guard = registry.observe(
+                move |ev| {
+                    if ev.key == "pending" || ev.key == "error" {
+                        obs_w.lock().unwrap().push((
+                            ev.key.clone(),
+                            ev.previous.clone(),
+                            ev.value.clone(),
+                        ));
+                    }
+                },
+                nsh_ui_agent::ObserveOptions::default(),
+            );
+            let _s = use_status_parts(
+                StatusPartsConfig::new("job.status", "Deploy Status", BTreeMap::new)
+                    .pending_fn(move || is_pending.get())
+                    .error_fn(move || err_text.get()),
+            );
+            (is_pending, err_text, observed, obs_guard)
+        },
+        |registry, (is_pending, err_text, observed, _obs_guard)| {
+            let snap1 = registry.snapshot(&nsh_ui_agent::AgentSnapshotOptions::default());
+            let comp1 = snap1
+                .iter()
+                .find(|c| c.label.as_deref() == Some("Deploy Status"))
+                .expect("status mounted");
+            assert_eq!(comp1.state.get("pending"), Some(&json!(true)));
+            assert_eq!(comp1.state.get("error"), Some(&json!("rate limited")));
+
+            // Clearing signals emits reactive `pending` / `error` transitions and omits falsy keys.
+            is_pending.set(false);
+            err_text.set(None);
+
+            let check = registry.act(
+                &[nsh_ui_nsh::AgentStep::new("job.status", "expect")
+                    .with_arg(json!({ "pending": false, "error": null }))],
+                None,
+            );
+            assert!(check[0].ok, "expect failed: {:?}", check[0]);
+            let events = observed.lock().unwrap();
+            assert!(events.contains(&("pending".to_string(), json!(true), json!(false))));
+            assert!(events.contains(&("error".to_string(), json!("rate limited"), Value::Null)));
+        },
+    );
+}

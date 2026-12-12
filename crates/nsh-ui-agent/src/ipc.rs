@@ -161,6 +161,24 @@ pub fn default_socket_path() -> PathBuf {
 /// within the 1 MiB NDJSON frame limit.
 pub const MAX_IPC_ACT_STEPS: usize = 512;
 
+/// Ensures an `act` batch response fits within `MAX_LINE_BYTES` (1 MiB) by dropping
+/// incremental `changes` and setting `changes_truncated = Some(true)` if needed.
+pub fn fit_act_result_to_ipc_frame_for_id(
+    req_id: &IpcId,
+    mut act_result: crate::wire::ActResult,
+) -> crate::wire::ActResult {
+    let fits = |res: &crate::wire::ActResult| -> bool {
+        serde_json::to_value(res)
+            .and_then(|val| serde_json::to_vec(&IpcResponse::ok(req_id.clone(), val)))
+            .is_ok_and(|bytes| bytes.len() < MAX_LINE_BYTES)
+    };
+    if !act_result.changes.is_empty() && !fits(&act_result) {
+        act_result.changes.clear();
+        act_result.changes_truncated = Some(true);
+    }
+    act_result
+}
+
 /// Validates an IPC `act` request BEFORE executing any step so oversized batches are
 /// rejected upfront rather than partially mutated.
 pub fn validate_ipc_act_params(_req_id: &IpcId, params: &ActParams) -> Result<(), String> {
@@ -234,13 +252,16 @@ pub fn dispatch_request(
             if let Err(msg) = validate_ipc_act_params(&req.id, &params) {
                 return IpcResponse::err(req.id.clone(), "invalid-request", msg);
             }
-            let act_result = registry.act_batch(
-                &params.steps,
-                ActOptions {
-                    allow,
-                    continue_on_error: params.continue_on_error,
-                    ..Default::default()
-                },
+            let act_result = fit_act_result_to_ipc_frame_for_id(
+                &req.id,
+                registry.act_batch(
+                    &params.steps,
+                    ActOptions {
+                        allow,
+                        continue_on_error: params.continue_on_error,
+                        ..Default::default()
+                    },
+                ),
             );
             match serde_json::to_value(act_result) {
                 Ok(val) => IpcResponse::ok(req.id.clone(), val),

@@ -63,6 +63,8 @@ export function WithAgent(props: WithAgentProps): JSX.Element {
     hidden: props.hidden,
     confirm: props.confirm,
     disabled: props.disabled,
+    pending: props.pending,
+    error: props.error,
     revealBy: props.revealBy,
     revealValue: props.revealValue,
     revealAction: props.revealAction,

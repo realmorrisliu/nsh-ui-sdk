@@ -1,6 +1,7 @@
 import type { ViewRef } from "nsh";
 import { connectController } from "./controller";
-import { createStore } from "./store";
+import { createChangeDetails, resolveSource } from "./details";
+import { createStore, sameValue } from "./store";
 import type {
   AnySlot,
   BaseSlotProps,
@@ -16,7 +17,7 @@ import type {
   SlotFactory,
   SlotProps,
 } from "./types";
-import { watchWhileKept } from "./watchers";
+import { watchers, watchWhileKept } from "./watchers";
 
 const DEFAULT_CONTROLLED = ["open", "value", "checked"];
 
@@ -225,6 +226,8 @@ export function definePrimitive<
       const partLeases = new Map<string, number>();
       let sweepScheduled = false;
       const optionsListeners = new Set<(opts: Options) => void>();
+      const pendingSyncEvents: Array<() => void> = [];
+      let drainingSyncEvents = false;
       const destroyCallbacks = new Set<() => void>();
       const attachedFeatures = new Map<string, () => void>();
       const deferredFeatures: Feature<Options, State, Api, Slots>[] = [];
@@ -393,13 +396,95 @@ export function definePrimitive<
         features: featureNames,
         options: () => options,
         syncOptions(next) {
+          const prevOpts = options as Record<string, unknown>;
+          const prevStore = store.get() as Record<string, unknown>;
+          const currOpts = next as Record<string, unknown>;
+          const effectivePending = (
+            st: Record<string, unknown>,
+            opts: Record<string, unknown>
+          ): boolean => ("pending" in st ? st.pending : opts.pending) === true;
+          const effectiveError = (
+            st: Record<string, unknown>,
+            opts: Record<string, unknown>
+          ): string | null => {
+            const raw = "error" in st ? st.error : opts.error;
+            return typeof raw === "string" && raw.length > 0 ? raw : null;
+          };
+          const prevPending = effectivePending(prevStore, prevOpts);
+          const prevError = effectiveError(prevStore, prevOpts);
+
           options = next;
           const synced = definition.sync?.(next);
-          if (synced) {
-            store.set(synced);
+          const storeWillCommit =
+            Boolean(synced) &&
+            Object.keys(synced as Record<string, unknown>).some(
+              (k) =>
+                !sameValue(prevStore[k], (synced as Record<string, unknown>)[k])
+            );
+
+          // Compute effective `pending` / `error` from the exact state `store.set()`
+          // will commit (respecting its `sameValue` no-op check) and enqueue status +
+          // option notifications BEFORE calling `store.set(synced)` while holding the
+          // drain guard so reentrant `syncOptions()` calls drain strictly FIFO.
+          const nextStore = storeWillCommit
+            ? ({ ...prevStore, ...synced } as Record<string, unknown>)
+            : prevStore;
+          const syncSource = resolveSource("sync", "programmatic");
+          const nextPending = effectivePending(nextStore, currOpts);
+          if (prevPending !== nextPending) {
+            pendingSyncEvents.push(() => {
+              try {
+                watchers.change?.(
+                  id,
+                  "pending",
+                  nextPending,
+                  createChangeDetails("sync", syncSource),
+                  prevPending
+                );
+              } catch {
+                // Isolate throwing status observers so option/controller listeners still run.
+              }
+            });
           }
-          for (const listener of [...optionsListeners]) {
-            listener(next);
+          const nextError = effectiveError(nextStore, currOpts);
+          if (prevError !== nextError) {
+            pendingSyncEvents.push(() => {
+              try {
+                watchers.change?.(
+                  id,
+                  "error",
+                  nextError,
+                  createChangeDetails("sync", syncSource),
+                  prevError
+                );
+              } catch {
+                // Isolate throwing status observers so option/controller listeners still run.
+              }
+            });
+          }
+          pendingSyncEvents.push(() => {
+            for (const listener of [...optionsListeners]) {
+              listener(next);
+            }
+          });
+          if (!drainingSyncEvents) {
+            drainingSyncEvents = true;
+            try {
+              if (synced) {
+                store.set(synced);
+              }
+              while (pendingSyncEvents.length > 0) {
+                const emit = pendingSyncEvents.shift()!;
+                emit();
+              }
+            } finally {
+              // Discard any remaining queued notifications if a subscriber or options
+              // listener threw so stale events never replay during a later unrelated sync.
+              pendingSyncEvents.length = 0;
+              drainingSyncEvents = false;
+            }
+          } else if (synced) {
+            store.set(synced);
           }
         },
         part<S extends SlotKey>(
@@ -579,6 +664,7 @@ export function definePrimitive<
           attachedFeatures.clear();
           featureNames.clear();
           optionsListeners.clear();
+          pendingSyncEvents.length = 0;
           slotChangeListeners.clear();
           refChangeListeners.clear();
           slotExtensions.clear();
