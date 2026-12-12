@@ -810,7 +810,7 @@ fn two_phase_confirm_token_checks_tamper_expiry_mismatch_and_allow_decision() {
     assert_eq!(*presses.lock().unwrap(), 0);
 
     let r2 = registry.act_batch(
-        &[step.clone().with_confirm_token(token)],
+        &[step.clone().with_confirm_token(token.clone())],
         ActOptions {
             allow_decision: Some(&decider),
             ..Default::default()
@@ -829,13 +829,115 @@ fn two_phase_confirm_token_checks_tamper_expiry_mismatch_and_allow_decision() {
         args: vec![],
         confirm: Some("Delete vault permanently?".to_string()),
     };
-    let tok = mint_confirm_token_at(&req, 1000, Duration::from_secs(5), [1, 2]);
-    assert!(verify_confirm_token_at(&tok, &req, 1004, [1, 2]).is_ok());
+    let tok = mint_confirm_token_at(&req, 1000, Duration::from_secs(5), &[1, 2]);
+    assert!(verify_confirm_token_at(&tok, &req, 1004, &[1, 2]).is_ok());
     assert_eq!(
-        verify_confirm_token_at(&tok, &req, 1006, [1, 2]),
+        verify_confirm_token_at(&tok, &req, 1006, &[1, 2]),
         Err(ConfirmTokenError::Expired)
     );
     assert_eq!(DEFAULT_CONFIRM_TOKEN_TTL, Duration::from_secs(60));
+
+    // 5. Replaying an already-consumed ct2 token is rejected.
+    let replay_res = registry.act_batch(
+        &[step.with_confirm_token(token)],
+        ActOptions {
+            allow_decision: Some(&decider),
+            ..Default::default()
+        },
+    );
+    assert!(!replay_res.ok);
+    assert_eq!(
+        replay_res.results[0].error,
+        Some(AgentErrorCode::ConfirmationDenied)
+    );
+    assert_eq!(*presses.lock().unwrap(), 1);
+}
+
+#[test]
+fn host_out_of_band_approval_prevents_self_approval_and_is_single_use() {
+    let registry = AgentRegistry::new();
+    let presses = Arc::new(Mutex::new(0usize));
+    let pw = Arc::clone(&presses);
+    let _g = registry.register(
+        ComponentDescriptor::new("button")
+            .id("purge-btn")
+            .label("Purge Cache")
+            .confirm("Purge live cache?")
+            .action("press", move |_| {
+                *pw.lock().unwrap() += 1;
+                ActionOutcome::Ok
+            }),
+    );
+
+    let seen_approvals = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sa = Arc::clone(&seen_approvals);
+    registry.set_host_approval_hook(move |approval_id, _req| {
+        sa.lock().unwrap().push(approval_id.to_string());
+    });
+
+    let decider = |req: &nsh_ui_agent::AgentActionRequest| {
+        if req.confirm.is_some() {
+            nsh_ui_agent::AllowDecision::RequireHostApproval
+        } else {
+            nsh_ui_agent::AllowDecision::Allow
+        }
+    };
+
+    // 1. Initial call returns pending-approval + approvalId (NO confirmToken).
+    let r1 = registry.act_batch(
+        &[AgentStep::new("purge-btn", "press")],
+        ActOptions {
+            allow_decision: Some(&decider),
+            ..Default::default()
+        },
+    );
+    assert!(!r1.ok);
+    assert_eq!(r1.results[0].error, Some(AgentErrorCode::PendingApproval));
+    assert!(r1.results[0].confirm_token.is_none());
+    let apr_id = r1.results[0].approval_id.clone().expect("approvalId");
+    assert_eq!(
+        seen_approvals.lock().unwrap().as_slice(),
+        std::slice::from_ref(&apr_id)
+    );
+    assert_eq!(registry.pending_approvals().len(), 1);
+
+    // 2. Echoing approvalId before host approval stays pending-approval (no self-approval).
+    let r2 = registry.act_batch(
+        &[AgentStep::new("purge-btn", "press").with_approval_id(apr_id.clone())],
+        ActOptions {
+            allow_decision: Some(&decider),
+            ..Default::default()
+        },
+    );
+    assert!(!r2.ok);
+    assert_eq!(r2.results[0].error, Some(AgentErrorCode::PendingApproval));
+    assert_eq!(*presses.lock().unwrap(), 0);
+
+    // 3. Host approves out-of-band -> executes once, then replay is denied.
+    assert!(registry.approve_request(&apr_id));
+    let r3 = registry.act_batch(
+        &[AgentStep::new("purge-btn", "press").with_approval_id(apr_id.clone())],
+        ActOptions {
+            allow_decision: Some(&decider),
+            ..Default::default()
+        },
+    );
+    assert!(r3.ok);
+    assert_eq!(*presses.lock().unwrap(), 1);
+
+    let r4 = registry.act_batch(
+        &[AgentStep::new("purge-btn", "press").with_approval_id(apr_id)],
+        ActOptions {
+            allow_decision: Some(&decider),
+            ..Default::default()
+        },
+    );
+    assert!(!r4.ok);
+    assert_eq!(
+        r4.results[0].error,
+        Some(AgentErrorCode::ConfirmationDenied)
+    );
+    assert_eq!(*presses.lock().unwrap(), 1);
 }
 
 #[test]

@@ -171,7 +171,8 @@ When hidden:
 | `row` | `string` | No | Optional case-insensitive filter matched against `AgentComponent.row` to disambiguate repeated controls across rows. |
 | `action` | `string` | Yes | Canonical action name (e.g. `"setValue"`, `"setOpen"`, `"move"`), `"expect"` assertion, or supported synonym (`"open"`, `"close"`, `"show"`, `"hide"`, `"toggle"`, `"select"`). |
 | `args` | `unknown[]` | No | Positional arguments passed to the action. Defaults to `[]`. For `"expect"`, either `[expectedMap]` (e.g. `[{ "checked": true }]`) or `[key, expected]`. |
-| `confirmToken` | `string` | No | Short-lived, process-keyed 128-bit MAC token (`ct1.<expiry>.<mac>`) approving a specific `(ref, action, args, confirm)` invocation in stateless two-phase confirmation flows. |
+| `confirmToken` | `string` | No | Short-lived, single-use RFC 2104 HMAC-SHA256 token (`ct2.<expiry>.<nonce>.<hmac>`) approving a specific `(ref, action, args, confirm)` invocation in two-phase confirmation flows. |
+| `approvalId` | `string` | No | Opaque host approval request id (`apr_<hex>`) returned from an earlier `"pending-approval"` result; executes only after in-process host approval (`approve_request` / `approveRequest`). |
 
 #### Result (`AgentStepResult`)
 
@@ -193,7 +194,8 @@ When hidden:
 | `action` | `string` | Yes | The requested `step.action` echoed back for 1:1 correlation with input steps. |
 | `error` | `string` | When `ok: false` | Canonical error code (see §2.6) or thrown exception message string. Omitted when `ok: true`. |
 | `detail` | `string` | No | Human-readable context (e.g. ambiguity candidates list, `expect` mismatch details, confirmation prompt, or token rejection reason). Omitted when absent. |
-| `confirmToken` | `string` | When `error === "confirmation-required"` | Minted `ct1.<expiry>.<mac>` token bound to the resolved action and arguments for two-phase confirmation. |
+| `confirmToken` | `string` | When `error === "confirmation-required"` | Minted single-use `ct2.<expiry>.<nonce>.<hmac>` token bound to the resolved action and arguments for two-phase confirmation. |
+| `approvalId` | `string` | When `error === "pending-approval"` | Opaque approval request id (`apr_<hex>`) awaiting in-process host human approval; no executable token is returned. |
 | `state` | `object` | No | Redacted post-action state snapshot captured from the target component when `ok: true` and still mounted. Omitted on failure or unmount. |
 
 ---
@@ -264,7 +266,9 @@ Steps in `act(steps, options)` execute **sequentially** in array order and **fai
 2. **Disabled check:** If disabled → `"disabled"`.
 3. **Action & synonym resolution:** Native `actions` first, then §2.7 synonyms. Unmatched → `"unsupported-action"`.
 4. **Closed-option validation:** If `closed: true` and resolved action is `"setValue"` or `"select"`, verify `args[0]` matches a non-disabled `item.value` or case-insensitive `item.label`, resolving to canonical `item.value`. Mismatch → `"invalid-option:<arg>"`.
-5. **Authorization & two-phase `confirmToken`:** Evaluate `allowDecision` / `allow` policy and stateless `confirmToken` (`ct1.<expiry>.<mac>`). Mints `confirmToken` + returns `"confirmation-required"` when two-phase confirmation is requested without a token; verifies token expiry/HMAC/payload when supplied. Rejected → `"confirmation-denied"` or `"denied"`.
+5. **Authorization, single-use `confirmToken`, & Host Out-of-Band Approval:** Evaluate `allowDecision` / `allow` policy and single-use `confirmToken` (`ct2.<expiry>.<nonce>.<hmac>`, RFC 2104 HMAC-SHA256 with OS CSPRNG key and anti-replay nonces).
+   - **Threat model distinction:** Returning `confirmToken` to the caller provides **two-step intent confirmation** (preventing accidental one-shot execution and letting an MCP client intercept `"confirmation-required"` to prompt a human), NOT cryptographic isolation against a prompt-injected caller that can read tool output and echo the token.
+   - **Host Out-of-Band Approval (`approvalId` / `"pending-approval"`):** When policy returns `RequireHostApproval` / `"require-host-approval"`, the runtime stores a server-side pending approval (`apr_<hex>`) bound to `(ref, component, label, section, row, action, args, confirm)`, notifies the host via `set_host_approval_hook` / `onHostApprovalRequest`, and returns `"pending-approval"` with `approvalId` and **no** `confirmToken`. Only in-process host approval (`approve_request` / `approveRequest`) unlocks single-use execution; there is intentionally no IPC method to approve an `approvalId`.
 6. **Auto-expand `offPage` (if needed):** Follow §2.8. Re-check `disabled` on the live instance.
 7. **Invoke under `source = "agent"`:** Capture pre-action state snapshot, store version, and commit counter. Invoke resolved method. Return value `false` → `"canceled"`; thrown error → error message string.
 8. **Settle & verify:**

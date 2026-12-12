@@ -1268,7 +1268,7 @@ test("nsh-agent/0.3 fail-fast, expect, Section > Label + row + ambiguous, confir
   expect(rFirst[0].ok).toBe(false);
   expect(rFirst[0].error).toBe("confirmation-required");
   const tok = rFirst[0].confirmToken!;
-  expect(tok.startsWith("ct1.")).toBe(true);
+  expect(tok.startsWith("ct2.")).toBe(true);
   expect(seenHooks.length).toBe(1);
   expect(resetCalls).toBe(0);
 

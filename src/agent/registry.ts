@@ -6,9 +6,12 @@ import { watchEarlier, watchers } from "../kernel/watchers";
 import {
   type AgentActionRequest,
   type AllowCallback,
+  type ConfirmTokenError,
   DEFAULT_CONFIRM_TOKEN_TTL_MS,
   REDACTED,
   authorizeActionDecision,
+  canonicalJsonStringify,
+  generateApprovalId,
   mintConfirmToken,
   redactValue,
   resolveActionSynonym,
@@ -64,6 +67,7 @@ export interface AgentStep {
   action: string;
   args?: unknown[];
   confirmToken?: string;
+  approvalId?: string;
 }
 
 export interface AgentStepResult {
@@ -73,6 +77,7 @@ export interface AgentStepResult {
   error?: string;
   detail?: string;
   confirmToken?: string;
+  approvalId?: string;
   state?: Record<string, unknown>;
 }
 
@@ -1338,7 +1343,8 @@ async function settleTick(): Promise<void> {
 }
 
 async function expandRevealChain(
-  chain: readonly ResolvedRevealLink[]
+  chain: readonly ResolvedRevealLink[],
+  options: AgentActOptions
 ): Promise<boolean> {
   for (const link of chain) {
     const revealer = resolveRevealerLive(
@@ -1364,6 +1370,24 @@ async function expandRevealChain(
       return false;
     }
 
+    const revItems = readItems(revealer);
+    const revClosed = Boolean(
+      revealer.external?.closed ?? revealer.instance?.agent?.closed
+    );
+    const revArgs = [...resolved.args];
+    if (validateClosedItem(revClosed, revItems, resolved.action, revArgs)) {
+      return false;
+    }
+    if (
+      revClosed &&
+      (resolved.action === "setValue" || resolved.action === "select")
+    ) {
+      const canonical = resolveClosedItemValue(revItems, revArgs[0]);
+      if (canonical !== undefined) {
+        revArgs[0] = canonical;
+      }
+    }
+
     const stateKey =
       resolved.action === "setOpen"
         ? "open"
@@ -1373,21 +1397,87 @@ async function expandRevealChain(
     const alreadyRevealed =
       stateKey !== undefined &&
       stateKey in currentState &&
-      sameValue(currentState[stateKey], resolved.args[0]);
+      sameValue(currentState[stateKey], revArgs[0]);
 
     if (!alreadyRevealed) {
+      // Independently authorize every automatic revealer mutation so child credentials
+      // never bypass a confirm-gated or policy-restricted revealer.
+      const revReq: AgentActionRequest = {
+        ref: revealer.ref,
+        component: revealer.component,
+        label: readLabel(revealer),
+        section: revealer.scope.section,
+        action: resolved.action,
+        args: revArgs,
+        confirm: revealer.scope.confirm,
+      };
+      if (options.allow) {
+        const decision = await authorizeActionDecision(revReq, options.allow);
+        if (decision !== "allow") {
+          return false;
+        }
+        // Revalidate live revealer identity, confirm prompt, and closed options after
+        // awaiting async policy so drift during authorization cannot bypass guardrails.
+        if (
+          entriesById.get(revealer.id) !== revealer ||
+          isHidden(revealer) ||
+          isDisabled(revealer) ||
+          readLabel(revealer) !== revReq.label ||
+          revealer.scope.section !== revReq.section ||
+          revealer.scope.confirm !== revReq.confirm
+        ) {
+          return false;
+        }
+        const postState = readRawState(revealer);
+        const postResolved = resolveActionSynonym(
+          revealAction,
+          [link.value],
+          listActions(revealer),
+          postState
+        );
+        const postClosed = Boolean(
+          revealer.external?.closed ?? revealer.instance?.agent?.closed
+        );
+        const postItems = readItems(revealer);
+        if (
+          !postResolved ||
+          postResolved.action !== revReq.action ||
+          validateClosedItem(
+            postClosed,
+            postItems,
+            postResolved.action,
+            postResolved.args
+          )
+        ) {
+          return false;
+        }
+        const postArgs = [...postResolved.args];
+        if (
+          postClosed &&
+          (postResolved.action === "setValue" || postResolved.action === "select")
+        ) {
+          const canonical = resolveClosedItemValue(postItems, postArgs[0]);
+          if (canonical !== undefined) postArgs[0] = canonical;
+        }
+        if (!sameValue(postArgs, revReq.args)) {
+          return false;
+        }
+      } else if (revReq.confirm !== undefined) {
+        return false;
+      }
+
       let ok = true;
       withSource("agent", () => {
         try {
           if (revealer.external) {
             const fn = revealer.external.actions[resolved.action];
-            if (fn(...resolved.args) === false) ok = false;
+            if (fn(...revArgs) === false) ok = false;
           } else if (revealer.instance) {
             const api = revealer.instance.api as Record<
               string,
               (...a: any[]) => unknown
             >;
-            if (api[resolved.action](...resolved.args) === false) ok = false;
+            if (api[resolved.action](...revArgs) === false) ok = false;
           }
         } catch {
           ok = false;
@@ -1536,6 +1626,130 @@ export interface AgentQueryResult {
   items?: AgentItem[];
 }
 
+export type ApprovalStatus = "pending" | "approved" | "denied";
+
+export interface PendingApprovalInfo {
+  id: string;
+  request: AgentActionRequest;
+  row?: string;
+  expiresAtSecs: number;
+  status: ApprovalStatus;
+}
+
+export type HostApprovalHook = (
+  approvalId: string,
+  request: AgentActionRequest
+) => void;
+
+interface PendingApprovalRecord {
+  info: PendingApprovalInfo;
+  argsJson: string;
+  originalArgsJson: string;
+}
+
+const MAX_PENDING_HOST_APPROVALS = 64;
+const MAX_APPROVAL_ARGS_BYTES = 64 * 1024;
+const sharedHostApprovals = new Map<string, PendingApprovalRecord>();
+const sharedUsedConfirmNonces = new Map<string, number>();
+let lastMonotonicWallSecs = 0;
+
+function monotonicWallSecs(): number {
+  const now = Math.floor(Date.now() / 1000);
+  if (now > lastMonotonicWallSecs) {
+    lastMonotonicWallSecs = now;
+  }
+  return lastMonotonicWallSecs;
+}
+
+function pruneSharedExpiredApprovals(nowSecs: number) {
+  for (const [id, rec] of sharedHostApprovals.entries()) {
+    if (rec.info.expiresAtSecs < nowSecs) {
+      sharedHostApprovals.delete(id);
+    }
+  }
+}
+
+function pruneSharedExpiredNonces(nowSecs: number) {
+  for (const [nonce, expSecs] of sharedUsedConfirmNonces.entries()) {
+    if (expSecs < nowSecs) {
+      sharedUsedConfirmNonces.delete(nonce);
+    }
+  }
+}
+
+function verifyAndConsumeConfirmToken(
+  token: string,
+  req: AgentActionRequest
+): { ok: true } | { ok: false; reason: ConfirmTokenError } {
+  const nowSecs = monotonicWallSecs();
+  const verified = verifyConfirmToken(token, req);
+  if (!verified.ok) return verified;
+  if (verified.expirySecs < nowSecs) {
+    return { ok: false, reason: "expired" };
+  }
+  pruneSharedExpiredNonces(nowSecs);
+  if (sharedUsedConfirmNonces.has(verified.nonce)) {
+    return { ok: false, reason: "replayed" };
+  }
+  sharedUsedConfirmNonces.set(verified.nonce, verified.expirySecs);
+  return { ok: true };
+}
+
+function snapshotJsonNativeValue(
+  value: unknown,
+  seen: Set<object> = new Set()
+): { ok: true; value: unknown } | { ok: false } {
+  if (
+    value === null ||
+    typeof value === "boolean" ||
+    typeof value === "string"
+  ) {
+    return { ok: true, value };
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? { ok: true, value } : { ok: false };
+  }
+  if (typeof value !== "object") {
+    return { ok: false };
+  }
+  if (seen.has(value)) {
+    return { ok: false };
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const arr: unknown[] = [];
+      for (let i = 0; i < value.length; i++) {
+        const elem = snapshotJsonNativeValue(value[i], seen);
+        if (!elem.ok) return { ok: false };
+        arr.push(elem.value);
+      }
+      return { ok: true, value: arr };
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      return { ok: false };
+    }
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(value as Record<string, unknown>)) {
+      const child = snapshotJsonNativeValue(
+        (value as Record<string, unknown>)[k],
+        seen
+      );
+      if (!child.ok) return { ok: false };
+      Object.defineProperty(out, k, {
+        value: child.value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return { ok: true, value: out };
+  } finally {
+    seen.delete(value);
+  }
+}
+
 export interface AgentActOptions {
   allow?: AllowCallback;
   /** When `true`, continue executing remaining steps after a failure instead of fail-fast. */
@@ -1546,6 +1760,8 @@ export interface AgentActOptions {
   confirmTokenTtlMs?: number;
   /** Optional confirmation request hook invoked when minting a `confirmToken`. */
   onConfirmRequest?: ConfirmRequestHook;
+  /** Optional host notification hook invoked when pausing for out-of-band human approval. */
+  onHostApprovalRequest?: HostApprovalHook;
 }
 
 export interface Agent {
@@ -1567,9 +1783,13 @@ export interface Agent {
   ): () => void;
   setTwoPhaseConfirm(enabled: boolean, ttlMs?: number): void;
   onConfirmRequest(hook?: ConfirmRequestHook): void;
+  onHostApprovalRequest(hook?: HostApprovalHook): void;
+  approveRequest(approvalId: string): boolean;
+  denyRequest(approvalId: string): boolean;
+  pendingApprovals(): PendingApprovalInfo[];
 }
 
-function tokenErrorDetail(reason: "malformed" | "expired" | "mismatch"): string {
+function tokenErrorDetail(reason: ConfirmTokenError): string {
   switch (reason) {
     case "expired":
       return "Confirmation token expired";
@@ -1577,6 +1797,8 @@ function tokenErrorDetail(reason: "malformed" | "expired" | "mismatch"): string 
       return "Malformed confirmation token";
     case "mismatch":
       return "Confirmation token does not match requested action or arguments";
+    case "replayed":
+      return "Confirmation token has already been used";
   }
 }
 
@@ -1585,6 +1807,7 @@ export function createAgentRegistryApi(): Agent {
   let twoPhaseConfirm = false;
   let confirmTokenTtlMs = DEFAULT_CONFIRM_TOKEN_TTL_MS;
   let confirmRequestHook: ConfirmRequestHook | undefined;
+  let hostApprovalHook: HostApprovalHook | undefined;
 
   async function executeStep(
     step: AgentStep,
@@ -1646,6 +1869,7 @@ export function createAgentRegistryApi(): Agent {
     const targetSection = liveEntry
       ? liveEntry.scope.section
       : offPageEntry!.section;
+    const targetRow = liveEntry ? liveEntry.scope.row : offPageEntry!.row;
     const targetConfirm = liveEntry
       ? liveEntry.scope.confirm
       : offPageEntry!.confirm;
@@ -1729,6 +1953,27 @@ export function createAgentRegistryApi(): Agent {
     const effectiveTwoPhase = options.twoPhaseConfirm ?? twoPhaseConfirm;
     const effectiveTtl = options.confirmTokenTtlMs ?? confirmTokenTtlMs;
     const effectiveHook = options.onConfirmRequest ?? confirmRequestHook;
+    const effectiveHostHook = options.onHostApprovalRequest ?? hostApprovalHook;
+
+    const snapshotGuarded = (req: AgentActionRequest) => {
+      try {
+        const snap = snapshotJsonNativeValue(req.args);
+        if (!snap.ok) return undefined;
+        const argsJson = canonicalJsonStringify(snap.value);
+        const originalArgsJson = JSON.stringify(snap.value);
+        const snapshotReq: AgentActionRequest = {
+          ...req,
+          args: JSON.parse(originalArgsJson) as unknown[],
+        };
+        return { argsJson, originalArgsJson, snapshotReq };
+      } catch {
+        return undefined;
+      }
+    };
+
+    let approvalBound = false;
+    let approvedArgsJson: string | undefined;
+    let approvedValidatedArgs: unknown[] | undefined;
 
     if (options.allow) {
       const decision = await authorizeActionDecision(authReq, options.allow);
@@ -1741,9 +1986,167 @@ export function createAgentRegistryApi(): Agent {
             authReq.confirm !== undefined ? "confirmation-denied" : "denied",
         };
       }
+      if (decision === "require-host-approval") {
+        const guarded = snapshotGuarded(authReq);
+        if (!guarded) {
+          return {
+            ok: false,
+            ref: targetRef,
+            action: step.action,
+            error: "confirmation-denied",
+            detail: "Host approval requires strictly JSON-native arguments",
+          };
+        }
+        const nowSecs = monotonicWallSecs();
+        pruneSharedExpiredApprovals(nowSecs);
+        const prompt = guarded.snapshotReq.confirm ?? "Host approval required";
+        if (step.approvalId !== undefined) {
+          const rec = sharedHostApprovals.get(step.approvalId);
+          if (!rec) {
+            return {
+              ok: false,
+              ref: targetRef,
+              action: step.action,
+              error: "confirmation-denied",
+              detail: "Approval request not found, expired, or already used",
+            };
+          }
+          if (
+            rec.info.request.ref !== guarded.snapshotReq.ref ||
+            rec.info.request.component !== guarded.snapshotReq.component ||
+            rec.info.request.label !== guarded.snapshotReq.label ||
+            rec.info.request.section !== guarded.snapshotReq.section ||
+            rec.info.row !== targetRow ||
+            rec.info.request.action !== guarded.snapshotReq.action ||
+            rec.argsJson !== guarded.argsJson ||
+            rec.info.request.confirm !== guarded.snapshotReq.confirm
+          ) {
+            return {
+              ok: false,
+              ref: targetRef,
+              action: step.action,
+              error: "confirmation-denied",
+              detail:
+                "Approval request does not match reviewed target, action, or arguments",
+            };
+          }
+          if (rec.info.status === "pending") {
+            return {
+              ok: false,
+              ref: targetRef,
+              action: step.action,
+              error: "pending-approval",
+              approvalId: step.approvalId,
+              detail: prompt,
+            };
+          }
+          if (rec.info.status === "denied") {
+            sharedHostApprovals.delete(step.approvalId);
+            return {
+              ok: false,
+              ref: targetRef,
+              action: step.action,
+              error: "confirmation-denied",
+              detail: "Host denied approval",
+            };
+          }
+          sharedHostApprovals.delete(step.approvalId);
+          approvalBound = true;
+          approvedArgsJson = guarded.argsJson;
+          approvedValidatedArgs = JSON.parse(rec.originalArgsJson) as unknown[];
+        } else {
+          if (guarded.argsJson.length > MAX_APPROVAL_ARGS_BYTES) {
+            return {
+              ok: false,
+              ref: targetRef,
+              action: step.action,
+              error: "confirmation-denied",
+              detail: "Host approval request arguments exceed size limit",
+            };
+          }
+          for (const [existingId, rec] of sharedHostApprovals.entries()) {
+            if (
+              rec.info.status === "pending" &&
+              rec.info.request.ref === guarded.snapshotReq.ref &&
+              rec.info.request.component === guarded.snapshotReq.component &&
+              rec.info.request.label === guarded.snapshotReq.label &&
+              rec.info.request.section === guarded.snapshotReq.section &&
+              rec.info.row === targetRow &&
+              rec.info.request.action === guarded.snapshotReq.action &&
+              rec.argsJson === guarded.argsJson &&
+              rec.info.request.confirm === guarded.snapshotReq.confirm
+            ) {
+              return {
+                ok: false,
+                ref: targetRef,
+                action: step.action,
+                error: "pending-approval",
+                approvalId: existingId,
+                detail: prompt,
+              };
+            }
+          }
+          let activeCount = 0;
+          for (const rec of sharedHostApprovals.values()) {
+            if (rec.info.status !== "denied") activeCount++;
+          }
+          if (activeCount >= MAX_PENDING_HOST_APPROVALS) {
+            return {
+              ok: false,
+              ref: targetRef,
+              action: step.action,
+              error: "confirmation-denied",
+              detail: "Too many pending host approval requests",
+            };
+          }
+          if (sharedHostApprovals.size >= MAX_PENDING_HOST_APPROVALS * 2) {
+            for (const [id, rec] of sharedHostApprovals.entries()) {
+              if (rec.info.status === "denied") sharedHostApprovals.delete(id);
+            }
+          }
+          const approvalId = generateApprovalId();
+          const ttlSecs = Math.max(1, Math.ceil(effectiveTtl / 1000));
+          sharedHostApprovals.set(approvalId, {
+            info: {
+              id: approvalId,
+              request: guarded.snapshotReq,
+              ...(targetRow !== undefined ? { row: targetRow } : {}),
+              expiresAtSecs: nowSecs + ttlSecs,
+              status: "pending",
+            },
+            argsJson: guarded.argsJson,
+            originalArgsJson: guarded.originalArgsJson,
+          });
+          effectiveHostHook?.(approvalId, {
+            ...guarded.snapshotReq,
+            args: JSON.parse(guarded.originalArgsJson) as unknown[],
+          });
+          return {
+            ok: false,
+            ref: targetRef,
+            action: step.action,
+            error: "pending-approval",
+            approvalId,
+            detail: prompt,
+          };
+        }
+      }
       if (decision === "require-confirmation") {
+        const guarded = snapshotGuarded(authReq);
+        if (!guarded) {
+          return {
+            ok: false,
+            ref: targetRef,
+            action: step.action,
+            error: "confirmation-denied",
+            detail: "Confirmation requires strictly JSON-native arguments",
+          };
+        }
         if (step.confirmToken !== undefined) {
-          const v = verifyConfirmToken(step.confirmToken, authReq);
+          const v = verifyAndConsumeConfirmToken(
+            step.confirmToken,
+            guarded.snapshotReq
+          );
           if (!v.ok) {
             return {
               ok: false,
@@ -1753,22 +2156,46 @@ export function createAgentRegistryApi(): Agent {
               detail: tokenErrorDetail(v.reason),
             };
           }
+          approvalBound = true;
+          approvedArgsJson = guarded.argsJson;
+          approvedValidatedArgs = JSON.parse(
+            guarded.originalArgsJson
+          ) as unknown[];
         } else {
-          const token = mintConfirmToken(authReq, effectiveTtl);
-          effectiveHook?.(authReq, token);
+          const token = mintConfirmToken(guarded.snapshotReq, effectiveTtl);
+          effectiveHook?.(
+            {
+              ...guarded.snapshotReq,
+              args: JSON.parse(guarded.originalArgsJson) as unknown[],
+            },
+            token
+          );
           return {
             ok: false,
             ref: targetRef,
             action: step.action,
             error: "confirmation-required",
             confirmToken: token,
-            detail: authReq.confirm ?? "Confirmation required",
+            detail: guarded.snapshotReq.confirm ?? "Confirmation required",
           };
         }
       }
     } else if (authReq.confirm !== undefined) {
+      const guarded = snapshotGuarded(authReq);
       if (step.confirmToken !== undefined) {
-        const v = verifyConfirmToken(step.confirmToken, authReq);
+        if (!guarded) {
+          return {
+            ok: false,
+            ref: targetRef,
+            action: step.action,
+            error: "confirmation-denied",
+            detail: "Confirmation requires strictly JSON-native arguments",
+          };
+        }
+        const v = verifyAndConsumeConfirmToken(
+          step.confirmToken,
+          guarded.snapshotReq
+        );
         if (!v.ok) {
           return {
             ok: false,
@@ -1778,16 +2205,36 @@ export function createAgentRegistryApi(): Agent {
             detail: tokenErrorDetail(v.reason),
           };
         }
+        approvalBound = true;
+        approvedArgsJson = guarded.argsJson;
+        approvedValidatedArgs = JSON.parse(
+          guarded.originalArgsJson
+        ) as unknown[];
       } else if (effectiveTwoPhase) {
-        const token = mintConfirmToken(authReq, effectiveTtl);
-        effectiveHook?.(authReq, token);
+        if (!guarded) {
+          return {
+            ok: false,
+            ref: targetRef,
+            action: step.action,
+            error: "confirmation-denied",
+            detail: "Confirmation requires strictly JSON-native arguments",
+          };
+        }
+        const token = mintConfirmToken(guarded.snapshotReq, effectiveTtl);
+        effectiveHook?.(
+          {
+            ...guarded.snapshotReq,
+            args: JSON.parse(guarded.originalArgsJson) as unknown[],
+          },
+          token
+        );
         return {
           ok: false,
           ref: targetRef,
           action: step.action,
           error: "confirmation-required",
           confirmToken: token,
-          detail: authReq.confirm || "Confirmation required",
+          detail: guarded.snapshotReq.confirm || "Confirmation required",
         };
       } else {
         return {
@@ -1856,7 +2303,7 @@ export function createAgentRegistryApi(): Agent {
 
     // If target was offPage, expand its revealer chain outermost -> innermost.
     if (!liveEntry && offPageEntry) {
-      const expanded = await expandRevealChain(offPageEntry.revealChain);
+      const expanded = await expandRevealChain(offPageEntry.revealChain, options);
       if (!expanded) {
         return {
           ok: false,
@@ -1929,6 +2376,20 @@ export function createAgentRegistryApi(): Agent {
       entry.external?.closed ?? entry.instance?.agent?.closed
     );
     const finalArgs = [...resolved.args];
+    const postClosedErr = validateClosedItem(
+      liveClosed,
+      liveItems,
+      resolved.action,
+      finalArgs
+    );
+    if (postClosedErr) {
+      return {
+        ok: false,
+        ref: entry.ref,
+        action: step.action,
+        error: postClosedErr,
+      };
+    }
     if (
       liveClosed &&
       (resolved.action === "setValue" || resolved.action === "select")
@@ -1937,6 +2398,49 @@ export function createAgentRegistryApi(): Agent {
       if (canonical !== undefined) {
         finalArgs[0] = canonical;
       }
+    }
+
+    // Revalidate live target identity & confirm requirement after async auth / reveal
+    // so an approved request cannot drift to a different control, action, args, or prompt.
+    if (approvalBound) {
+      const finalSnap = snapshotJsonNativeValue(finalArgs);
+      const finalArgsJson = finalSnap.ok
+        ? canonicalJsonStringify(finalSnap.value)
+        : undefined;
+      if (
+        entry.ref !== authReq.ref ||
+        entry.component !== authReq.component ||
+        readLabel(entry) !== authReq.label ||
+        entry.scope.section !== authReq.section ||
+        entry.scope.row !== targetRow ||
+        resolved.action !== authReq.action ||
+        approvedArgsJson === undefined ||
+        finalArgsJson !== approvedArgsJson ||
+        entry.scope.confirm !== authReq.confirm
+      ) {
+        return {
+          ok: false,
+          ref: entry.ref,
+          action: step.action,
+          error: "confirmation-denied",
+          detail:
+            "Live control state changed after approval; fresh confirmation required",
+        };
+      }
+      if (approvedValidatedArgs !== undefined) {
+        finalArgs.splice(0, finalArgs.length, ...approvedValidatedArgs);
+      }
+    } else if (
+      entry.scope.confirm !== undefined &&
+      entry.scope.confirm !== authReq.confirm
+    ) {
+      return {
+        ok: false,
+        ref: entry.ref,
+        action: step.action,
+        error: "confirmation-denied",
+        detail: "Control gained or changed confirmation requirement",
+      };
     }
 
     const beforeState = readRawState(entry);
@@ -2205,6 +2709,46 @@ export function createAgentRegistryApi(): Agent {
 
     onConfirmRequest(hook) {
       confirmRequestHook = hook;
+    },
+
+    onHostApprovalRequest(hook) {
+      hostApprovalHook = hook;
+    },
+
+    approveRequest(approvalId) {
+      const nowSecs = monotonicWallSecs();
+      pruneSharedExpiredApprovals(nowSecs);
+      const rec = sharedHostApprovals.get(approvalId);
+      if (!rec || rec.info.status !== "pending") return false;
+      rec.info.status = "approved";
+      return true;
+    },
+
+    denyRequest(approvalId) {
+      const nowSecs = monotonicWallSecs();
+      pruneSharedExpiredApprovals(nowSecs);
+      const rec = sharedHostApprovals.get(approvalId);
+      if (!rec || rec.info.status !== "pending") return false;
+      rec.info.status = "denied";
+      return true;
+    },
+
+    pendingApprovals() {
+      const nowSecs = monotonicWallSecs();
+      pruneSharedExpiredApprovals(nowSecs);
+      const out: PendingApprovalInfo[] = [];
+      for (const rec of sharedHostApprovals.values()) {
+        if (rec.info.status === "pending") {
+          out.push({
+            ...rec.info,
+            request: {
+              ...rec.info.request,
+              args: JSON.parse(rec.originalArgsJson) as unknown[],
+            },
+          });
+        }
+      }
+      return out;
     },
   };
 }

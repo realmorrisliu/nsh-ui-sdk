@@ -70,8 +70,10 @@ pub use inline::{
 #[cfg(all(feature = "ipc-unix", unix))]
 pub use ipc::{
     AgentIpcOptions, AgentIpcQueue, AgentIpcReceiver, AllowDecisionPolicy,
-    ConfirmRequestHook as IpcConfirmRequestHook, DEFAULT_DISPATCH_TIMEOUT, PendingIpcRequest,
-    dispatch_ipc_request, fail_closed_confirm_policy, spawn_agent_ipc, start_agent_ipc,
+    ConfirmRequestHook as IpcConfirmRequestHook, DEFAULT_DISPATCH_TIMEOUT, ENV_IPC_ENABLE,
+    HostApprovalHook as IpcHostApprovalHook, IpcExposurePolicy, PendingIpcRequest,
+    dispatch_ipc_request, fail_closed_confirm_policy, host_approval_confirm_policy,
+    is_ipc_exposure_allowed, spawn_agent_ipc, spawn_agent_ipc_if_enabled, start_agent_ipc,
 };
 pub use parts::{
     ButtonParts, ButtonPartsConfig, ComboboxParts, ComboboxPartsConfig, DialogParts,
@@ -107,12 +109,13 @@ pub use nsh_ui_agent::{
     ActOptions, ActResult, ActionContext, ActionOutcome, AgentActionRequest, AgentChoice,
     AgentComponent, AgentErrorCode, AgentItem, AgentQueryOptions, AgentQueryResult, AgentRegistry,
     AgentRevealBinding, AgentScopeMeta, AgentSnapshotOptions, AgentStep, AgentStepResult,
-    AllowDecision, ChangeSource as AgentChangeSource, ComponentDescriptor, ConfirmRequestHook,
-    ConfirmTokenError, ContextActionHandler, DEFAULT_CONFIRM_TOKEN_TTL, MAX_SNAPSHOT_COMPONENTS,
-    ObserveGuard, ObserveOptions, ObservedChange, OffPageDescriptor, PROTOCOL_VERSION, REDACTED,
-    RegistrationGuard, SPEC_VERSION, SettleGuard, SnapshotResult, agent_choice,
-    current_change_source, mint_confirm_token, mint_confirm_token_at, resolve_action_synonym,
-    verify_confirm_token, verify_confirm_token_at, with_source as with_agent_source,
+    AllowDecision, ApprovalStatus, ChangeSource as AgentChangeSource, ComponentDescriptor,
+    ConfirmRequestHook, ConfirmTokenError, ContextActionHandler, DEFAULT_CONFIRM_TOKEN_TTL,
+    HostApprovalHook, MAX_SNAPSHOT_COMPONENTS, ObserveGuard, ObserveOptions, ObservedChange,
+    OffPageDescriptor, PROTOCOL_VERSION, PendingApprovalInfo, REDACTED, RegistrationGuard,
+    SPEC_VERSION, SettleGuard, SnapshotResult, agent_choice, current_change_source,
+    mint_confirm_token, mint_confirm_token_at, resolve_action_synonym, verify_confirm_token,
+    verify_confirm_token_at, with_source as with_agent_source,
 };
 pub use nsh_ui_behaviors::{
     ChangeDetails, ChangeOptions, ChangeSource, DismissedLayer, DragDeltaOptions, ExtendOptions,

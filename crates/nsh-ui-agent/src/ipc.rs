@@ -157,6 +157,22 @@ pub fn default_socket_path() -> PathBuf {
 }
 
 /// Dispatches a non-streaming `nsh-agent/0.2` [`IpcRequest`] (`ping`, `snapshot`, `query`, `act`)
+/// Maximum number of steps permitted in a single IPC `act` batch so requests stay well
+/// within the 1 MiB NDJSON frame limit.
+pub const MAX_IPC_ACT_STEPS: usize = 512;
+
+/// Validates an IPC `act` request BEFORE executing any step so oversized batches are
+/// rejected upfront rather than partially mutated.
+pub fn validate_ipc_act_params(_req_id: &IpcId, params: &ActParams) -> Result<(), String> {
+    if params.steps.len() > MAX_IPC_ACT_STEPS {
+        return Err(format!(
+            "act batch has {} steps, exceeding IPC limit of {MAX_IPC_ACT_STEPS}",
+            params.steps.len()
+        ));
+    }
+    Ok(())
+}
+
 /// against `registry`.
 ///
 /// `confirm`-gated actions remain fail-closed when `allow` is `None`.
@@ -215,6 +231,9 @@ pub fn dispatch_request(
                     );
                 }
             };
+            if let Err(msg) = validate_ipc_act_params(&req.id, &params) {
+                return IpcResponse::err(req.id.clone(), "invalid-request", msg);
+            }
             let act_result = registry.act_batch(
                 &params.steps,
                 ActOptions {

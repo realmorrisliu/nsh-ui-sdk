@@ -2,16 +2,20 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
+
+const MAX_PENDING_HOST_APPROVALS: usize = 64;
+const MAX_APPROVAL_ARGS_BYTES: usize = 64 * 1024;
 
 use serde_json::Value;
 
 use crate::guard::{
     AgentActionRequest, AllowDecision, ConfirmTokenError, DEFAULT_CONFIRM_TOKEN_TTL,
-    authorize_action, is_redacted_field, mint_confirm_token, redact_value, resolve_action_synonym,
-    resolve_closed_item_value, validate_closed_item, verify_confirm_token,
+    authorize_action, is_redacted_field, redact_value, resolve_action_synonym,
+    resolve_closed_item_value, try_generate_approval_id, try_generate_confirm_key,
+    try_mint_confirm_token_with_key, validate_closed_item, verify_confirm_token_claims_with_key,
 };
 use crate::types::{
     AgentComponent, AgentErrorCode, AgentItem, AgentQueryOptions, AgentQueryResult,
@@ -91,6 +95,40 @@ pub type VersionFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub type ObserveListener = Arc<dyn Fn(&ObservedChange) + Send + Sync>;
 pub type SettleHook = Arc<dyn Fn() + Send + Sync>;
 pub type ConfirmRequestHook = Arc<dyn Fn(&AgentActionRequest, &str) + Send + Sync>;
+
+/// Lifecycle state of an out-of-band host human approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Denied,
+}
+
+/// Public metadata for a pending out-of-band host approval request.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingApprovalInfo {
+    pub id: String,
+    pub request: AgentActionRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<String>,
+    pub expires_at_secs: u64,
+    pub status: ApprovalStatus,
+}
+
+/// Non-blocking host notification hook invoked whenever an action pauses with
+/// [`AgentErrorCode::PendingApproval`] (`"pending-approval"`).
+///
+/// The host should present a native confirmation prompt outside the untrusted agent
+/// context and call [`AgentRegistry::approve_request`] or [`AgentRegistry::deny_request`].
+pub type HostApprovalHook = Arc<dyn Fn(&str, &AgentActionRequest) + Send + Sync>;
+
+#[derive(Debug, Clone)]
+struct PendingApprovalRecord {
+    info: PendingApprovalInfo,
+    canonical_args: Vec<u8>,
+}
 
 /// Execution context passed to [`ComponentDescriptor::action_with_context`] handlers.
 ///
@@ -652,6 +690,10 @@ struct RegistryInner {
     two_phase_confirm: bool,
     confirm_token_ttl: Duration,
     confirm_request_hook: Option<ConfirmRequestHook>,
+    confirm_hmac_key: Option<[u8; 32]>,
+    used_confirm_nonces: HashMap<String, u64>,
+    host_approvals: HashMap<String, PendingApprovalRecord>,
+    host_approval_hook: Option<HostApprovalHook>,
 }
 
 impl RegistryInner {
@@ -678,7 +720,30 @@ impl RegistryInner {
             two_phase_confirm: false,
             confirm_token_ttl: DEFAULT_CONFIRM_TOKEN_TTL,
             confirm_request_hook: None,
+            confirm_hmac_key: None,
+            used_confirm_nonces: HashMap::new(),
+            host_approvals: HashMap::new(),
+            host_approval_hook: None,
         }
+    }
+
+    fn ensure_confirm_hmac_key(&mut self) -> Result<[u8; 32], &'static str> {
+        if let Some(key) = self.confirm_hmac_key {
+            return Ok(key);
+        }
+        let key = try_generate_confirm_key()?;
+        self.confirm_hmac_key = Some(key);
+        Ok(key)
+    }
+
+    fn prune_expired_approvals(&mut self, now_secs: u64) {
+        self.host_approvals
+            .retain(|_, rec| rec.info.expires_at_secs >= now_secs);
+    }
+
+    fn prune_expired_nonces(&mut self, now_secs: u64) {
+        self.used_confirm_nonces
+            .retain(|_, exp_secs| *exp_secs >= now_secs);
     }
 
     fn snapshot_live_entries(&self) -> Vec<Arc<LiveEntry>> {
@@ -1467,6 +1532,113 @@ impl AgentRegistry {
         inner.confirm_request_hook = None;
     }
 
+    /// Configures a non-blocking host notification hook invoked whenever an action
+    /// requires out-of-band human approval (`AgentErrorCode::PendingApproval`).
+    pub fn set_host_approval_hook<F>(&self, hook: F)
+    where
+        F: Fn(&str, &AgentActionRequest) + Send + Sync + 'static,
+    {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.host_approval_hook = Some(Arc::new(hook));
+    }
+
+    /// Clears any previously installed host approval hook.
+    pub fn clear_host_approval_hook(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.host_approval_hook = None;
+    }
+
+    /// Approves a pending out-of-band host approval request in-process so the next
+    /// matching retry with `approvalId` executes once and consumes the approval.
+    pub fn approve_request(&self, approval_id: &str) -> bool {
+        let now_secs = now_unix_secs();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune_expired_approvals(now_secs);
+        let Some(rec) = inner.host_approvals.get_mut(approval_id) else {
+            return false;
+        };
+        if rec.info.status != ApprovalStatus::Pending {
+            return false;
+        }
+        rec.info.status = ApprovalStatus::Approved;
+        true
+    }
+
+    /// Denies a pending out-of-band host approval request in-process so a retry with
+    /// `approvalId` fails closed with `confirmation-denied`.
+    pub fn deny_request(&self, approval_id: &str) -> bool {
+        let now_secs = now_unix_secs();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune_expired_approvals(now_secs);
+        let Some(rec) = inner.host_approvals.get_mut(approval_id) else {
+            return false;
+        };
+        if rec.info.status != ApprovalStatus::Pending {
+            return false;
+        }
+        rec.info.status = ApprovalStatus::Denied;
+        true
+    }
+
+    /// Lists all non-expired pending out-of-band host approval requests.
+    pub fn pending_approvals(&self) -> Vec<PendingApprovalInfo> {
+        let now_secs = now_unix_secs();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune_expired_approvals(now_secs);
+        inner
+            .host_approvals
+            .values()
+            .filter(|rec| rec.info.status == ApprovalStatus::Pending)
+            .map(|rec| rec.info.clone())
+            .collect()
+    }
+
+    /// Mints a single-use HMAC-SHA256 `confirmToken` (`ct2`) bound to this registry's
+    /// CSPRNG HMAC key and `req`.
+    pub fn mint_confirm_token(&self, req: &AgentActionRequest, ttl: Duration) -> String {
+        self.try_mint_confirm_token(req, ttl)
+            .expect("OS CSPRNG unavailable for confirmToken minting")
+    }
+
+    fn try_mint_confirm_token(
+        &self,
+        req: &AgentActionRequest,
+        ttl: Duration,
+    ) -> Result<String, &'static str> {
+        let key = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.ensure_confirm_hmac_key()?
+        };
+        try_mint_confirm_token_with_key(req, ttl, &key)
+    }
+
+    fn verify_and_consume_confirm_token(
+        &self,
+        token: &str,
+        req: &AgentActionRequest,
+    ) -> Result<(), ConfirmTokenError> {
+        let now_secs = now_unix_secs();
+        let key = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner
+                .ensure_confirm_hmac_key()
+                .map_err(|_| ConfirmTokenError::Mismatch)?
+        };
+        let verified = verify_confirm_token_claims_with_key(token, req, &key)?;
+        if verified.expiry_secs < now_secs {
+            return Err(ConfirmTokenError::Expired);
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune_expired_nonces(now_secs);
+        if inner.used_confirm_nonces.contains_key(&verified.nonce) {
+            return Err(ConfirmTokenError::Replayed);
+        }
+        inner
+            .used_confirm_nonces
+            .insert(verified.nonce, verified.expiry_secs);
+        Ok(())
+    }
+
     /// Returns a semantic snapshot of visible live (and optionally `offPage`) controls,
     /// capped at `options.limit` (default `MAX_SNAPSHOT_COMPONENTS = 100`; `0` = unlimited)
     /// along with an optional `more` remainder count.
@@ -1750,7 +1922,14 @@ impl AgentRegistry {
 
     fn execute_step(&self, step: &AgentStep, options: &ActOptions<'_>) -> AgentStepResult {
         let row_filter = non_empty_opt(step.row.as_deref());
-        let (live_entries, off_page_entries, two_phase_enabled, confirm_ttl, confirm_hook) = {
+        let (
+            live_entries,
+            off_page_entries,
+            two_phase_enabled,
+            confirm_ttl,
+            confirm_hook,
+            host_approval_hook,
+        ) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             (
                 inner.snapshot_live_entries(),
@@ -1758,6 +1937,7 @@ impl AgentRegistry {
                 inner.two_phase_confirm,
                 inner.confirm_token_ttl,
                 inner.confirm_request_hook.clone(),
+                inner.host_approval_hook.clone(),
             )
         };
 
@@ -1811,6 +1991,7 @@ impl AgentRegistry {
             target_component,
             target_label,
             target_section,
+            target_row,
             target_confirm,
             target_disabled,
             available_actions,
@@ -1830,6 +2011,7 @@ impl AgentRegistry {
                 entry.component.clone(),
                 read_label(entry),
                 non_empty_opt(entry.scope.section.as_deref()),
+                non_empty_opt(entry.scope.row.as_deref()),
                 effective_confirm(entry),
                 disabled,
                 actions,
@@ -1844,6 +2026,7 @@ impl AgentRegistry {
                 off.component.clone(),
                 off.label.clone(),
                 off.section.clone(),
+                off.row.clone(),
                 off.confirm.clone(),
                 off.disabled,
                 off.snapshot.actions.clone(),
@@ -1894,7 +2077,8 @@ impl AgentRegistry {
             auth_args[0] = Value::String(canonical);
         }
 
-        // Stage 5: Authorization & two-phase confirmToken (BEFORE expanding revealers!).
+        // Stage 5: Authorization, single-use confirmToken, & host out-of-band approval
+        // (BEFORE expanding revealers!).
         let auth_req = AgentActionRequest {
             r#ref: target_ref.clone(),
             component: target_component,
@@ -1905,110 +2089,20 @@ impl AgentRegistry {
             confirm: target_confirm,
         };
 
-        if let Some(decider) = options.allow_decision {
-            match decider(&auth_req) {
-                AllowDecision::Allow => {}
-                AllowDecision::Deny => {
-                    let err = if auth_req.confirm.is_some() {
-                        AgentErrorCode::ConfirmationDenied
-                    } else {
-                        AgentErrorCode::Denied
-                    };
-                    return AgentStepResult::failure(&target_ref, &step.action, err);
-                }
-                AllowDecision::RequireConfirmation => {
-                    if let Some(token) = step.confirm_token.as_deref() {
-                        match verify_confirm_token(token, &auth_req) {
-                            Ok(()) => {}
-                            Err(token_err) => {
-                                let detail = match token_err {
-                                    ConfirmTokenError::Expired => "Confirmation token expired",
-                                    ConfirmTokenError::Malformed => "Malformed confirmation token",
-                                    ConfirmTokenError::Mismatch => {
-                                        "Confirmation token does not match requested action or arguments"
-                                    }
-                                };
-                                return AgentStepResult::failure(
-                                    &target_ref,
-                                    &step.action,
-                                    AgentErrorCode::ConfirmationDenied,
-                                )
-                                .with_detail(detail);
-                            }
-                        }
-                    } else {
-                        let token = mint_confirm_token(&auth_req, confirm_ttl);
-                        if let Some(hook) = &confirm_hook {
-                            hook(&auth_req, &token);
-                        }
-                        let prompt = auth_req
-                            .confirm
-                            .clone()
-                            .unwrap_or_else(|| "Confirmation required".to_string());
-                        return AgentStepResult::failure(
-                            &target_ref,
-                            &step.action,
-                            AgentErrorCode::ConfirmationRequired,
-                        )
-                        .with_confirm_token(token)
-                        .with_detail(prompt);
-                    }
-                }
-            }
-        } else if auth_req.confirm.is_some() {
-            if let Some(token) = step.confirm_token.as_deref() {
-                match verify_confirm_token(token, &auth_req) {
-                    Ok(()) => {}
-                    Err(token_err) => {
-                        let detail = match token_err {
-                            ConfirmTokenError::Expired => "Confirmation token expired",
-                            ConfirmTokenError::Malformed => "Malformed confirmation token",
-                            ConfirmTokenError::Mismatch => {
-                                "Confirmation token does not match requested action or arguments"
-                            }
-                        };
-                        return AgentStepResult::failure(
-                            &target_ref,
-                            &step.action,
-                            AgentErrorCode::ConfirmationDenied,
-                        )
-                        .with_detail(detail);
-                    }
-                }
-            } else if let Some(allow) = options.allow {
-                if !allow(&auth_req) {
-                    return AgentStepResult::failure(
-                        &target_ref,
-                        &step.action,
-                        AgentErrorCode::ConfirmationDenied,
-                    );
-                }
-            } else if two_phase_enabled {
-                let token = mint_confirm_token(&auth_req, confirm_ttl);
-                if let Some(hook) = &confirm_hook {
-                    hook(&auth_req, &token);
-                }
-                let prompt = auth_req
-                    .confirm
-                    .clone()
-                    .unwrap_or_else(|| "Confirmation required".to_string());
-                return AgentStepResult::failure(
-                    &target_ref,
-                    &step.action,
-                    AgentErrorCode::ConfirmationRequired,
-                )
-                .with_confirm_token(token)
-                .with_detail(prompt);
-            } else {
-                return AgentStepResult::failure(
-                    &target_ref,
-                    &step.action,
-                    AgentErrorCode::ConfirmationDenied,
-                );
-            }
-        } else if let Err(err) = authorize_action(&auth_req, options.allow) {
-            return AgentStepResult::failure(&target_ref, &step.action, err);
-        }
+        let approval_bound = match self.authorize_step_request(
+            &target_ref,
+            target_row.as_deref(),
+            step,
+            &auth_req,
+            options,
+            two_phase_enabled,
+            confirm_ttl,
+            &confirm_hook,
+            &host_approval_hook,
+        ) {
+            Ok(bound) => bound,
+            Err(res) => return res,
+        };
 
         // Stage 6: Auto-expand offPage revealer chain outermost -> innermost.
         if live_entry.is_none()
@@ -2097,6 +2191,14 @@ impl AgentRegistry {
         let entry = live_entry.unwrap();
         let live_items = read_items(&entry);
         let mut final_args = resolved.args.clone();
+        if let Some(err) = validate_closed_item(
+            entry.closed,
+            live_items.as_deref(),
+            &resolved.action,
+            &final_args,
+        ) {
+            return AgentStepResult::failure(&entry.r#ref, &step.action, err);
+        }
         if entry.closed
             && (resolved.action == "setValue" || resolved.action == "select")
             && let Some(canonical) =
@@ -2104,6 +2206,40 @@ impl AgentRegistry {
             && !final_args.is_empty()
         {
             final_args[0] = Value::String(canonical);
+        }
+
+        // Revalidate live target identity & confirm requirement after offPage reveal so
+        // an approved request cannot drift to a different action, args, label, or confirm prompt.
+        let live_confirm = effective_confirm(&entry);
+        if approval_bound {
+            let live_label = read_label(&entry);
+            let live_section = non_empty_opt(entry.scope.section.as_deref());
+            let live_row = non_empty_opt(entry.scope.row.as_deref());
+            if entry.r#ref != auth_req.r#ref
+                || entry.component != auth_req.component
+                || live_label != auth_req.label
+                || live_section != auth_req.section
+                || live_row != target_row
+                || resolved.action != auth_req.action
+                || serde_json::to_vec(&final_args).ok() != serde_json::to_vec(&auth_req.args).ok()
+                || live_confirm != auth_req.confirm
+            {
+                return AgentStepResult::failure(
+                    &entry.r#ref,
+                    &step.action,
+                    AgentErrorCode::ConfirmationDenied,
+                )
+                .with_detail(
+                    "Live control state changed after approval; fresh confirmation required",
+                );
+            }
+        } else if live_confirm.is_some() && live_confirm != auth_req.confirm {
+            return AgentStepResult::failure(
+                &entry.r#ref,
+                &step.action,
+                AgentErrorCode::ConfirmationDenied,
+            )
+            .with_detail("Control gained or changed confirmation requirement after reveal");
         }
 
         // Stage 7: Capture pre-action state and invoke under source = "agent".
@@ -2229,7 +2365,292 @@ impl AgentRegistry {
             error,
             detail: None,
             confirm_token: None,
+            approval_id: None,
             state: step_state,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    fn authorize_step_request(
+        &self,
+        target_ref: &str,
+        target_row: Option<&str>,
+        step: &AgentStep,
+        auth_req: &AgentActionRequest,
+        options: &ActOptions<'_>,
+        two_phase_enabled: bool,
+        confirm_ttl: Duration,
+        confirm_hook: &Option<ConfirmRequestHook>,
+        host_approval_hook: &Option<HostApprovalHook>,
+    ) -> Result<bool, AgentStepResult> {
+        let token_err_detail = |token_err: ConfirmTokenError| -> &'static str {
+            match token_err {
+                ConfirmTokenError::Expired => "Confirmation token expired",
+                ConfirmTokenError::Malformed => "Malformed confirmation token",
+                ConfirmTokenError::Mismatch => {
+                    "Confirmation token does not match requested action or arguments"
+                }
+                ConfirmTokenError::Replayed => "Confirmation token has already been used",
+            }
+        };
+
+        if let Some(decider) = options.allow_decision {
+            match decider(auth_req) {
+                AllowDecision::Allow => Ok(false),
+                AllowDecision::Deny => {
+                    let err = if auth_req.confirm.is_some() {
+                        AgentErrorCode::ConfirmationDenied
+                    } else {
+                        AgentErrorCode::Denied
+                    };
+                    Err(AgentStepResult::failure(target_ref, &step.action, err))
+                }
+                AllowDecision::RequireConfirmation => {
+                    if let Some(token) = step.confirm_token.as_deref() {
+                        self.verify_and_consume_confirm_token(token, auth_req)
+                            .map(|()| true)
+                            .map_err(|e| {
+                                AgentStepResult::failure(
+                                    target_ref,
+                                    &step.action,
+                                    AgentErrorCode::ConfirmationDenied,
+                                )
+                                .with_detail(token_err_detail(e))
+                            })
+                    } else {
+                        let token = match self.try_mint_confirm_token(auth_req, confirm_ttl) {
+                            Ok(t) => t,
+                            Err(msg) => {
+                                return Err(AgentStepResult::failure(
+                                    target_ref,
+                                    &step.action,
+                                    AgentErrorCode::ConfirmationDenied,
+                                )
+                                .with_detail(msg));
+                            }
+                        };
+                        if let Some(hook) = confirm_hook {
+                            hook(auth_req, &token);
+                        }
+                        let prompt = auth_req
+                            .confirm
+                            .clone()
+                            .unwrap_or_else(|| "Confirmation required".to_string());
+                        Err(AgentStepResult::failure(
+                            target_ref,
+                            &step.action,
+                            AgentErrorCode::ConfirmationRequired,
+                        )
+                        .with_confirm_token(token)
+                        .with_detail(prompt))
+                    }
+                }
+                AllowDecision::RequireHostApproval => {
+                    let now_secs = now_unix_secs();
+                    let prompt = auth_req
+                        .confirm
+                        .clone()
+                        .unwrap_or_else(|| "Host approval required".to_string());
+                    let req_args_bytes = serde_json::to_vec(&auth_req.args).unwrap_or_default();
+                    let row_owned = target_row.map(str::to_string);
+
+                    if let Some(approval_id) = step.approval_id.as_deref() {
+                        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        inner.prune_expired_approvals(now_secs);
+                        let Some(rec) = inner.host_approvals.get(approval_id) else {
+                            return Err(AgentStepResult::failure(
+                                target_ref,
+                                &step.action,
+                                AgentErrorCode::ConfirmationDenied,
+                            )
+                            .with_detail("Approval request not found, expired, or already used"));
+                        };
+                        if rec.info.request.r#ref != auth_req.r#ref
+                            || rec.info.request.component != auth_req.component
+                            || rec.info.request.label != auth_req.label
+                            || rec.info.request.section != auth_req.section
+                            || rec.info.row != row_owned
+                            || rec.info.request.action != auth_req.action
+                            || rec.canonical_args != req_args_bytes
+                            || rec.info.request.confirm != auth_req.confirm
+                        {
+                            return Err(AgentStepResult::failure(
+                                target_ref,
+                                &step.action,
+                                AgentErrorCode::ConfirmationDenied,
+                            )
+                            .with_detail(
+                                "Approval request does not match reviewed target, action, or arguments",
+                            ));
+                        }
+                        match rec.info.status {
+                            ApprovalStatus::Pending => {
+                                return Err(AgentStepResult::failure(
+                                    target_ref,
+                                    &step.action,
+                                    AgentErrorCode::PendingApproval,
+                                )
+                                .with_approval_id(approval_id)
+                                .with_detail(prompt));
+                            }
+                            ApprovalStatus::Denied => {
+                                inner.host_approvals.remove(approval_id);
+                                return Err(AgentStepResult::failure(
+                                    target_ref,
+                                    &step.action,
+                                    AgentErrorCode::ConfirmationDenied,
+                                )
+                                .with_detail("Host denied approval"));
+                            }
+                            ApprovalStatus::Approved => {
+                                inner.host_approvals.remove(approval_id);
+                                return Ok(true);
+                            }
+                        }
+                    }
+
+                    if req_args_bytes.len() > MAX_APPROVAL_ARGS_BYTES {
+                        return Err(AgentStepResult::failure(
+                            target_ref,
+                            &step.action,
+                            AgentErrorCode::ConfirmationDenied,
+                        )
+                        .with_detail("Host approval request arguments exceed size limit"));
+                    }
+
+                    let (approval_id, is_new) = {
+                        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        inner.prune_expired_approvals(now_secs);
+                        if let Some((existing_id, _)) =
+                            inner.host_approvals.iter().find(|(_, r)| {
+                                r.info.status == ApprovalStatus::Pending
+                                    && r.info.request.r#ref == auth_req.r#ref
+                                    && r.info.request.component == auth_req.component
+                                    && r.info.request.label == auth_req.label
+                                    && r.info.request.section == auth_req.section
+                                    && r.info.row == row_owned
+                                    && r.info.request.action == auth_req.action
+                                    && r.canonical_args == req_args_bytes
+                                    && r.info.request.confirm == auth_req.confirm
+                            })
+                        {
+                            (existing_id.clone(), false)
+                        } else {
+                            let active_count = inner
+                                .host_approvals
+                                .values()
+                                .filter(|r| r.info.status != ApprovalStatus::Denied)
+                                .count();
+                            if active_count >= MAX_PENDING_HOST_APPROVALS {
+                                return Err(AgentStepResult::failure(
+                                    target_ref,
+                                    &step.action,
+                                    AgentErrorCode::ConfirmationDenied,
+                                )
+                                .with_detail("Too many pending host approval requests"));
+                            }
+                            if inner.host_approvals.len() >= MAX_PENDING_HOST_APPROVALS * 2 {
+                                inner
+                                    .host_approvals
+                                    .retain(|_, r| r.info.status != ApprovalStatus::Denied);
+                            }
+                            let id = match try_generate_approval_id() {
+                                Ok(id) => id,
+                                Err(msg) => {
+                                    return Err(AgentStepResult::failure(
+                                        target_ref,
+                                        &step.action,
+                                        AgentErrorCode::ConfirmationDenied,
+                                    )
+                                    .with_detail(msg));
+                                }
+                            };
+                            let ttl_secs = confirm_ttl.as_secs().max(1);
+                            let record = PendingApprovalRecord {
+                                info: PendingApprovalInfo {
+                                    id: id.clone(),
+                                    request: auth_req.clone(),
+                                    row: row_owned,
+                                    expires_at_secs: now_secs.saturating_add(ttl_secs),
+                                    status: ApprovalStatus::Pending,
+                                },
+                                canonical_args: req_args_bytes,
+                            };
+                            inner.host_approvals.insert(id.clone(), record);
+                            (id, true)
+                        }
+                    };
+                    if is_new && let Some(hook) = host_approval_hook {
+                        hook(&approval_id, auth_req);
+                    }
+                    Err(AgentStepResult::failure(
+                        target_ref,
+                        &step.action,
+                        AgentErrorCode::PendingApproval,
+                    )
+                    .with_approval_id(approval_id)
+                    .with_detail(prompt))
+                }
+            }
+        } else if auth_req.confirm.is_some() {
+            if let Some(token) = step.confirm_token.as_deref() {
+                self.verify_and_consume_confirm_token(token, auth_req)
+                    .map(|()| true)
+                    .map_err(|e| {
+                        AgentStepResult::failure(
+                            target_ref,
+                            &step.action,
+                            AgentErrorCode::ConfirmationDenied,
+                        )
+                        .with_detail(token_err_detail(e))
+                    })
+            } else if let Some(allow) = options.allow {
+                if allow(auth_req) {
+                    Ok(false)
+                } else {
+                    Err(AgentStepResult::failure(
+                        target_ref,
+                        &step.action,
+                        AgentErrorCode::ConfirmationDenied,
+                    ))
+                }
+            } else if two_phase_enabled {
+                let token = match self.try_mint_confirm_token(auth_req, confirm_ttl) {
+                    Ok(t) => t,
+                    Err(msg) => {
+                        return Err(AgentStepResult::failure(
+                            target_ref,
+                            &step.action,
+                            AgentErrorCode::ConfirmationDenied,
+                        )
+                        .with_detail(msg));
+                    }
+                };
+                if let Some(hook) = confirm_hook {
+                    hook(auth_req, &token);
+                }
+                let prompt = auth_req
+                    .confirm
+                    .clone()
+                    .unwrap_or_else(|| "Confirmation required".to_string());
+                Err(AgentStepResult::failure(
+                    target_ref,
+                    &step.action,
+                    AgentErrorCode::ConfirmationRequired,
+                )
+                .with_confirm_token(token)
+                .with_detail(prompt))
+            } else {
+                Err(AgentStepResult::failure(
+                    target_ref,
+                    &step.action,
+                    AgentErrorCode::ConfirmationDenied,
+                ))
+            }
+        } else {
+            authorize_action(auth_req, options.allow)
+                .map(|()| false)
+                .map_err(|err| AgentStepResult::failure(target_ref, &step.action, err))
         }
     }
 
@@ -2264,7 +2685,7 @@ impl AgentRegistry {
                 });
 
             let available = list_actions(&revealer);
-            let Some(resolved) = resolve_action_synonym(
+            let Some(mut resolved) = resolve_action_synonym(
                 reveal_action,
                 std::slice::from_ref(&link.value),
                 &available,
@@ -2272,6 +2693,26 @@ impl AgentRegistry {
             ) else {
                 return false;
             };
+
+            let revealer_items = read_items(&revealer);
+            if validate_closed_item(
+                revealer.closed,
+                revealer_items.as_deref(),
+                &resolved.action,
+                &resolved.args,
+            )
+            .is_some()
+            {
+                return false;
+            }
+            if revealer.closed
+                && (resolved.action == "setValue" || resolved.action == "select")
+                && let Some(canonical) =
+                    resolve_closed_item_value(revealer_items.as_deref(), resolved.args.first())
+                && !resolved.args.is_empty()
+            {
+                resolved.args[0] = Value::String(canonical);
+            }
 
             let state_key = match resolved.action.as_str() {
                 "setOpen" => Some("open"),
@@ -2283,6 +2724,26 @@ impl AgentRegistry {
             });
 
             if !already_revealed {
+                // Independently authorize every automatic revealer mutation so child
+                // credentials never bypass a confirm-gated or policy-restricted revealer.
+                let rev_confirm = effective_confirm(&revealer);
+                let rev_req = AgentActionRequest {
+                    r#ref: revealer.r#ref.clone(),
+                    component: revealer.component.clone(),
+                    label: read_label(&revealer),
+                    section: non_empty_opt(revealer.scope.section.as_deref()),
+                    action: resolved.action.clone(),
+                    args: resolved.args.clone(),
+                    confirm: rev_confirm,
+                };
+                if let Some(decider) = options.allow_decision {
+                    if decider(&rev_req) != AllowDecision::Allow {
+                        return false;
+                    }
+                } else if authorize_action(&rev_req, options.allow).is_err() {
+                    return false;
+                }
+
                 let Some(handler) = revealer
                     .actions
                     .iter()
@@ -3201,4 +3662,16 @@ fn infer_state_mutation(
         key: None,
         is_idempotent: false,
     }
+}
+
+static MONOTONIC_WALL_SECS: AtomicU64 = AtomicU64::new(0);
+
+fn now_unix_secs() -> u64 {
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    MONOTONIC_WALL_SECS
+        .fetch_max(wall, Ordering::Relaxed)
+        .max(wall)
 }

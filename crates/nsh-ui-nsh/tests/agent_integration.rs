@@ -859,6 +859,7 @@ fn agent_ipc_queue_skips_timed_out_requests_before_mutating() {
         registry,
         nsh_ui_nsh::AgentIpcOptions {
             socket_path: Some(sock.clone()),
+            exposure: nsh_ui_nsh::IpcExposurePolicy::Always,
             timeout: Some(std::time::Duration::from_millis(40)),
             ..Default::default()
         },
@@ -2780,4 +2781,116 @@ fn v09_status_parts_and_bind_text_input_integrate_with_parts_store() {
         ip.set_value("updated").expect("set_value via InputParts");
         assert_eq!(query_sig.get_untracked(), "updated");
     });
+}
+
+#[cfg(all(feature = "ipc-unix", unix))]
+#[test]
+fn ipc_host_approval_policy_blocks_remote_self_approval_until_host_approves() {
+    use nsh_ui_agent::ipc::{IpcClient, IpcId, IpcRequest};
+    use nsh_ui_nsh::{
+        AgentIpcOptions, AgentScope, ButtonPartsConfig, IpcExposurePolicy,
+        host_approval_confirm_policy, start_agent_ipc, use_agent_root, use_button_parts,
+        with_agent_scope,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let presses = Arc::new(AtomicUsize::new(0));
+    let pw = Arc::clone(&presses);
+    let harness = nsh_ui_nsh::AgentCoreHarness::mount(move || {
+        let _root = use_agent_root();
+        with_agent_scope(AgentScope::section("Governance"), move || {
+            let btn = use_button_parts(
+                ButtonPartsConfig::new("gov.purge", "Purge Cluster", move || {
+                    pw.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .confirm("Purge production cluster?"),
+            );
+            btn.bind_trigger(nsh_core::prelude::view())
+        })
+    });
+
+    let sock = std::env::temp_dir().join(format!(
+        "nsh-oob-approval-{}-{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&sock);
+
+    let registry = harness.registry().clone();
+    let (server, receiver) = start_agent_ipc(
+        registry.clone(),
+        AgentIpcOptions {
+            socket_path: Some(sock.clone()),
+            exposure: IpcExposurePolicy::Always,
+            allow_decision: Some(host_approval_confirm_policy()),
+            ..Default::default()
+        },
+    )
+    .expect("start_agent_ipc");
+
+    let client_sock = sock.clone();
+    let reg_for_host = registry.clone();
+    let client_handle = std::thread::spawn(move || {
+        let mut client = IpcClient::connect(&client_sock, Duration::from_secs(3)).unwrap();
+        let r1 = client
+            .send(&IpcRequest::new(
+                IpcId::Number(1),
+                "act",
+                json!({ "steps": [{ "ref": "gov.purge", "action": "press" }] }),
+            ))
+            .unwrap();
+        assert!(r1.ok);
+        let step1 = &r1.result.as_ref().unwrap()["results"][0];
+        assert_eq!(step1["error"], "pending-approval");
+        assert!(step1.get("confirmToken").is_none());
+        let approval_id = step1["approvalId"].as_str().unwrap().to_string();
+
+        let r2 = client
+            .send(&IpcRequest::new(
+                IpcId::Number(2),
+                "act",
+                json!({ "steps": [{ "ref": "gov.purge", "action": "press", "approvalId": approval_id }] }),
+            ))
+            .unwrap();
+        assert_eq!(
+            r2.result.as_ref().unwrap()["results"][0]["error"],
+            "pending-approval"
+        );
+
+        assert!(reg_for_host.approve_request(&approval_id));
+
+        let r3 = client
+            .send(&IpcRequest::new(
+                IpcId::Number(3),
+                "act",
+                json!({ "steps": [{ "ref": "gov.purge", "action": "press", "approvalId": approval_id }] }),
+            ))
+            .unwrap();
+        assert_eq!(r3.result.as_ref().unwrap()["results"][0]["ok"], true);
+
+        let r4 = client
+            .send(&IpcRequest::new(
+                IpcId::Number(4),
+                "act",
+                json!({ "steps": [{ "ref": "gov.purge", "action": "press", "approvalId": approval_id }] }),
+            ))
+            .unwrap();
+        assert_eq!(
+            r4.result.as_ref().unwrap()["results"][0]["error"],
+            "confirmation-denied"
+        );
+    });
+
+    while !client_handle.is_finished() {
+        receiver.pump_one(Duration::from_millis(5));
+    }
+    client_handle.join().unwrap();
+    server.shutdown();
+    let _ = std::fs::remove_file(&sock);
+    assert_eq!(presses.load(Ordering::SeqCst), 1);
 }
