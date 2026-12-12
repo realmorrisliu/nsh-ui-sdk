@@ -1,4 +1,6 @@
 import type { Align, Placement } from "nsh";
+import { fuzzyScore } from "../behaviors/fuzzy";
+import { createListbox } from "../behaviors/listbox";
 import {
   type LayerStack,
   type PopupOpenChangeReason,
@@ -185,40 +187,37 @@ export const combobox = definePrimitive({
       },
     });
 
-    const visibleItems = () => {
-      const q = context.store.get().query.trim().toLowerCase();
-      return itemOrder.items().filter((entry) => {
-        if (!q) return true;
-        const label = (entry.props.label ?? entry.key).toLowerCase();
-        return label.includes(q) || entry.key.toLowerCase().includes(q);
-      });
-    };
-
-    const moveHighlight = (delta: 1 | -1) => {
-      const list = visibleItems().filter((i) => !i.props.disabled);
-      if (list.length === 0) return;
-      const cur = context.store.get().highlighted;
-      const idx = cur ? list.findIndex((i) => i.key === cur) : -1;
-      const nextIdx =
-        idx < 0
-          ? delta > 0
-            ? 0
-            : list.length - 1
-          : (idx + delta + list.length) % list.length;
-      const target = list[nextIdx];
-      if (target) {
-        context.store.set({ highlighted: target.key });
-        target.ref?.reveal({ vertical: "nearest" });
-      }
-    };
-
-    const typeahead = createTypeahead({
+    const listbox = createListbox<string>({
       items: () =>
-        visibleItems().map((entry) => ({
+        itemOrder.items().map((entry) => ({
           key: entry.key,
           label: entry.props.label ?? entry.key,
           disabled: entry.props.disabled,
         })),
+      query: () => context.store.get().query,
+      highlighted: () => context.store.get().highlighted,
+      onHighlight: (key) => {
+        context.store.set({ highlighted: key });
+        if (key !== null) {
+          itemOrder.get(key)?.ref?.reveal({ vertical: "nearest" });
+        }
+      },
+      focusMode: "virtual",
+      loop: true,
+    });
+
+    const visibleItems = () =>
+      listbox
+        .filteredItems()
+        .map((item) => itemOrder.get(item.key))
+        .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
+
+    const moveHighlight = (delta: 1 | -1) => {
+      listbox.move(delta > 0 ? "next" : "prev");
+    };
+
+    const typeahead = createTypeahead({
+      items: () => listbox.filteredItems(),
       activeKey: () => context.store.get().highlighted,
       onMatch: (key) => {
         context.store.set({ highlighted: key });
@@ -226,11 +225,7 @@ export const combobox = definePrimitive({
     });
 
     const syncHighlightedToVisible = () => {
-      const visible = visibleItems().filter((i) => !i.props.disabled);
-      const cur = context.store.get().highlighted;
-      if (!cur || !visible.some((i) => i.key === cur)) {
-        context.store.set({ highlighted: visible[0]?.key ?? null });
-      }
+      listbox.syncHighlight();
     };
 
     const unsubStore = context.store.subscribe((changedKeys) => {
@@ -262,6 +257,7 @@ export const combobox = definePrimitive({
       internal: {
         popup,
         selection,
+        listbox,
         itemOrder,
         visibleItems,
         moveHighlight,
@@ -298,11 +294,10 @@ export const combobox = definePrimitive({
             part.api.internal.typeahead.onKeyDown(event);
             return;
           }
-          if (event.key === "ArrowDown") {
-            part.api.internal.moveHighlight(1);
-          } else if (event.key === "ArrowUp") {
-            part.api.internal.moveHighlight(-1);
-          } else if (event.key === "Enter") {
+          if (part.api.internal.listbox.onKeyDown(event)) {
+            return;
+          }
+          if (event.key === "Enter") {
             const hi = part.store.get().highlighted;
             if (hi) {
               part.api.internal.selection.replace(hi, {
@@ -343,14 +338,10 @@ export const combobox = definePrimitive({
         },
         onKeyDown: (event) => {
           if (isComposingKeyEvent(event)) return;
-          if (event.key === "ArrowDown") {
-            if (!state.open) {
-              part.api.setOpen(true, { reason: "input-change", event });
-            } else {
-              part.api.internal.moveHighlight(1);
-            }
-          } else if (event.key === "ArrowUp") {
-            part.api.internal.moveHighlight(-1);
+          if (event.key === "ArrowDown" && !state.open) {
+            part.api.setOpen(true, { reason: "input-change", event });
+          } else if (part.api.internal.listbox.onKeyDown(event)) {
+            return;
           } else if (event.key === "Enter") {
             const hi = part.store.get().highlighted;
             if (hi) {
@@ -399,15 +390,16 @@ export const combobox = definePrimitive({
         query: "*",
       }),
       present: (state, part) => {
-        const q = state.query.trim().toLowerCase();
+        const q = state.query.trim();
         if (!q) return true;
-        const label = (part.props.label ?? part.key).toLowerCase();
-        return label.includes(q) || part.key.toLowerCase().includes(q);
+        const label = part.props.label ?? part.key;
+        return fuzzyScore(label, q) > 0 || fuzzyScore(part.key, q) > 0;
       },
       state: (state, part) => {
-        const q = state.query.trim().toLowerCase();
-        const label = (part.props.label ?? part.key).toLowerCase();
-        const visible = !q || label.includes(q) || part.key.toLowerCase().includes(q);
+        const q = state.query.trim();
+        const label = part.props.label ?? part.key;
+        const visible =
+          !q || fuzzyScore(label, q) > 0 || fuzzyScore(part.key, q) > 0;
         return {
           selected: state.value === part.key,
           highlighted: state.highlighted === part.key,

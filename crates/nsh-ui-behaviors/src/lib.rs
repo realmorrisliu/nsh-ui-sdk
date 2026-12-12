@@ -5,9 +5,12 @@
 //! and headless test harnesses.
 
 pub mod details;
+pub mod fuzzy;
+pub mod listbox;
 pub mod popup;
 pub mod reorder;
 pub mod selection;
+pub mod spatial;
 pub mod typeahead;
 pub mod undo_stack;
 
@@ -15,6 +18,8 @@ pub use details::{
     ChangeDetails, ChangeOptions, ChangeSource, current_source, is_dismissal, resolve_source,
     with_source,
 };
+pub use fuzzy::{FuzzyMatch, fuzzy_filter, fuzzy_score};
+pub use listbox::{ListboxConfig, ListboxEngine, ListboxFocusMode, ListboxItem, ListboxMove};
 pub use popup::{
     DismissedLayer, LayerDismissReason, LayerStack, OpenChangeReason, PopupPresence, PopupState,
     PopupTransition,
@@ -24,6 +29,9 @@ pub use reorder::{
     compute_drag_delta, drop_index,
 };
 pub use selection::{ExtendOptions, SelectionMode, SelectionModel};
+pub use spatial::{
+    SpatialCandidate, SpatialDirection, SpatialRect, nearest_in_direction, spatial_move,
+};
 pub use typeahead::{
     DEFAULT_TYPEAHEAD_TIMEOUT, Typeahead, TypeaheadItem, is_typeahead_char, is_typeahead_key,
 };

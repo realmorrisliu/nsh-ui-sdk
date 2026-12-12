@@ -12,9 +12,9 @@
 - [x] B.3 Add Rust/TSX cancellation tests + Experiment 7 (instant queue unlock & 0 trailing step execution), run full CI, open PR B, and squash-merge to `main`.
 
 ## PR C — Core Behaviors (`fuzzyScore`, `spatialMove`, `ListboxEngine`)
-- [ ] C.1 Implement `fuzzy_score` / `fuzzy_filter`, `nearest_in_direction` / `spatial_move`, and `ListboxEngine` in `crates/nsh-ui-behaviors`.
-- [ ] C.2 Implement `fuzzyScore` / `fuzzyFilter`, `nearestInDirection` / `spatialMove`, and `createListbox` in `src/behaviors/` and reuse `createListbox` in `src/primitives/combobox.ts` and `src/primitives/select.ts` (DRY).
-- [ ] C.3 Add parity unit tests across Rust & TSX, run full CI, open PR C, and squash-merge to `main`.
+- [x] C.1 Implement `fuzzy_score` / `fuzzy_filter`, `nearest_in_direction` / `spatial_move`, and `ListboxEngine` in `crates/nsh-ui-behaviors`.
+- [x] C.2 Implement `fuzzyScore` / `fuzzyFilter`, `nearestInDirection` / `spatialMove`, and `createListbox` in `src/behaviors/` and reuse `createListbox` in `src/primitives/combobox.ts` and `src/primitives/select.ts` (DRY).
+- [x] C.3 Add parity unit tests across Rust & TSX, run full CI, open PR C, and squash-merge to `main`.
 
 ## PR D — Desktop Primitives & Native Parts (`Slider`/`NumberField`, `Accordion`/`Tree`, `CommandPalette`)
 - [ ] D.1 Implement `Slider` & `NumberField` in TSX (`src/primitives/`) and Rust (`crates/nsh-ui-nsh/src/parts/`).
