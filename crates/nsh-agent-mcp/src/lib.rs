@@ -1518,7 +1518,7 @@ impl McpBridge {
             }
         }
 
-        const POLL_INTERVAL: Duration = Duration::from_millis(50);
+        const POLL_INTERVAL: Duration = Duration::from_millis(25);
         let mut next_poll = Instant::now() + POLL_INTERVAL;
 
         loop {

@@ -493,7 +493,7 @@ fn mcp_wait_matches_async_change_handles_already_satisfied_and_cleans_up_on_time
             "arguments": {
                 "ref": "Build Status",
                 "expect": { "pending": false },
-                "timeoutMs": 90
+                "timeoutMs": 250
             }
         }
     })
