@@ -48,6 +48,7 @@ import {
 } from "nsh-ui-sdk/testing";
 import actSynonymsFixture from "../../spec/fixtures/act-synonyms.json";
 import actV03Fixture from "../../spec/fixtures/act-v03.json";
+import behaviorsCoreFixture from "../../spec/fixtures/behaviors-core.json";
 import guardrailsFixture from "../../spec/fixtures/guardrails.json";
 import ipcWireFixture from "../../spec/fixtures/ipc-wire.json";
 import offpageRevealsFixture from "../../spec/fixtures/offpage-reveals.json";
@@ -1793,4 +1794,51 @@ test("core behaviors: fuzzyScore/fuzzyFilter, spatialMove/nearestInDirection, an
   expect(lb.move("last")).toBe("open");
   expect(lb.onKeyDown({ key: "PageUp" })).toBe(true);
   expect(hi).toBe("settings");
+});
+
+test("spec/fixtures/behaviors-core.json golden vectors match Rust verbatim across fuzzy, spatial, and listbox", () => {
+  for (const c of behaviorsCoreFixture.fuzzyScoreCases) {
+    const actual = fuzzyScore(c.text, c.query);
+    expect(Math.abs(actual - c.expected)).toBeLessThanOrEqual(1e-9);
+  }
+  for (const c of behaviorsCoreFixture.fuzzyFilterCases) {
+    const actual = fuzzyFilter(c.items, c.query).map((m) => m.item);
+    expect(actual).toEqual(c.expectedOrder);
+  }
+  for (const c of behaviorsCoreFixture.spatialCases) {
+    const dir = c.direction as "up" | "down" | "left" | "right";
+    const actual =
+      "origin" in c && c.origin
+        ? nearestInDirection(c.origin, c.candidates, dir)
+        : spatialMove(c.candidates, (c as { currentKey?: string | null }).currentKey, dir);
+    expect(actual).toBe(c.expected);
+  }
+  for (const c of behaviorsCoreFixture.listboxCases) {
+    let query = "";
+    let hi: string | null = null;
+    const lb = createListbox<string>({
+      items: () => c.items,
+      query: () => query,
+      highlighted: () => hi,
+      onHighlight: (k) => {
+        hi = k;
+      },
+      loop: c.loop,
+      pageSize: c.pageSize,
+    });
+    lb.syncHighlight();
+    for (const step of c.steps) {
+      if (step.op === "query") {
+        query = (step as { value: string }).value;
+        const firstEnabled = lb.filteredItems().find((i) => !i.disabled);
+        hi = firstEnabled?.key ?? null;
+      } else if (step.op === "move") {
+        lb.move((step as { cmd: "next" | "prev" | "first" | "last" | "pageUp" | "pageDown" }).cmd);
+      }
+      if ("expectFiltered" in step && step.expectFiltered) {
+        expect(lb.filteredItems().map((i) => i.key)).toEqual(step.expectFiltered);
+      }
+      expect(hi).toBe(step.expectHighlighted);
+    }
+  }
 });
