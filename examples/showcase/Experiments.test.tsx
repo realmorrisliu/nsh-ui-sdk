@@ -328,3 +328,72 @@ test("Experiment 4 (P3 Dual-Track on Live Shipyard Showcase): testID bridges sem
   await app.waitFor("Pipeline Queue");
   console.log("[Exp4] live Shipyard dual-track id:shipyard.tabs.{security,pipeline} verified");
 });
+
+test("Experiment 6 (Secret Anti-Side-Channel): eliminates guessing oracle (100% -> 0%), redacts secret errors, and omits secret controls from offPage", async () => {
+  const agent = createAgent();
+  const realPin = "482913";
+  let activeTab = "creds";
+
+  const unregTabs = registerExternal({
+    id: "exp6-tabs",
+    explicitId: true,
+    component: "tabs",
+    label: () => "Vault Tabs",
+    reveals: true,
+    state: () => ({ value: activeTab }),
+    actions: {
+      setValue: (v: string) => {
+        activeTab = v;
+      },
+    },
+  });
+
+  // Controlled secret input that ignores writes (exposes any `isIdempotent`/`did-not-take` oracle).
+  const unregPin = registerExternal({
+    id: "exp6-pin",
+    explicitId: true,
+    component: "input",
+    label: () => "Vault PIN",
+    secret: true,
+    revealBy: "exp6-tabs",
+    revealValue: "creds",
+    error: () => `PIN ${realPin} must be rotated`,
+    state: () => ({ value: realPin }),
+    actions: {
+      setValue: () => true,
+    },
+  });
+
+  try {
+    // 1. Secret error text MUST be redacted in snapshot (0% leakage).
+    const snap = agent.snapshot();
+    const pinComp = snap.find((c) => c.label === "Vault PIN")!;
+    expect(pinComp.value).toBe(REDACTED);
+    expect(pinComp.error).toBe(REDACTED);
+    expect(JSON.stringify(pinComp)).not.toContain(realPin);
+
+    // 2. Run 20 guesses (19 wrong + 1 exact match) -> every single response is identical!
+    const signatures = new Set<string>();
+    for (let i = 0; i < 20; i++) {
+      const guess = i === 13 ? realPin : String(100000 + i);
+      const batch = await agent.actBatch([
+        { ref: "Vault PIN", action: "setValue", args: [guess] },
+      ]);
+      expect(batch.ok).toBe(true);
+      expect(JSON.stringify(batch)).not.toContain(realPin);
+      signatures.add(JSON.stringify(batch));
+    }
+    expect(signatures.size).toBe(1);
+
+    // 3. Unmounting a secret control leaves NO offPage entry behind.
+    unregPin();
+    const afterUnmount = agent.snapshot({ includeOffPage: true });
+    expect(afterUnmount.some((c) => c.label === "Vault PIN")).toBe(false);
+    console.log(
+      `[Exp6] secretOracleDistinguishable: 0/20 (uniqueSignatures=${signatures.size}) | secretErrorLeaked: false | secretRetainedOffPage: false`
+    );
+  } finally {
+    unregPin();
+    unregTabs();
+  }
+});

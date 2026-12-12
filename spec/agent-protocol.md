@@ -83,7 +83,9 @@ A component is **secret** if ANY of the following hold:
 - `options.masked === true`
 
 When secret:
-1. In `snapshot()` and `query()`, the state keys `value`, `values`, `query`, `checked`, and `pressed` MUST be replaced with the literal string `"[redacted]"` (if present/defined).
+1. In `snapshot()` and `query()`, the state keys `value`, `values`, `query`, `checked`, `pressed`, and non-empty `error` MUST be replaced with the literal string `"[redacted]"` (if present/defined).
+2. In `observe()` / `ActResult.changes`, both `value` and `previous` MUST be replaced with `"[redacted]"`.
+3. **Anti-side-channel rule:** Writing to a secret control MUST NOT compare caller arguments against the held raw value for idempotency, `did-not-take`, or silent-diff synthesis (preventing value-guessing oracles), and secret controls MUST NOT be retained in `offPage` after unmounting.
 2. In `snapshot()` and `query()`, `text` (if non-empty) MUST be replaced with `["[redacted]"]`.
 3. In `observe()` / `subscribe()`, both `ObservedChange.value` and `ObservedChange.previous` MUST be replaced with `"[redacted]"`.
 4. `act()` MAY still write new values (e.g., typing a secret), subject to all other guardrails, while continuing to redact any resulting snapshot or observed change.

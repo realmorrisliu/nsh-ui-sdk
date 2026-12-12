@@ -470,7 +470,9 @@ function serializeEntry(entry: RegistryEntry): AgentComponent {
         } else if (k === "pending") {
           if (v === true) out.pending = true;
         } else if (k === "error") {
-          if (typeof v === "string" && v.length > 0) out.error = v;
+          if (typeof v === "string" && v.length > 0) {
+            out.error = secret ? REDACTED : v;
+          }
         } else if (k === "disabled") {
           if (v === true) out.disabled = true;
         } else if (!RESERVED_COMPONENT_FIELDS.has(k)) {
@@ -495,7 +497,7 @@ function serializeEntry(entry: RegistryEntry): AgentComponent {
     if (entry.external.error) {
       const err = entry.external.error();
       if (typeof err === "string" && err.length > 0) {
-        out.error = err;
+        out.error = secret ? REDACTED : err;
       } else {
         delete out.error;
       }
@@ -511,7 +513,9 @@ function serializeEntry(entry: RegistryEntry): AgentComponent {
         if (key === "pending") {
           if (val === true) out.pending = true;
         } else if (key === "error") {
-          if (typeof val === "string" && val.length > 0) out.error = val;
+          if (typeof val === "string" && val.length > 0) {
+            out.error = secret ? REDACTED : val;
+          }
         } else if (key === "disabled") {
           if (val === true) out.disabled = true;
         } else {
@@ -749,7 +753,13 @@ function handleEntryUnmount(entry: RegistryEntry) {
   const immediateRevealer =
     revealChain.length > 0 ? revealChain[revealChain.length - 1] : undefined;
 
-  if (!isHidden(entry) && immediateRevealer && revealerExists(immediateRevealer)) {
+  // Never retain `secret` controls in `offPage` once they leave the page.
+  if (
+    !isHidden(entry) &&
+    !isSecret(entry) &&
+    immediateRevealer &&
+    revealerExists(immediateRevealer)
+  ) {
     const snap = serializeEntry(entry);
     snap.offPage = true;
     delete snap.testId;
@@ -1598,6 +1608,30 @@ interface MutationCheck {
 }
 
 function inferStateMutation(
+  resolvedAction: string,
+  finalArgs: readonly unknown[],
+  beforeState: Record<string, unknown>,
+  entry: RegistryEntry
+): MutationCheck {
+  const check = inferStateMutationInner(
+    resolvedAction,
+    finalArgs,
+    beforeState,
+    entry
+  );
+  // Never compare caller arguments against a `secret` control's raw value
+  // (`isIdempotent` / `did-not-take` would act as a value-guessing oracle).
+  if (isSecret(entry) && check.key && REDACTED_FIELDS.has(check.key)) {
+    return {
+      verifiable: false,
+      key: check.key,
+      isIdempotent: false,
+    };
+  }
+  return check;
+}
+
+function inferStateMutationInner(
   resolvedAction: string,
   finalArgs: readonly unknown[],
   beforeState: Record<string, unknown>,
@@ -2847,18 +2881,16 @@ export function createAgentRegistryApi(): Agent {
             for (const key of keys) {
               if (RESERVED_COMPONENT_FIELDS.has(key)) continue;
               if (observerWrittenKeys.has(`${ref}:${key}`)) continue;
+              // Never compare raw secret values in silent diff synthesis so guessing
+              // a secret field's value cannot use `changes` as an equality oracle.
+              if (secretEvent && REDACTED_FIELDS.has(key)) continue;
               const alreadyEmitted = changes
                 .slice(stepChangeStart)
                 .some((ev) => ev.ref === ref && ev.key === key);
               if (alreadyEmitted) continue;
-              const rawPrev = normalizeEndpoint(key, before.raw);
-              const rawNext = normalizeEndpoint(key, after.raw);
               const serPrev = normalizeEndpoint(key, before.state);
               const serNext = normalizeEndpoint(key, after.state);
-              const changed = secretEvent
-                ? !sameSlotState(rawPrev, rawNext)
-                : !sameSlotState(serPrev, serNext);
-              if (!changed) continue;
+              if (sameSlotState(serPrev, serNext)) continue;
               changes.push({
                 ref,
                 component: after.comp.component,
