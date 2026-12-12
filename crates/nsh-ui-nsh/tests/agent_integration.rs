@@ -2930,3 +2930,123 @@ fn desktop_parts_slider_number_field_accordion_tree_and_command_palette_parity()
         assert!(!palette_parts.is_open());
     });
 }
+
+#[test]
+fn popover_tooltip_and_table_parts_support_sorting_selection_and_agent_bridge() {
+    use nsh_core::prelude::{ParentElement, signal, view};
+    use nsh_ui_behaviors::SelectionMode;
+    use nsh_ui_nsh::{
+        AgentCoreHarness, PopoverPartsConfig, SortDirection, TableParts, TablePartsConfig,
+        TableRowMeta, TooltipPartsConfig, use_popover_parts, use_table_parts, use_tooltip_parts,
+    };
+
+    let table_slot: Arc<Mutex<Option<TableParts>>> = Arc::new(Mutex::new(None));
+    let table_slot_w = Arc::clone(&table_slot);
+
+    let mut harness = AgentCoreHarness::mount(move || {
+        let pop_open = signal(false);
+        let tip_open = signal(false);
+        let pop = use_popover_parts(PopoverPartsConfig::from_signal(
+            "pop.info",
+            "Build Info",
+            pop_open,
+        ));
+        let tip = use_tooltip_parts(TooltipPartsConfig::from_signal(
+            "tip.help",
+            "Help Hint",
+            "Press Cmd+K to search",
+            tip_open,
+        ));
+        let tbl = use_table_parts(
+            TablePartsConfig::new(
+                "jobs.table",
+                "Jobs Table",
+                vec![
+                    TableRowMeta::new("r1", "Build macOS"),
+                    TableRowMeta::new("r2", "Sign Binary").disabled(true),
+                    TableRowMeta::new("r3", "Publish"),
+                ],
+            )
+            .interactive_grid(true)
+            .selection_mode(SelectionMode::Multiple),
+        );
+        let root = view()
+            .child(pop.bind_trigger(view()))
+            .child(pop.bind_content(view()))
+            .child(tip.bind_content(view()))
+            .child(
+                tbl.bind_root(
+                    view()
+                        .child(tbl.bind_row_group(view().child(tbl.bind_column_header(
+                            view(),
+                            "name",
+                            "Name",
+                        ))))
+                        .child(tbl.bind_row_group(view().child(tbl.bind_row(
+                            view().child(tbl.bind_cell(view())),
+                            "r1",
+                            "Build macOS",
+                        )))),
+                ),
+            );
+        *table_slot_w.lock().unwrap() = Some(tbl);
+        root
+    });
+
+    let tbl_parts = table_slot.lock().unwrap().clone().expect("table mounted");
+    harness.with_agent(move |registry| {
+        let res = registry.act_batch(
+            &[
+                AgentStep::new("pop.info", "open"),
+                AgentStep::new("tip.help", "open"),
+                AgentStep::new("jobs.table", "sort")
+                    .with_arg(json!("name"))
+                    .with_arg(json!("desc")),
+                AgentStep::new("jobs.table", "toggleRow").with_arg(json!("r1")),
+                AgentStep::new("jobs.table", "toggleRow").with_arg(json!("r3")),
+            ],
+            ActOptions::default(),
+        );
+        assert!(res.ok, "overlay/table act_batch failed: {res:?}");
+
+        let snap = registry.snapshot(&nsh_ui_agent::AgentSnapshotOptions::default());
+        let pop = snap
+            .iter()
+            .find(|c| c.label.as_deref() == Some("Build Info"))
+            .unwrap();
+        assert_eq!(pop.state.get("open"), Some(&json!(true)));
+
+        let tip = snap
+            .iter()
+            .find(|c| c.label.as_deref() == Some("Help Hint"))
+            .unwrap();
+        assert_eq!(tip.state.get("open"), Some(&json!(true)));
+        assert_eq!(tip.text, Some(vec!["Press Cmd+K to search".to_string()]));
+
+        let tbl = snap
+            .iter()
+            .find(|c| c.label.as_deref() == Some("Jobs Table"))
+            .unwrap();
+        assert_eq!(tbl.state.get("sortBy"), Some(&json!("name")));
+        assert_eq!(tbl.state.get("sortDirection"), Some(&json!("desc")));
+        assert_eq!(tbl.state.get("selectedRows"), Some(&json!(["r1", "r3"])));
+        assert_eq!(tbl.state.get("rowCount"), Some(&json!(3)));
+
+        // Disabled row selection is rejected cleanly.
+        let bad = registry.act(
+            &[AgentStep::new("jobs.table", "selectRow").with_arg(json!("r2"))],
+            None,
+        );
+        assert!(!bad[0].ok);
+
+        // Sort cycle asc -> desc -> none works through Parts API too.
+        tbl_parts.toggle_sort("status").unwrap();
+        assert_eq!(tbl_parts.sort_by().as_deref(), Some("status"));
+        assert_eq!(tbl_parts.sort_direction(), Some(SortDirection::Asc));
+        tbl_parts.toggle_sort("status").unwrap();
+        assert_eq!(tbl_parts.sort_direction(), Some(SortDirection::Desc));
+        tbl_parts.toggle_sort("status").unwrap();
+        assert_eq!(tbl_parts.sort_by(), None);
+        assert_eq!(tbl_parts.sort_direction(), None);
+    });
+}

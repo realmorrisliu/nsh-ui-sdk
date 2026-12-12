@@ -10,13 +10,17 @@ import {
   createSelectController,
   createStatusController,
   createSwitchController,
+  dataGrid,
   disclosure,
   numberField,
+  popover,
   select,
   slider,
   status,
   switch as switchAlias,
   switchControl,
+  table,
+  tooltip,
   tree,
 } from "nsh-ui-sdk/primitives";
 import {
@@ -579,5 +583,90 @@ test("desktop primitives: slider, numberField, accordion, tree, and composed com
     acc.destroy();
     nf.destroy();
     sl.destroy();
+  }
+});
+
+test("overlay & data primitives: popover, tooltip, and table/dataGrid support hover/focus, sorting, multi-select, and native roles", async () => {
+  expect(dataGrid).toBe(table);
+  const agent = createAgent();
+
+  const pop = popover.create({
+    id: "ov-pop",
+    accessibilityLabel: "Inspector Popover",
+  });
+  const tip = tooltip.create({
+    id: "ov-tip",
+    accessibilityLabel: "Shortcut Hint",
+    text: "Press Cmd+K",
+  });
+  const tbl = table.create({
+    id: "dg-jobs",
+    role: "grid",
+    selectionMode: "multiple",
+    accessibilityLabel: "Build Jobs",
+  });
+  const unbindR1 = tbl.bindRef(
+    tbl.part("row", { value: "r1", label: "Build", order: 0 }),
+    createMockViewRef("r1")
+  );
+  const unbindR2 = tbl.bindRef(
+    tbl.part("row", { value: "r2", label: "Locked", disabled: true, order: 1 }),
+    createMockViewRef("r2")
+  );
+  const unbindR3 = tbl.bindRef(
+    tbl.part("row", { value: "r3", label: "Deploy", order: 2 }),
+    createMockViewRef("r3")
+  );
+
+  try {
+    // Tooltip opens on hover/focus and dismisses on Escape
+    const tipTrigger = tip.part("trigger", {});
+    tip.slots.trigger.bindings!(tip.store.get(), tipTrigger).onMouseEnter?.(
+      {} as never
+    );
+    expect(tip.api.isOpen()).toBe(true);
+    tip.slots.trigger.bindings!(tip.store.get(), tipTrigger).onKeyDown?.(
+      createKeyEvent("Escape")
+    );
+    expect(tip.api.isOpen()).toBe(false);
+
+    // Column sort cycles asc -> desc -> null
+    const colName = tbl.part("columnHeader", { value: "name", label: "Name" });
+    tbl.slots.columnHeader.press!(colName, undefined);
+    expect(tbl.api.getSortBy()).toBe("name");
+    expect(tbl.api.getSortDirection()).toBe("asc");
+    tbl.slots.columnHeader.press!(colName, undefined);
+    expect(tbl.api.getSortDirection()).toBe("desc");
+    tbl.slots.columnHeader.press!(colName, undefined);
+    expect(tbl.api.getSortBy()).toBe(null);
+    expect(tbl.api.getSortDirection()).toBe(null);
+
+    // Agent Bridge actions work across Popover, Tooltip, and Table
+    const batch = await agent.actBatch([
+      { ref: "Inspector Popover", action: "open" },
+      { ref: "Shortcut Hint", action: "open" },
+      { ref: "Build Jobs", action: "sort", args: ["name", "asc"] },
+      { ref: "Build Jobs", action: "toggleRow", args: ["r1"] },
+      { ref: "Build Jobs", action: "toggleRow", args: ["r3"] },
+    ]);
+    expect(batch.ok).toBe(true);
+    expect(pop.api.isOpen()).toBe(true);
+    expect(tip.api.isOpen()).toBe(true);
+    expect(tbl.api.getSelectedRows()).toEqual(["r1", "r3"]);
+
+    // Verify native nsh 0.9.0 roles on Table/DataGrid & Popover
+    expect(tbl.slots.root.bindings!(tbl.store.get(), tbl.part("root", {})).role).toBe("grid");
+    expect(tbl.slots.headerGroup.bindings!(tbl.store.get(), tbl.part("headerGroup", {})).role).toBe("rowgroup");
+    expect(tbl.slots.columnHeader.bindings!(tbl.store.get(), colName).role).toBe("columnheader");
+    expect(tbl.slots.row.bindings!(tbl.store.get(), tbl.part("row", { value: "r1" })).role).toBe("row");
+    expect(tbl.slots.cell.bindings!(tbl.store.get(), tbl.part("cell", {})).role).toBe("cell");
+    expect(pop.slots.content.bindings!(pop.store.get(), pop.part("content", {})).role).toBe("dialog");
+  } finally {
+    unbindR3();
+    unbindR2();
+    unbindR1();
+    tbl.destroy();
+    tip.destroy();
+    pop.destroy();
   }
 });

@@ -121,3 +121,29 @@ export {
   type CommandPaletteOptions,
   type CommandPaletteState,
 } from "./command-palette";
+export {
+  createPopoverController,
+  createTooltipController,
+  popover,
+  tooltip,
+  type PopoverController,
+  type PopoverOptions,
+  type PopoverState,
+  type TooltipChangeReason,
+  type TooltipController,
+  type TooltipOptions,
+  type TooltipState,
+} from "./overlay";
+export {
+  createTableController,
+  dataGrid,
+  table,
+  type SortDirection,
+  type TableChangeReason,
+  type TableColumnSlotProps,
+  type TableController,
+  type TableOptions,
+  type TableRowSlotProps,
+  type TableSelectionMode,
+  type TableState,
+} from "./table";

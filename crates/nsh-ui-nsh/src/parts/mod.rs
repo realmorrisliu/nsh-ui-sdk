@@ -19,10 +19,12 @@ mod disclosure;
 mod hierarchy;
 mod input;
 mod list;
+mod overlay;
 mod range;
 mod select;
 mod status;
 mod switch;
+mod table;
 mod tabs;
 
 pub use button::{ButtonParts, ButtonPartsConfig, use_button_parts};
@@ -38,6 +40,10 @@ pub use hierarchy::{
 };
 pub use input::{InputParts, InputPartsConfig, use_input_parts};
 pub use list::{ListParts, ListPartsConfig, use_list_parts};
+pub use overlay::{
+    PopoverParts, PopoverPartsConfig, TooltipParts, TooltipPartsConfig, use_popover_parts,
+    use_tooltip_parts,
+};
 pub use range::{
     NumberFieldParts, RangePartsConfig, SliderParts, clamp_and_snap, use_number_field_parts,
     use_slider_parts,
@@ -45,6 +51,7 @@ pub use range::{
 pub use select::{SelectParts, SelectPartsConfig, use_select_parts};
 pub use status::{StatusParts, StatusPartsConfig, use_status_parts};
 pub use switch::{SwitchParts, SwitchPartsConfig, use_switch_parts};
+pub use table::{SortDirection, TableParts, TablePartsConfig, TableRowMeta, use_table_parts};
 pub use tabs::{TabsParts, TabsPartsConfig, use_tabs_parts};
 
 use std::collections::BTreeMap;
