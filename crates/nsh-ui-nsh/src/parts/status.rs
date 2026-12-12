@@ -145,6 +145,7 @@ pub struct StatusParts {
     label: String,
     handle: Option<AgentControlHandle>,
     disabled_fn: Option<BoolPredicate>,
+    test_id_bindings: TestIdBindingSlot,
 }
 
 impl StatusParts {
@@ -152,20 +153,51 @@ impl StatusParts {
         &self.id
     }
 
+    /// Overrides the shared `test_id` used by [`Self::bind_status_with_test_id`]
+    /// (defaults to [`Self::id`]).
+    pub fn with_test_id(self, test_id: impl Into<String>) -> Self {
+        set_custom_test_id(&self.test_id_bindings, &test_id.into());
+        self
+    }
+
+    fn effective_test_id(&self) -> String {
+        effective_test_id_for(&self.test_id_bindings, &self.id)
+    }
+
     pub fn handle(&self) -> Option<&AgentControlHandle> {
         self.handle.as_ref()
     }
 
-    /// Attaches `Summary` ARIA role, label, and disabled state onto a summary container view.
-    pub fn bind_status<V: Accessible>(&self, view: V) -> V {
+    fn bind_status_inner<V: Accessible>(
+        &self,
+        view: V,
+        test_id_guard: Option<TestIdBindingGuard>,
+    ) -> V {
         let disabled_fn = self.disabled_fn.clone();
         view.accessible(true)
             .role(AccessibilityRole::Summary)
             .label(SharedString::from(self.label.clone()))
-            .accessibility_state(move || AccessibilityState {
-                disabled: disabled_fn.as_ref().is_some_and(|f| f()),
-                ..Default::default()
+            .accessibility_state(move || {
+                if let Some(ref g) = test_id_guard {
+                    g.mark_mounted();
+                }
+                AccessibilityState {
+                    disabled: disabled_fn.as_ref().is_some_and(|f| f()),
+                    ..Default::default()
+                }
             })
+    }
+
+    /// Attaches `Summary` ARIA role, label, and disabled state onto a summary container view.
+    pub fn bind_status<V: Accessible>(&self, view: V) -> V {
+        self.bind_status_inner(view, None)
+    }
+
+    /// Attaches `Summary` ARIA role, label, shared `test_id` (defaulting to [`Self::id`]), and disabled state onto an interactive summary container view.
+    pub fn bind_status_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
+        let tid = self.effective_test_id();
+        let guard = TestIdBindingGuard::acquire(&self.test_id_bindings, &tid);
+        self.bind_status_inner(view, Some(guard)).test_id(&tid)
     }
 }
 
@@ -177,10 +209,16 @@ pub fn use_status_parts(config: StatusPartsConfig) -> StatusParts {
     let scope = scope_for(config.section.as_deref(), config.reveal_by.as_ref());
     let disabled_ui = config.disabled_fn.clone();
 
+    let test_id_bindings = new_test_id_slot();
+    let test_id_fn_provider = test_id_provider(&test_id_bindings);
+
+    let pending_obs = config.pending_fn.clone();
+    let error_obs = config.error_fn.clone();
     let handle = with_agent_scope(scope, move || {
         let state_fn = Arc::clone(&config.state_fn);
         let mut desc = ComponentDescriptor::new(config.component)
             .id(config.id)
+            .test_id_fn(test_id_fn_provider)
             .label(config.label)
             .auto_observe(true)
             .state_fn(move || state_fn());
@@ -197,26 +235,26 @@ pub fn use_status_parts(config: StatusPartsConfig) -> StatusParts {
         if let Some(hf) = config.hidden_fn {
             desc = desc.hidden_fn(move || hf());
         }
-        if let Some(pf) = config.pending_fn.clone() {
+        if let Some(pf) = config.pending_fn {
             desc = desc.pending_fn(move || pf());
         }
-        if let Some(ef) = config.error_fn.clone() {
+        if let Some(ef) = config.error_fn {
             desc = desc.error_fn(move || ef());
         }
         for (name, runner) in config.actions {
             desc = desc.action_with_context(name, move |ctx, args| runner(ctx, args));
         }
 
-        let h = register_control(desc);
-        attach_status_observers(&h, config.pending_fn, config.error_fn);
-        h
+        register_control(desc)
     });
+    attach_status_observers(&handle, pending_obs, error_obs);
 
     let parts = StatusParts {
         id: part_id.clone(),
         label,
         handle,
         disabled_fn: disabled_ui,
+        test_id_bindings,
     };
     register_part_handle(&part_id, parts.clone());
     parts

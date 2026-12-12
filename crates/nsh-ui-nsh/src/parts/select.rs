@@ -17,6 +17,7 @@ pub struct SelectPartsConfig {
     get: StringOptGetter,
     on_select: StringSetter,
     on_select_args: Option<ContextActionRunner>,
+    on_clear: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     on_before_set: Option<StringBeforeHook>,
     extra_state_fn: Option<ExtraStateProvider>,
     disabled_fn: Option<BoolPredicate>,
@@ -51,6 +52,7 @@ impl SelectPartsConfig {
             get: Arc::new(get),
             on_select: Arc::new(on_select),
             on_select_args: None,
+            on_clear: None,
             on_before_set: None,
             extra_state_fn: None,
             disabled_fn: None,
@@ -149,6 +151,17 @@ impl SelectPartsConfig {
         self
     }
 
+    /// Opt-in callback allowing this select to return to an unselected (`None`) state.
+    /// Registers the canonical `"clearSelection"` agent action so initial selections can
+    /// be cleared directly or undone by [`nsh_ui_agent::AgentHistory`].
+    pub fn on_clear<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.on_clear = Some(Arc::new(f));
+        self
+    }
+
     pub fn on_before_set<F>(mut self, f: F) -> Self
     where
         F: Fn(&str) -> bool + Send + Sync + 'static,
@@ -211,15 +224,32 @@ impl SelectPartsConfig {
 /// `RovingFocus`, accessibility props, and `AgentRegistry`.
 #[derive(Clone)]
 pub struct SelectParts {
+    id: String,
     handle: Option<AgentControlHandle>,
     roving: RovingFocus,
     orientation: RovingOrientation,
     get: StringOptGetter,
     on_select: StringSetter,
     on_before_set: Option<StringBeforeHook>,
+    test_id_bindings: TestIdBindingSlot,
 }
 
 impl SelectParts {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Overrides the shared `test_id` used by [`Self::bind_group_with_test_id`]
+    /// (defaults to [`Self::id`]).
+    pub fn with_test_id(self, test_id: impl Into<String>) -> Self {
+        set_custom_test_id(&self.test_id_bindings, &test_id.into());
+        self
+    }
+
+    fn effective_test_id(&self) -> String {
+        effective_test_id_for(&self.test_id_bindings, &self.id)
+    }
+
     pub fn handle(&self) -> Option<&AgentControlHandle> {
         self.handle.as_ref()
     }
@@ -254,6 +284,19 @@ impl SelectParts {
     pub fn bind_group<V: Accessible>(&self, view: V) -> V {
         view.role(AccessibilityRole::Radiogroup)
             .accessibility_orientation(axis_for_orientation(self.orientation))
+    }
+
+    /// Attaches radiogroup ARIA role, shared `test_id` (defaulting to [`Self::id`]), and orientation to an interactive option container.
+    pub fn bind_group_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
+        let tid = self.effective_test_id();
+        let test_id_guard = TestIdBindingGuard::acquire(&self.test_id_bindings, &tid);
+        let axis = axis_for_orientation(self.orientation);
+        view.role(AccessibilityRole::Radiogroup)
+            .test_id(&tid)
+            .accessibility_orientation(move || {
+                test_id_guard.mark_mounted();
+                axis
+            })
     }
 
     /// Binds a custom option button view with `Option` role, label, reactive
@@ -295,6 +338,19 @@ impl SelectParts {
 
         member.bind(bound)
     }
+
+    /// Binds a custom option item view and attaches the derived `<testId>.<key>` selector
+    /// for dual-track `nsh test --attach` workflows (`id:<testId>.<key>`).
+    pub fn bind_option_with_test_id<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        key: impl Into<String>,
+        label: impl Into<SharedString>,
+    ) -> V {
+        let key = key.into();
+        let item_tid = format!("{}.{key}", self.effective_test_id());
+        self.bind_option(view, key, label).test_id(&item_tid)
+    }
 }
 
 /// Mounts a [`SelectParts`] controller on the ambient [`AgentRegistry`] and active `Owner`.
@@ -314,9 +370,12 @@ pub fn use_select_parts(config: SelectPartsConfig) -> SelectParts {
     let extra_state = config.extra_state_fn.clone();
     let closed = config.closed;
 
+    let test_id_bindings = new_test_id_slot();
+
     let handle = with_agent_scope(scope, || {
         let mut desc = ComponentDescriptor::new("select")
             .id(config.id)
+            .test_id_fn(test_id_provider(&test_id_bindings))
             .label(config.label)
             .closed(closed)
             .auto_observe(true)
@@ -376,6 +435,9 @@ pub fn use_select_parts(config: SelectPartsConfig) -> SelectParts {
             })
         };
 
+        if let Some(clear_cb) = config.on_clear {
+            desc = desc.action("clearSelection", move |_| outcome_from_result(clear_cb()));
+        }
         if let Some(prompt) = config.confirm {
             desc = desc.confirm(prompt);
         }
@@ -409,12 +471,14 @@ pub fn use_select_parts(config: SelectPartsConfig) -> SelectParts {
     provide_roving_focus(roving.clone());
 
     let parts = SelectParts {
+        id: part_id.clone(),
         handle,
         roving,
         orientation: config.roving_options.orientation,
         get: get_val,
         on_select: set_ui,
         on_before_set: before_ui,
+        test_id_bindings,
     };
     register_part_handle(&part_id, parts.clone());
     parts

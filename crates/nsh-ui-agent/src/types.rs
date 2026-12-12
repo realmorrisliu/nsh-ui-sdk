@@ -66,6 +66,8 @@ pub struct AgentComponent {
     pub component: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(rename = "testId", default, skip_serializing_if = "Option::is_none")]
+    pub test_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

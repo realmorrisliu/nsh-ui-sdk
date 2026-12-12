@@ -204,6 +204,7 @@ pub struct ComponentDescriptor {
     pub id: Option<String>,
     pub component: String,
     pub label: Option<LabelFn>,
+    pub test_id: Option<LabelFn>,
     pub state: StateFn,
     pub actions: Vec<(String, ActionHandler)>,
     context_actions: Vec<(String, ContextActionHandler)>,
@@ -230,6 +231,7 @@ impl ComponentDescriptor {
             id: None,
             component: component.into(),
             label: None,
+            test_id: None,
             state: Arc::new(BTreeMap::new),
             actions: Vec::new(),
             context_actions: Vec::new(),
@@ -267,6 +269,20 @@ impl ComponentDescriptor {
         F: Fn() -> Option<String> + Send + Sync + 'static,
     {
         self.label = Some(Arc::new(f));
+        self
+    }
+
+    pub fn test_id(mut self, test_id: impl Into<String>) -> Self {
+        let test_id = test_id.into();
+        self.test_id = Some(Arc::new(move || Some(test_id.clone())));
+        self
+    }
+
+    pub fn test_id_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        self.test_id = Some(Arc::new(f));
         self
     }
 
@@ -655,6 +671,7 @@ struct LiveEntry {
     component: String,
     scope: AgentScopeMeta,
     label: Option<LabelFn>,
+    test_id: Option<LabelFn>,
     state: StateFn,
     actions: Vec<(String, EntryAction)>,
     items: Option<ItemsFn>,
@@ -1200,6 +1217,7 @@ impl AgentRegistry {
             component: descriptor.component,
             scope: descriptor.scope,
             label: descriptor.label,
+            test_id: descriptor.test_id,
             state: descriptor.state,
             actions: merged_actions,
             items: descriptor.items,
@@ -1381,6 +1399,7 @@ impl AgentRegistry {
             r#ref: r#ref.clone(),
             component: descriptor.component.clone(),
             label: initial_label.clone(),
+            test_id: None,
             section: section.clone(),
             row: row.clone(),
             confirm: confirm.clone(),
@@ -1472,6 +1491,7 @@ impl AgentRegistry {
         if should_retain {
             let mut snap = serialize_entry(&entry);
             snap.off_page = Some(true);
+            snap.test_id = None;
             let raw_state = read_raw_state(&entry);
             let off_entry = OffPageEntry {
                 declared_token: None,
@@ -3213,6 +3233,15 @@ fn read_label(entry: &LiveEntry) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn read_test_id(entry: &LiveEntry) -> Option<String> {
+    entry
+        .test_id
+        .as_ref()
+        .and_then(|f| f())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn read_raw_state(entry: &LiveEntry) -> BTreeMap<String, Value> {
     let mut map = (entry.state)();
     if let Some(pf) = &entry.pending {
@@ -3270,6 +3299,7 @@ fn is_reserved_component_field(key: &str) -> bool {
         "ref"
             | "component"
             | "label"
+            | "testId"
             | "section"
             | "row"
             | "confirm"
@@ -3375,6 +3405,7 @@ fn serialize_entry(entry: &LiveEntry) -> AgentComponent {
         r#ref: entry.r#ref.clone(),
         component: entry.component.clone(),
         label,
+        test_id: read_test_id(entry),
         section: non_empty_opt(entry.scope.section.as_deref()),
         row: non_empty_opt(entry.scope.row.as_deref()),
         confirm: effective_confirm(entry),

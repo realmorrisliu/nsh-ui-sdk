@@ -8,14 +8,16 @@ test("createParts forwards accessibilityLabel for offPage ref reclamation, updat
   await app.waitFor("Child v1");
   await app.waitFor("DynOpt:alpha:off");
 
-  // 1. Inspect nested `Tabs.Root accessibilityLabel="Nested Dynamic Tabs"` ref before switching away.
+  // 1. Inspect nested `Tabs.Root accessibilityLabel="Nested Dynamic Tabs"` ref & outer `testId` before switching away.
   await app.press("Inspect Nested Ref");
-  await app.waitUntil(() => app.texts().some((t) => t.startsWith("Refs: first=c")));
+  await app.waitUntil(() =>
+    app.texts().some((t) => t.startsWith("Refs: first=c") && t.includes("outerTestId=outer.tabs"))
+  );
 
-  // Switch away -> Nested Dynamic Tabs transitions to offPage with label intact -> switch back -> must reclaim exact same ref!
-  await app.press("Away");
+  // Switch away using the derived `nsh test` id selector (`id:outer.tabs.away`) -> proves testID seam!
+  await app.press("id:outer.tabs.away");
   await app.waitFor("Away Panel");
-  await app.press("Home");
+  await app.press("id:outer.tabs.home");
   await app.waitFor("Nested One");
   await app.press("Inspect Nested Ref");
   await app.waitUntil(() => app.texts().some((t) => t.includes("same=true")));

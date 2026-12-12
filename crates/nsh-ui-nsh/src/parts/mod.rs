@@ -34,7 +34,7 @@ pub use switch::{SwitchParts, SwitchPartsConfig, use_switch_parts};
 pub use tabs::{TabsParts, TabsPartsConfig, use_tabs_parts};
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nsh_core::Checked;
@@ -51,7 +51,6 @@ use serde_json::Value;
 
 use crate::agent::{AgentControlHandle, AgentScope, register_control, with_agent_scope};
 use crate::focus::{FocusScopeHandle, FocusScopeOptions, provide_focus_scope, use_focus_scope};
-use crate::inline::{AgentDisclosureLayerOptions, mount_disclosure_layer};
 use crate::parts_store::register_part_handle;
 use crate::roving::{
     RovingActivation, RovingFocus, RovingFocusOptions, RovingItemOptions, RovingOrientation,
@@ -108,6 +107,8 @@ pub(super) fn attach_status_observers(
     let ext_pending_redacted = Arc::new(AtomicBool::new(false));
     let ext_error_redacted = Arc::new(AtomicBool::new(false));
 
+    // Watch published `pending` / `error` transitions on this registration so reactive
+    // effects never duplicate transitions already emitted by an action diff.
     {
         let obs_handle = handle.clone();
         let obs_pending = Arc::clone(&last_pending);
@@ -308,4 +309,91 @@ pub(super) fn emit_user_diff(
 pub(super) fn lazy_element_ref(slot: &Arc<Mutex<Option<ElementRef>>>) -> ElementRef {
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
     *guard.get_or_insert_with(element_ref)
+}
+
+static NEXT_TEST_ID_BINDING_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+pub(super) struct TestIdBindingState {
+    custom_test_id: Option<String>,
+    mounted: Vec<(u64, String)>,
+}
+
+pub(super) type TestIdBindingSlot = Arc<Mutex<TestIdBindingState>>;
+
+pub(super) fn new_test_id_slot() -> TestIdBindingSlot {
+    Arc::new(Mutex::new(TestIdBindingState::default()))
+}
+
+pub(super) fn set_custom_test_id(slot: &TestIdBindingSlot, test_id: &str) {
+    let trimmed = test_id.trim();
+    slot.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .custom_test_id = (!trimmed.is_empty()).then(|| trimmed.to_string());
+}
+
+pub(super) fn effective_test_id_for(slot: &TestIdBindingSlot, fallback_id: &str) -> String {
+    slot.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .custom_test_id
+        .clone()
+        .unwrap_or_else(|| fallback_id.trim().to_string())
+}
+
+/// Ref-counted RAII guard held inside a bound native element's reactive attribute closure
+/// so semantic `testId` publication activates ONLY once the view mounts (first reactive
+/// attribute evaluation by `nsh-core`) and withdraws automatically on unmount/drop — never
+/// advertising a dangling `testId` for prebuilt unmounted or unmounted views.
+pub(super) struct TestIdBindingGuard {
+    slot: TestIdBindingSlot,
+    token: u64,
+    test_id: String,
+    mounted: AtomicBool,
+}
+
+impl TestIdBindingGuard {
+    pub(super) fn acquire(slot: &TestIdBindingSlot, test_id: &str) -> Self {
+        let token = NEXT_TEST_ID_BINDING_TOKEN.fetch_add(1, Ordering::Relaxed);
+        Self {
+            slot: Arc::clone(slot),
+            token,
+            test_id: test_id.trim().to_string(),
+            mounted: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn mark_mounted(&self) {
+        if !self.test_id.is_empty() && !self.mounted.swap(true, Ordering::Relaxed) {
+            self.slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mounted
+                .push((self.token, self.test_id.clone()));
+        }
+    }
+}
+
+impl Drop for TestIdBindingGuard {
+    fn drop(&mut self) {
+        if self.mounted.load(Ordering::Relaxed) {
+            self.slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mounted
+                .retain(|(t, _)| *t != self.token);
+        }
+    }
+}
+
+pub(super) fn test_id_provider(
+    slot: &TestIdBindingSlot,
+) -> impl Fn() -> Option<String> + Send + Sync + 'static {
+    let slot = Arc::clone(slot);
+    move || {
+        slot.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mounted
+            .last()
+            .map(|(_, id)| id.clone())
+    }
 }

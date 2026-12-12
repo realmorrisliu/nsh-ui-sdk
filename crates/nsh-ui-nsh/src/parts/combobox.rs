@@ -17,6 +17,7 @@ pub struct ComboboxPartsConfig {
     items: ItemsProvider,
     get: StringOptGetter,
     on_select: StringSetter,
+    on_clear_selection: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     open_fn: Option<BoolGetter>,
     on_open_change: Option<BoolSetter>,
     query_fn: Option<StringGetter>,
@@ -55,6 +56,7 @@ impl ComboboxPartsConfig {
             items: Arc::new(move || (*items).clone()),
             get: Arc::new(get),
             on_select: Arc::new(on_select),
+            on_clear_selection: None,
             open_fn: None,
             on_open_change: None,
             query_fn: None,
@@ -89,6 +91,17 @@ impl ComboboxPartsConfig {
 
     pub fn reveals(mut self, reveals: bool) -> Self {
         self.reveals = reveals;
+        self
+    }
+
+    /// Registers an optional selection-clearing callback (`"clearSelection"` agent action)
+    /// so closed combobox controls starting unselected (`None` / `""`) can be cleared and
+    /// undone cleanly by `AgentHistory` without requiring an empty-string option.
+    pub fn on_clear_selection<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.on_clear_selection = Some(Arc::new(f));
         self
     }
 
@@ -203,11 +216,23 @@ pub struct ComboboxParts {
     on_open_change: Option<BoolSetter>,
     trigger_ref: Arc<Mutex<Option<ElementRef>>>,
     list_ref: Arc<Mutex<Option<ElementRef>>>,
+    test_id_bindings: TestIdBindingSlot,
 }
 
 impl ComboboxParts {
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Overrides the shared `test_id` used by [`Self::bind_trigger_with_test_id`]
+    /// (defaults to [`Self::id`]).
+    pub fn with_test_id(self, test_id: impl Into<String>) -> Self {
+        set_custom_test_id(&self.test_id_bindings, &test_id.into());
+        self
+    }
+
+    fn effective_test_id(&self) -> String {
+        effective_test_id_for(&self.test_id_bindings, &self.id)
     }
 
     pub fn handle(&self) -> Option<&AgentControlHandle> {
@@ -260,7 +285,11 @@ impl ComboboxParts {
     }
 
     /// Binds the combobox trigger (`Combobox` role, `has_popup`, `expanded`, `controls`).
-    pub fn bind_trigger<V: Accessible + Interactive>(&self, view: V) -> V {
+    fn bind_trigger_inner<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        test_id_guard: Option<TestIdBindingGuard>,
+    ) -> V {
         let open_fn = self.open_fn.clone();
         let trigger_ref = self.trigger_ref();
         let list_ref = self.list_ref();
@@ -270,14 +299,32 @@ impl ComboboxParts {
             .label(SharedString::from(self.label.clone()))
             .element_ref(&trigger_ref)
             .accessibility_controls(Some(list_ref))
-            .accessibility_state(move || AccessibilityState {
-                has_popup: true,
-                expanded: open_fn.as_ref().map(|f| f()),
-                ..Default::default()
+            .accessibility_state(move || {
+                if let Some(ref g) = test_id_guard {
+                    g.mark_mounted();
+                }
+                AccessibilityState {
+                    has_popup: true,
+                    expanded: open_fn.as_ref().map(|f| f()),
+                    ..Default::default()
+                }
             })
             .on_press(move || {
                 let _ = this.toggle_open();
             })
+    }
+
+    /// Binds a combobox trigger view without overwriting any `test_id` already set on `view`.
+    pub fn bind_trigger<V: Accessible + Interactive>(&self, view: V) -> V {
+        self.bind_trigger_inner(view, None)
+    }
+
+    /// Binds a combobox trigger view and attaches the shared `test_id` (defaulting to [`Self::id`])
+    /// to both the native element and the semantic snapshot for the element's mounted lifetime.
+    pub fn bind_trigger_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
+        let tid = self.effective_test_id();
+        let guard = TestIdBindingGuard::acquire(&self.test_id_bindings, &tid);
+        self.bind_trigger_inner(view, Some(guard)).test_id(&tid)
     }
 
     /// Binds the listbox container (`Listbox` role, orientation, `list_ref`).
@@ -327,6 +374,19 @@ impl ComboboxParts {
 
         member.bind(bound)
     }
+
+    /// Binds a combobox option item view and attaches the derived `<testId>.<key>` selector
+    /// for dual-track `nsh test --attach` workflows (`id:<testId>.<key>`).
+    pub fn bind_option_with_test_id<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        key: impl Into<String>,
+        label: impl Into<SharedString>,
+    ) -> V {
+        let key = key.into();
+        let item_tid = format!("{}.{key}", self.effective_test_id());
+        self.bind_option(view, key, label).test_id(&item_tid)
+    }
 }
 
 /// Mounts a [`ComboboxParts`] controller on the ambient [`AgentRegistry`] and active `Owner`.
@@ -350,6 +410,8 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
     let closed = config.closed;
     let label = config.label.clone();
 
+    let test_id_bindings = new_test_id_slot();
+
     let handle = with_agent_scope(scope, || {
         let mut controlled = vec!["value"];
         if open_state.is_some() {
@@ -361,6 +423,7 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
 
         let mut desc = ComponentDescriptor::new("combobox")
             .id(config.id)
+            .test_id_fn(test_id_provider(&test_id_bindings))
             .label(config.label)
             .closed(closed)
             .reveals(config.reveals)
@@ -369,7 +432,10 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
             .items_fn(move || items_state())
             .state_fn(move || {
                 let mut map = extra_state.as_ref().map_or_else(BTreeMap::new, |f| f());
-                let val = get_state().map_or_else(|| Value::String(String::new()), Value::String);
+                // Always distinguish unselected (`None` -> `null`) from an explicit
+                // empty-string value (`Some("")` -> `""`) so `clearSelection` verification
+                // and `AgentHistory` first-selection undo never turn `None` into `Some("")`.
+                let val = get_state().map(Value::String).unwrap_or(Value::Null);
                 map.insert("value".to_string(), val);
                 if let Some(ref of) = open_state {
                     map.insert("open".to_string(), Value::Bool(of()));
@@ -413,6 +479,12 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
                     outcome_from_result(q_cb(q))
                 })
                 .action("clear", move |_| outcome_from_result(q_clear("")));
+        }
+
+        if let Some(clear_sel_cb) = config.on_clear_selection {
+            desc = desc.action("clearSelection", move |_| {
+                outcome_from_result(clear_sel_cb())
+            });
         }
 
         if let Some(prompt) = config.confirm {
@@ -459,6 +531,7 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
         on_open_change: open_cb_ui,
         trigger_ref: Arc::new(Mutex::new(None)),
         list_ref: Arc::new(Mutex::new(None)),
+        test_id_bindings,
     };
     register_part_handle(&part_id, parts.clone());
     parts

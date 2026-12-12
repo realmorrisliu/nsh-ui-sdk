@@ -54,6 +54,7 @@ export function WithAgent(props: WithAgentProps): JSX.Element {
     component: props.component,
     label: () =>
       typeof props.label === "function" ? props.label() : props.label,
+    testId: props.testId,
     state: () => props.state(),
     actions: props.actions,
     items: props.items,

@@ -62,6 +62,7 @@ Serialized representation of a single semantic UI control returned by `snapshot(
 | `ref` | `string` | Yes | Ephemeral runtime handle (`"c1"`, `"c2"`, …). Preserved across `offPage` retention and re-mount. |
 | `component` | `string` | Yes | Kebab-case semantic component kind (e.g. `"tabs"`, `"combobox"`, `"search-field"`, `"sortable-list"`, `"switch"`, `"button"`). |
 | `label` | `string` | No | Accessible name. Resolution order: `options.accessibilityLabel` → `options.label` → `agent.label(options, state)` → first slot `props.accessibilityLabel`. Omitted when empty/absent. |
+| `testId` | `string` | No | Optional native `testID` / `.test_id(...)` identity seam published while mounted for dual-track `nsh test --attach` (`id:<testId>`) workflows. Omitted when unmounted/`offPage` or absent. |
 | `section` | `string` | No | Hierarchical section path from enclosing `<AgentScope section="...">` boundaries, joined with `" > "` (e.g. `"Settings > Billing"`). Omitted when unscoped. |
 | `row` | `string` | No | Optional row identifier from enclosing `<AgentScope row="...">` or component metadata used to disambiguate repeated controls inside list/table rows. Omitted when absent. |
 | `confirm` | `string` | No | Human-readable confirmation prompt inherited from `<AgentScope confirm="...">` or target `confirm`. Present iff explicit approval is required before `act()` may execute. |

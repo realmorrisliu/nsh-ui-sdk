@@ -1,4 +1,4 @@
-import { expect, test } from "nsh/test";
+import { expect, open, test } from "nsh/test";
 import { createAgent, REDACTED } from "nsh-ui-sdk/agent";
 import { emitExternalChange, registerExternal } from "../../src/agent/registry";
 
@@ -313,4 +313,18 @@ test("Experiment 3 (P1 Cold-Start Discovery): query({ closed: true }) discovers 
     unregDanger();
     unregTabs();
   }
+});
+
+test("Experiment 4 (P3 Dual-Track on Live Shipyard Showcase): testID bridges semantic bridge directly to real nsh test input", async () => {
+  const app = await open("./App.tsx");
+  await app.waitFor("Shipyard");
+
+  // Press the derived native testID selector (`id:shipyard.tabs.security`) directly on live Shipyard App.tsx!
+  await app.press("id:shipyard.tabs.security");
+  await app.waitFor("Purge Edge Cache");
+
+  // Switch back to Pipeline via `id:shipyard.tabs.pipeline`.
+  await app.press("id:shipyard.tabs.pipeline");
+  await app.waitFor("Pipeline Queue");
+  console.log("[Exp4] live Shipyard dual-track id:shipyard.tabs.{security,pipeline} verified");
 });
