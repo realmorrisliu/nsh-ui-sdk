@@ -1,0 +1,162 @@
+{
+  "schemaVersion": "1.0.0",
+  "name": "behaviors-core",
+  "description": "Cross-runtime golden conformance vectors shared by Rust (crates/nsh-ui-behaviors) and TSX (src/behaviors/) for fuzzyScore/fuzzyFilter, nearestInDirection/spatialMove, and ListboxEngine/createListbox.",
+  "fuzzyScoreCases": [
+    { "id": "empty-query", "text": "Settings", "query": "", "expected": 1.0 },
+    { "id": "whitespace-query", "text": "Settings", "query": "   ", "expected": 1.0 },
+    { "id": "exact-match", "text": "Settings", "query": "settings", "expected": 1.0 },
+    { "id": "diacritic-cafe", "text": "Café", "query": "cafe", "expected": 1.0 },
+    { "id": "diacritic-naive", "text": "Naïve résumé", "query": "naive resume", "expected": 1.0 },
+    { "id": "prefix-match", "text": "Settings Panel", "query": "set", "expected": 0.9192857142857143 },
+    { "id": "word-boundary-sub", "text": "Open Settings", "query": "set", "expected": 0.8107692307692308 },
+    { "id": "interior-sub", "text": "Preset Value", "query": "set", "expected": 0.6625 },
+    { "id": "subsequence-initials", "text": "Git Push", "query": "gp", "expected": 0.33 },
+    { "id": "subsequence-dense", "text": "Deploy", "query": "dpy", "expected": 0.25 },
+    { "id": "query-longer-than-text", "text": "Hi", "query": "Hello", "expected": 0.0 },
+    { "id": "non-match", "text": "Git Push", "query": "set", "expected": 0.0 }
+  ],
+  "fuzzyFilterCases": [
+    {
+      "id": "ranking-and-exclusion",
+      "items": ["Open settings", "Settings", "Git push", "Preset Mode"],
+      "query": "set",
+      "expectedOrder": ["Settings", "Open settings", "Preset Mode"]
+    },
+    {
+      "id": "subsequence-command-match",
+      "items": ["Open settings", "Settings", "Git push"],
+      "query": "gp",
+      "expectedOrder": ["Git push"]
+    },
+    {
+      "id": "empty-query-preserves-order",
+      "items": ["Charlie", "Alpha", "Bravo"],
+      "query": "  ",
+      "expectedOrder": ["Charlie", "Alpha", "Bravo"]
+    },
+    {
+      "id": "stable-tie-break",
+      "items": ["File A", "File B", "File C"],
+      "query": "file",
+      "expectedOrder": ["File A", "File B", "File C"]
+    }
+  ],
+  "spatialCases": [
+    {
+      "id": "in-cone-beats-closer-diagonal",
+      "origin": { "x": 0, "y": 0, "width": 40, "height": 40 },
+      "direction": "right",
+      "candidates": [
+        { "key": "aligned", "rect": { "x": 60, "y": 0, "width": 40, "height": 40 } },
+        { "key": "diagonal", "rect": { "x": 45, "y": 50, "width": 40, "height": 40 } }
+      ],
+      "expected": "aligned"
+    },
+    {
+      "id": "lateral-weight-2x-prefers-smaller-offset",
+      "origin": { "x": 0, "y": 100, "width": 40, "height": 40 },
+      "direction": "right",
+      "candidates": [
+        { "key": "near-wide", "rect": { "x": 50, "y": 140, "width": 40, "height": 40 } },
+        { "key": "far-narrow", "rect": { "x": 70, "y": 110, "width": 40, "height": 40 } }
+      ],
+      "expected": "far-narrow"
+    },
+    {
+      "id": "skip-disabled-right",
+      "currentKey": "tl",
+      "direction": "right",
+      "candidates": [
+        { "key": "tl", "rect": { "x": 0, "y": 0, "width": 40, "height": 40 } },
+        { "key": "tr", "rect": { "x": 60, "y": 0, "width": 40, "height": 40 }, "disabled": true },
+        { "key": "tr2", "rect": { "x": 120, "y": 0, "width": 40, "height": 40 } }
+      ],
+      "expected": "tr2"
+    },
+    {
+      "id": "cardinal-down",
+      "currentKey": "top",
+      "direction": "down",
+      "candidates": [
+        { "key": "top", "rect": { "x": 0, "y": 0, "width": 40, "height": 40 } },
+        { "key": "mid", "rect": { "x": 0, "y": 60, "width": 40, "height": 40 } },
+        { "key": "bot", "rect": { "x": 0, "y": 120, "width": 40, "height": 40 } }
+      ],
+      "expected": "mid"
+    },
+    {
+      "id": "cardinal-up",
+      "currentKey": "bot",
+      "direction": "up",
+      "candidates": [
+        { "key": "top", "rect": { "x": 0, "y": 0, "width": 40, "height": 40 } },
+        { "key": "mid", "rect": { "x": 0, "y": 60, "width": 40, "height": 40 } },
+        { "key": "bot", "rect": { "x": 0, "y": 120, "width": 40, "height": 40 } }
+      ],
+      "expected": "mid"
+    },
+    {
+      "id": "cardinal-left-boundary-none",
+      "currentKey": "tl",
+      "direction": "left",
+      "candidates": [
+        { "key": "tl", "rect": { "x": 0, "y": 0, "width": 40, "height": 40 } },
+        { "key": "tr", "rect": { "x": 60, "y": 0, "width": 40, "height": 40 } }
+      ],
+      "expected": null
+    },
+    {
+      "id": "null-origin-selects-first-enabled",
+      "currentKey": null,
+      "direction": "down",
+      "candidates": [
+        { "key": "a", "rect": { "x": 0, "y": 0, "width": 40, "height": 40 }, "disabled": true },
+        { "key": "b", "rect": { "x": 0, "y": 60, "width": 40, "height": 40 } }
+      ],
+      "expected": "b"
+    }
+  ],
+  "listboxCases": [
+    {
+      "id": "fuzzy-filter-disabled-skip-and-loop",
+      "loop": true,
+      "pageSize": 2,
+      "items": [
+        { "key": "open", "label": "Open Settings" },
+        { "key": "locked", "label": "Settings (Locked)", "disabled": true },
+        { "key": "settings", "label": "Settings" },
+        { "key": "git", "label": "Git Push", "keywords": ["publish", "remote"] }
+      ],
+      "steps": [
+        { "op": "query", "value": "set", "expectFiltered": ["settings", "locked", "open"], "expectHighlighted": "settings" },
+        { "op": "move", "cmd": "next", "expectHighlighted": "open" },
+        { "op": "move", "cmd": "next", "expectHighlighted": "settings" },
+        { "op": "move", "cmd": "prev", "expectHighlighted": "open" },
+        { "op": "move", "cmd": "first", "expectHighlighted": "settings" },
+        { "op": "move", "cmd": "last", "expectHighlighted": "open" },
+        { "op": "move", "cmd": "pageUp", "expectHighlighted": "settings" },
+        { "op": "query", "value": "remote", "expectFiltered": ["git"], "expectHighlighted": "git" }
+      ]
+    },
+    {
+      "id": "non-loop-clamps-at-edges-and-pages",
+      "loop": false,
+      "pageSize": 2,
+      "items": [
+        { "key": "a", "label": "Alpha" },
+        { "key": "b", "label": "Bravo" },
+        { "key": "c", "label": "Charlie" },
+        { "key": "d", "label": "Delta" }
+      ],
+      "steps": [
+        { "op": "move", "cmd": "first", "expectHighlighted": "a" },
+        { "op": "move", "cmd": "prev", "expectHighlighted": "a" },
+        { "op": "move", "cmd": "pageDown", "expectHighlighted": "c" },
+        { "op": "move", "cmd": "pageDown", "expectHighlighted": "d" },
+        { "op": "move", "cmd": "next", "expectHighlighted": "d" },
+        { "op": "move", "cmd": "pageUp", "expectHighlighted": "b" }
+      ]
+    }
+  ]
+}
