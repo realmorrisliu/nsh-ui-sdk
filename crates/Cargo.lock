@@ -1033,8 +1033,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "nsh-ui-nsh"
-version = "0.10.0"
+name = "nsh-ui-sdk"
+version = "0.11.0"
 dependencies = [
  "nsh-base",
  "nsh-core",

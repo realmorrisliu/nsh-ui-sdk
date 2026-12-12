@@ -4,7 +4,7 @@ use std::rc::Rc;
 use nsh_core::element::Root;
 use nsh_core::prelude::*;
 use nsh_core::{ApproxTextEngine, Command, Core, MountItem, NodeId};
-use nsh_ui_nsh::{
+use nsh_ui_sdk::{
     RovingActivation, RovingFocus, RovingFocusOptions, RovingItemOptions, RovingOrientation,
     RovingStep, provide_roving_focus, use_roving_focus,
 };
@@ -229,7 +229,7 @@ fn RovingBehaviorDemo() -> impl IntoElement {
             .on_activate(|| TRACE.with(|t| t.borrow_mut().activated.push("v2".into()))),
     );
 
-    let m_a_slot: Rc<RefCell<Option<nsh_ui_nsh::RovingMember>>> = Rc::new(RefCell::new(None));
+    let m_a_slot: Rc<RefCell<Option<nsh_ui_sdk::RovingMember>>> = Rc::new(RefCell::new(None));
     let m_a_capture = m_a_slot.clone();
     let auto_for_when = auto_group.clone();
 

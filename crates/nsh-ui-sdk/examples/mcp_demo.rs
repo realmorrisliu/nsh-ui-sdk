@@ -10,8 +10,8 @@ use nsh_core::element::{ParentElement, Root, input};
 use nsh_core::geometry::{px, size};
 use nsh_core::prelude::*;
 use nsh_core::{ApproxTextEngine, Core};
-use nsh_ui_nsh::nsh_ui_agent::ipc::IpcRequest;
-use nsh_ui_nsh::*;
+use nsh_ui_sdk::nsh_ui_agent::ipc::IpcRequest;
+use nsh_ui_sdk::*;
 use serde_json::{Value, json};
 
 static STOP: AtomicBool = AtomicBool::new(false);

@@ -14,7 +14,7 @@ TBD - created by archiving change ui-sdk-hardening-and-behaviors. Update Purpose
 - **THEN** batch 1 resolves with `ok: false`, `error: "canceled"`, `stoppedAt: 0`, the `signal` passed to `allow` is aborted, trailing steps in batch 1 do not run, and batch 2 proceeds immediately
 
 ### Requirement: Rust `act_batch` and IPC dispatch MUST honor cooperative cancellation
-`ActOptions` MUST accept `cancel: Option<&'a AtomicBool>`. When set to `true`, `act_batch` and `expand_reveal_chain` MUST stop before executing the next step or reveal hop and return `AgentErrorCode::Canceled`. `nsh-ui-nsh` IPC dispatch MUST pass `PendingIpcRequest`'s cancellation flag into `ActOptions.cancel`.
+`ActOptions` MUST accept `cancel: Option<&'a AtomicBool>`. When set to `true`, `act_batch` and `expand_reveal_chain` MUST stop before executing the next step or reveal hop and return `AgentErrorCode::Canceled`. `nsh-ui-sdk` IPC dispatch MUST pass `PendingIpcRequest`'s cancellation flag into `ActOptions.cancel`.
 
 #### Scenario: Mid-batch cancellation stops remaining Rust steps
 - **WHEN** step 1 sets the `AtomicBool` cancel flag to `true` in a 3-step `act_batch`

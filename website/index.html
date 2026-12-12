@@ -251,13 +251,13 @@
   <div class="wrap nav">
     <a class="brand" href="./">
       <span>nsh-ui-sdk</span>
-      <span class="badge">v0.10.0 · nsh 0.9</span>
+      <span class="badge">v0.11.0 · nsh 0.9</span>
     </a>
     <nav class="nav-links">
       <a href="#showcase">Shipyard Demo</a>
-      <a href="#primitives">15 Primitives</a>
+      <a href="#primitives">18 Primitives</a>
       <a href="#quickstart">Quickstart</a>
-      <a href="#crates">Rust Crates</a>
+      <a href="#crates">Rust SDK</a>
       <a href="https://github.com/realmorrisliu/nsh-ui-sdk">GitHub</a>
     </nav>
   </div>
@@ -265,17 +265,17 @@
 
 <main class="wrap">
   <div class="hero">
-    <div class="eyebrow">Native Shell (NSH) · TSX nshm + Rust crates.io</div>
+    <div class="eyebrow">Native Shell (NSH) · TSX and Rust</div>
     <h1>Composable headless UI &amp; a semantic runtime Agent Bridge for Native Shell.</h1>
     <p class="lead">
-      15 unstyled TSX primitives &amp; Rust Headless Parts, accessible interaction behaviors, contract testing,
+      18 unstyled TSX primitives &amp; Rust Headless Parts, accessible interaction behaviors, contract testing,
       and the <code>nsh-agent/0.3</code> runtime bridge with fail-closed HMAC-SHA256 <code>confirmToken</code>,
       out-of-band host <code>approvalId</code>, anti-side-channel secret redaction, and an MCP server.
     </p>
     <div class="cta-row">
       <a class="btn btn-primary" href="./demo/">Launch Live Shipyard Web Demo →</a>
       <a class="btn" href="https://github.com/realmorrisliu/nsh-ui-sdk">Source on GitHub</a>
-      <a class="btn" href="https://crates.io/crates/nsh-ui-nsh">crates.io: nsh-ui-nsh</a>
+      <a class="btn" href="https://crates.io/crates/nsh-ui-sdk">crates.io: nsh-ui-sdk</a>
       <a class="btn" href="https://nsh.dev">Native Shell (nsh.dev)</a>
     </div>
 
@@ -288,14 +288,14 @@
         </div>
       </div>
       <div class="cmd-card">
-        <div class="cmd-label">Rust nsh-core 0.9.0 library</div>
+        <div class="cmd-label">Rust SDK for nsh-core 0.9</div>
         <div class="cmd-line">
-          <code>cargo add nsh-ui-nsh</code>
-          <button class="copy-btn" data-copy="cargo add nsh-ui-nsh">Copy</button>
+          <code>cargo add nsh-ui-sdk</code>
+          <button class="copy-btn" data-copy="cargo add nsh-ui-sdk">Copy</button>
         </div>
       </div>
       <div class="cmd-card">
-        <div class="cmd-label">Universal MCP stdio bridge</div>
+        <div class="cmd-label">Optional MCP server (Unix)</div>
         <div class="cmd-line">
           <code>cargo install nsh-agent-mcp</code>
           <button class="copy-btn" data-copy="cargo install nsh-agent-mcp">Copy</button>
@@ -326,10 +326,10 @@
   </section>
 
   <section id="primitives">
-    <h2>15 Headless Primitives &amp; Pure Behaviors</h2>
+    <h2>18 Headless Primitives &amp; Pure Behaviors</h2>
     <p class="sub">
       Built strictly on public <code>nsh</code> / <code>nsh/base</code> / <code>nsh-core 0.9.0</code> APIs with zero DOM globals
-      and matching TSX + Rust parity.
+      and support for both TSX and Rust.
     </p>
     <div class="chips" style="margin-bottom: 20px;">
       <span class="chip">searchField</span>
@@ -347,6 +347,9 @@
       <span class="chip">accordion</span>
       <span class="chip">tree</span>
       <span class="chip">commandPalette</span>
+      <span class="chip">popover</span>
+      <span class="chip">tooltip</span>
+      <span class="chip">table</span>
     </div>
     <div class="cards">
       <div class="card">
@@ -406,10 +409,7 @@ mount(App);</code></pre>
       <div>
         <div class="cmd-label">Rust (nsh-core 0.9.0)</div>
         <pre><code>use nsh_core::prelude::*;
-use nsh_ui_agent::AgentItem;
-use nsh_ui_nsh::{
-    TabsParts, TabsPartsConfig, use_agent_root, use_part, use_tabs_parts,
-};
+use nsh_ui_sdk::{AgentItem, TabsParts, TabsPartsConfig, use_agent_root, use_part, use_tabs_parts};
 
 fn workspace_shell() -&gt; impl IntoElement {
     let _registry = use_agent_root();
@@ -440,26 +440,9 @@ fn workspace_shell() -&gt; impl IntoElement {
   </section>
 
   <section id="crates">
-    <h2>Published Rust Crates (v0.10.0)</h2>
-    <p class="sub">All four crates in <code>crates/</code> are published on crates.io and target <code>nsh-core 0.9.0</code>.</p>
-    <div class="cards">
-      <div class="card">
-        <h3><a href="https://crates.io/crates/nsh-ui-behaviors">nsh-ui-behaviors</a></h3>
-        <p>Pure-Rust headless UI state machines (selection, typeahead, reorder, popup/layer stack, undo stack, fuzzy scoring, spatial nav, listbox). Zero UI deps.</p>
-      </div>
-      <div class="card">
-        <h3><a href="https://crates.io/crates/nsh-ui-agent">nsh-ui-agent</a></h3>
-        <p>Pure-Rust <code>nsh-agent/0.3</code> semantic Agent Bridge with HMAC-SHA256 <code>confirmToken</code>, host <code>approvalId</code>, <code>0o600</code> Unix socket IPC, and MCP schemas.</p>
-      </div>
-      <div class="card">
-        <h3><a href="https://crates.io/crates/nsh-ui-nsh">nsh-ui-nsh</a></h3>
-        <p><code>nsh-core 0.9.0</code> integration: 15 modular Headless Parts, ambient <code>use_part</code>, lazy <code>use_revealed_scope</code>, and release opt-in IPC.</p>
-      </div>
-      <div class="card">
-        <h3><a href="https://crates.io/crates/nsh-agent-mcp">nsh-agent-mcp</a></h3>
-        <p>Auto-reconnecting MCP stdio-to-Unix-socket server (<code>nsh_ping</code>, <code>nsh_snapshot</code>, <code>nsh_query</code>, <code>nsh_act</code>, <code>nsh_wait</code>) with generic socket discovery.</p>
-      </div>
-    </div>
+    <h2>Rust SDK</h2>
+    <p class="sub">Add <a href="https://docs.rs/nsh-ui-sdk/">nsh-ui-sdk</a> to your Native Shell app for headless parts, interaction behaviors and in-process agent controls. Import them from <code>nsh_ui_sdk</code>.</p>
+    <p class="sub">Only install <a href="https://crates.io/crates/nsh-agent-mcp">nsh-agent-mcp</a> if an external MCP client needs to connect over a Unix socket.</p>
   </section>
 </main>
 

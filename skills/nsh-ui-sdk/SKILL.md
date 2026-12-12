@@ -3,7 +3,7 @@ name: nsh-ui-sdk
 description: Compose headless cross-platform NSH UI primitives (`nsh-ui-sdk/primitives`), behaviors (`nsh-ui-sdk/behaviors`), `definePrimitive`/`createParts` components, `nsh-ui-sdk/testing` contract checks, and unified `nsh-agent/0.3` Agent Bridge controls (`AgentScope`, `WithAgent`, `createAgent`, `observe`).
 ---
 
-# Using `nsh-ui-sdk` (v0.9.0)
+# Using `nsh-ui-sdk`
 
 `nsh-ui-sdk` is a **TSX-first** headless UI toolkit and semantic runtime Agent Bridge (`nsh-agent/0.3`) built natively for [Native Shell (NSH)](https://nsh.dev) on top of `nsh` / `nsh/base` — zero browser DOM globals, zero npm runtime dependencies, and zero Rust toolchain required for TSX apps.
 
@@ -20,7 +20,7 @@ nsh add github:realmorrisliu/nsh-ui-sdk
 3. **Zero DOM globals.** Never reference `window`, `document`, `HTMLElement`, `localStorage`, or `eval`.
 4. **Keep primitives unstyled.** Visual styling belongs to the app (`class`, `style`, Tailwind state variants like `selected:`, `checked:`, `expanded:`, `disabled:`).
 
-## Built-in TSX Primitives (`nsh-ui-sdk/primitives`) — 10 Primitives
+## Built-in TSX Primitives (`nsh-ui-sdk/primitives`) — Examples
 
 Project any primitive into typed NSH TSX slot components with `createParts(primitive, slotTargets?)`:
 
@@ -85,11 +85,10 @@ Project any primitive into typed NSH TSX slot components with `createParts(primi
 - Run `cd examples/showcase && nsh check && nsh test` to verify TSX compilation and contract tests.
 - Keep TSX and Rust (`crates/nsh-ui-agent`) implementations aligned against `spec/agent-protocol.md` and the golden JSON vectors in `spec/fixtures/`.
 
-## Rust Crates (`crates/` — Native `nsh-core 0.9.0`)
+## Rust SDK (nsh-core 0.9)
 
-Pure-Rust NSH apps (`nsh-core 0.9.0`) use the isolated workspace at `crates/Cargo.toml` (the repo root stays pure TSX `nshm` with no root `Cargo.toml`):
+In a Native Shell app, run `cargo add nsh-ui-sdk`. Import parts, behaviors and agent types from `nsh_ui_sdk` (for example `use nsh_ui_sdk::{AgentItem, TabsParts, use_tabs_parts};`). Use `use_agent_root`, ambient `use_part` lookup and `use_revealed_scope` for declarative `offPage` mounting.
 
-- **`nsh-ui-agent`** (UI-free): `nsh-agent/0.3` wire types, `AgentRegistry`, `ActionContext`, RAII `RegistrationGuard` (`offPage`/`reveals`, ref reclamation, fail-closed HMAC `confirmToken`, synonyms, `observe()`), `ipc-unix` (`0o600` NDJSON Unix socket), and optional `mcp` tool schemas.
-- **`nsh-ui-behaviors`** (UI-free): composable `SelectionModel`, `Typeahead`, `Reorder`, `PopupState`/`LayerStack`, and `UndoStack` state machines.
-- **`nsh-ui-nsh`** (`nsh-core 0.9.0` integration): `use_agent_root`, **10 modular Headless Parts** (`use_tabs_parts`, `use_select_parts`, `use_switch_parts`, `use_dialog_parts`, `use_list_parts`, `use_input_parts`, `use_button_parts`, `use_disclosure_parts`, `use_combobox_parts`, `use_status_parts`), ambient `use_part` / `use_part_in` lookup with lazy scope flushing, and `use_revealed_scope` for declarative `offPage` child mounting.
+For an external MCP client on Unix only, run `cargo install nsh-agent-mcp`.
+
 - **`nsh-agent-mcp`**: Auto-reconnecting MCP stdio-to-Unix-socket server (`nsh_snapshot`, `nsh_query`, `nsh_act`).

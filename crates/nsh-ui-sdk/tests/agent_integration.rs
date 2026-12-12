@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use nsh_core::element::{Runtime, create_root};
 use nsh_core::prelude::signal;
-use nsh_ui_nsh::{
+use nsh_ui_sdk::{
     ActOptions, ActionOutcome, AgentChangeSource, AgentErrorCode, AgentItem, AgentRegistry,
     AgentScope, AgentSnapshotOptions, AgentStep, ComponentDescriptor, MappedSignalControl,
     ObserveOptions, ObservedChange, REDACTED, SignalControl, current_agent_scope,
@@ -411,7 +411,7 @@ fn register_signal_control_snapshot_act_synonyms_guardrails_and_observe() {
                     AgentStep::new(tab_handle.ref_id(), "select").with_arg("locked"),
                     AgentStep::new(tab_handle.ref_id(), "select").with_arg("members"),
                 ],
-                nsh_ui_nsh::ActOptions::default(),
+                nsh_ui_sdk::ActOptions::default(),
             );
             assert!(!fail_fast.ok);
             assert_eq!(fail_fast.stopped_at, Some(0));
@@ -427,7 +427,7 @@ fn register_signal_control_snapshot_act_synonyms_guardrails_and_observe() {
                         AgentStep::new(tab_handle.ref_id(), "select").with_arg("locked"),
                         AgentStep::new(tab_handle.ref_id(), "select").with_arg("members"),
                     ],
-                    nsh_ui_nsh::ActOptions {
+                    nsh_ui_sdk::ActOptions {
                         continue_on_error: true,
                         ..Default::default()
                     },
@@ -693,7 +693,7 @@ fn mapped_signal_control_wraps_non_serde_enum_with_custom_on_set_and_observe() {
                     AgentStep::new(counter_handle.ref_id(), "setValue").with_arg(-1),
                     AgentStep::new(counter_handle.ref_id(), "setValue").with_arg(5),
                 ],
-                nsh_ui_nsh::ActOptions::default(),
+                nsh_ui_sdk::ActOptions::default(),
             );
             assert_eq!(cnt_ff.stopped_at, Some(0));
             assert_eq!(cnt_ff.results.len(), 1);
@@ -705,7 +705,7 @@ fn mapped_signal_control_wraps_non_serde_enum_with_custom_on_set_and_observe() {
                         AgentStep::new(counter_handle.ref_id(), "setValue").with_arg(-1),
                         AgentStep::new(counter_handle.ref_id(), "setValue").with_arg(5),
                     ],
-                    nsh_ui_nsh::ActOptions {
+                    nsh_ui_sdk::ActOptions {
                         continue_on_error: true,
                         ..Default::default()
                     },
@@ -754,7 +754,7 @@ enum ViewDensity {
     Comfortable,
 }
 
-nsh_ui_nsh::agent_choice! {
+nsh_ui_sdk::agent_choice! {
     ViewDensity {
         Compact => ("compact", "Compact"),
         Comfortable => ("comfortable", "Comfortable"),
@@ -765,7 +765,7 @@ nsh_ui_nsh::agent_choice! {
 fn view_local_hooks_agent_choice_and_observe_dedupe() {
     with_runtime(|| {
         let registry = AgentRegistry::new();
-        let recorded = Arc::new(Mutex::new(Vec::<nsh_ui_nsh::ObservedChange>::new()));
+        let recorded = Arc::new(Mutex::new(Vec::<nsh_ui_sdk::ObservedChange>::new()));
         let rec = Arc::clone(&recorded);
         let _obs = registry.observe(
             move |ev| rec.lock().unwrap().push(ev.clone()),
@@ -779,10 +779,10 @@ fn view_local_hooks_agent_choice_and_observe_dedupe() {
         let clicks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let clicks_cb = Arc::clone(&clicks);
 
-        let _h_choice = nsh_ui_nsh::use_agent_choice("tabs", "Density", density).unwrap();
-        let _h_sw = nsh_ui_nsh::use_agent_switch("Auto Save", enabled).unwrap();
-        let _h_in = nsh_ui_nsh::use_agent_input("Workspace Name", text).unwrap();
-        let _h_btn = nsh_ui_nsh::use_agent_action("Apply Now", move || {
+        let _h_choice = nsh_ui_sdk::use_agent_choice("tabs", "Density", density).unwrap();
+        let _h_sw = nsh_ui_sdk::use_agent_switch("Auto Save", enabled).unwrap();
+        let _h_in = nsh_ui_sdk::use_agent_input("Workspace Name", text).unwrap();
+        let _h_btn = nsh_ui_sdk::use_agent_action("Apply Now", move || {
             clicks_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             ActionOutcome::Ok
         })
@@ -812,7 +812,7 @@ fn view_local_hooks_agent_choice_and_observe_dedupe() {
                 AgentStep::new("Apply Now", "press"),
                 AgentStep::new("Notes", "clear"),
             ],
-            nsh_ui_nsh::ActOptions::default(),
+            nsh_ui_sdk::ActOptions::default(),
         );
         assert!(batch.ok, "batch failed: {batch:?}");
         assert_eq!(density.get_untracked(), ViewDensity::Comfortable);
@@ -855,11 +855,11 @@ fn agent_ipc_queue_skips_timed_out_requests_before_mutating() {
 
     let sock =
         std::env::temp_dir().join(format!("nsh-ui-nsh-ipc-cancel-{}.sock", std::process::id()));
-    let (server, receiver) = nsh_ui_nsh::start_agent_ipc(
+    let (server, receiver) = nsh_ui_sdk::start_agent_ipc(
         registry,
-        nsh_ui_nsh::AgentIpcOptions {
+        nsh_ui_sdk::AgentIpcOptions {
             socket_path: Some(sock.clone()),
-            exposure: nsh_ui_nsh::IpcExposurePolicy::Always,
+            exposure: nsh_ui_sdk::IpcExposurePolicy::Always,
             timeout: Some(std::time::Duration::from_millis(40)),
             ..Default::default()
         },
@@ -867,9 +867,9 @@ fn agent_ipc_queue_skips_timed_out_requests_before_mutating() {
     .unwrap();
 
     // Send IPC request while nobody is pumping `receiver` yet -> dispatcher hits 40ms timeout.
-    let err_resp = nsh_ui_nsh::nsh_ui_agent::ipc::send_request(
+    let err_resp = nsh_ui_sdk::nsh_ui_agent::ipc::send_request(
         &sock,
-        &nsh_ui_nsh::nsh_ui_agent::ipc::IpcRequest::new(
+        &nsh_ui_sdk::nsh_ui_agent::ipc::IpcRequest::new(
             "t1",
             "act",
             json!({ "steps": [{ "ref": "Trigger", "action": "press" }] }),
@@ -891,7 +891,7 @@ fn agent_ipc_queue_skips_timed_out_requests_before_mutating() {
 #[test]
 fn v04_cold_start_offpage_and_reactive_behaviors_work_end_to_end() {
     use nsh_core::element::reactive::{create_root, signal};
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentScope, AgentSnapshotOptions, AgentStep, OffPageDescriptor, agent_choice,
         declare_agent_choice_off_page, declare_agent_off_page,
         nsh_ui_behaviors::{ExtendOptions, LayerDismissReason, SelectionMode, TypeaheadItem},
@@ -945,8 +945,8 @@ fn v04_cold_start_offpage_and_reactive_behaviors_work_end_to_end() {
                         with_agent_scope(
                             AgentScope::section("Prefs").reveal_by("dialog.prefs", true),
                             || {
-                                nsh_ui_nsh::register_mapped_signal_control(
-                                    nsh_ui_nsh::MappedSignalControl::from_choice(
+                                nsh_ui_sdk::register_mapped_signal_control(
+                                    nsh_ui_sdk::MappedSignalControl::from_choice(
                                         "tabs", "value", tab,
                                     )
                                     .id("dialog.prefs.tab")
@@ -961,7 +961,7 @@ fn v04_cold_start_offpage_and_reactive_behaviors_work_end_to_end() {
             });
 
             with_agent_scope(AgentScope::section("Prefs"), || {
-                nsh_ui_nsh::register_signal_control(
+                nsh_ui_sdk::register_signal_control(
                     SignalControl::new("disclosure", "open", dialog_open)
                         .id("dialog.prefs")
                         .label("Prefs Dialog")
@@ -1057,7 +1057,7 @@ fn v04_cold_start_offpage_and_reactive_behaviors_work_end_to_end() {
 #[test]
 fn v04_base_zero_bridge_primitives_register_and_drive_signals() {
     use nsh_core::element::reactive::{create_root, signal};
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentItem, AgentSnapshotOptions, AgentStep, OffPageDescriptor, agent_button, agent_choice,
         agent_combobox, agent_dialog, agent_input, agent_secret_input, agent_select, agent_switch,
         provide_agent_registry, provide_layer_stack,
@@ -1157,7 +1157,7 @@ fn v04_base_zero_bridge_primitives_register_and_drive_signals() {
 #[test]
 fn dialog_parts_disclosure_layer_handles_off_page_reveal_and_layer_dismiss() {
     use nsh_core::prelude::*;
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         DialogPartsConfig, LayerDismissReason, OffPageDescriptor, provide_layer_stack,
         use_dialog_parts,
     };
@@ -1272,7 +1272,7 @@ fn base_extended_primitives_cover_form_and_disclosure_controls() {
     use nsh_core::element::Root;
     use nsh_core::prelude::*;
     use nsh_core::{ApproxTextEngine, Core};
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentMenuItem, AllowDecision, OffPageDescriptor, agent_accordion, agent_checkbox,
         agent_menu, agent_number_input, agent_popover, agent_radio_group, agent_slider,
         provide_layer_stack,
@@ -1501,7 +1501,7 @@ fn view_ext_binds_agent_controls_focus_and_roving_items_on_core_view() {
     use nsh_core::element::Root;
     use nsh_core::prelude::*;
     use nsh_core::{ApproxTextEngine, Core};
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentViewExt, DialogPartsConfig, FocusScopeOptions, InputPartsConfig, ListPartsConfig,
         OffPageDescriptor, TabsPartsConfig, provide_layer_stack, use_dialog_parts, use_focus_scope,
         use_input_parts, use_list_parts, use_revealed_scope_unit, use_tabs_parts,
@@ -1522,7 +1522,7 @@ fn view_ext_binds_agent_controls_focus_and_roving_items_on_core_view() {
     #[component]
     fn ViewExtDemo() -> impl IntoElement {
         let h = HARNESS.with(|cell| cell.borrow().clone().expect("harness set"));
-        nsh_ui_nsh::provide_agent_registry(h.registry.clone());
+        nsh_ui_sdk::provide_agent_registry(h.registry.clone());
         let _ = provide_layer_stack();
 
         let checked = signal(false);
@@ -1631,14 +1631,14 @@ fn view_ext_binds_agent_controls_focus_and_roving_items_on_core_view() {
                                 && c.off_page == Some(true))
                     );
 
-                    let allow_with_confirm = |req: &nsh_ui_nsh::AgentActionRequest| {
+                    let allow_with_confirm = |req: &nsh_ui_sdk::AgentActionRequest| {
                         if req.confirm.is_some() {
-                            nsh_ui_nsh::AllowDecision::RequireConfirmation
+                            nsh_ui_sdk::AllowDecision::RequireConfirmation
                         } else {
-                            nsh_ui_nsh::AllowDecision::Allow
+                            nsh_ui_sdk::AllowDecision::Allow
                         }
                     };
-                    let opts = || nsh_ui_nsh::ActOptions {
+                    let opts = || nsh_ui_sdk::ActOptions {
                         allow_decision: Some(&allow_with_confirm),
                         ..Default::default()
                     };
@@ -1678,8 +1678,8 @@ fn view_ext_binds_agent_controls_focus_and_roving_items_on_core_view() {
                 Some("select_palette") => {
                     let select_res = reg.act_with_options(
                         &[AgentStep::new("cmd.palette.results", "select").with_arg("AAPL")],
-                        nsh_ui_nsh::ActOptions {
-                            allow_decision: Some(&|_| nsh_ui_nsh::AllowDecision::Allow),
+                        nsh_ui_sdk::ActOptions {
+                            allow_decision: Some(&|_| nsh_ui_sdk::AllowDecision::Allow),
                             ..Default::default()
                         },
                     );
@@ -1747,10 +1747,10 @@ fn view_ext_binds_agent_controls_focus_and_roving_items_on_core_view() {
 #[test]
 fn testing_harness_covers_off_page_confirm_and_ipc_contract() {
     use nsh_core::prelude::*;
-    use nsh_ui_nsh::testing::{
+    use nsh_ui_sdk::testing::{
         AgentTestHarness, assert_confirm_token_guardrail, assert_off_page_auto_reveal,
     };
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         ButtonPartsConfig, DialogPartsConfig, InputPartsConfig, OffPageDescriptor,
         use_button_parts, use_dialog_parts, use_input_parts,
     };
@@ -1772,8 +1772,8 @@ fn testing_harness_covers_off_page_confirm_and_ipc_contract() {
                     }
                     let reg = reg_eff.clone();
                     let (o, ()) = nsh_core::element::create_root(move || {
-                        nsh_ui_nsh::provide_agent_registry(reg);
-                        nsh_ui_nsh::with_agent_scope(
+                        nsh_ui_sdk::provide_agent_registry(reg);
+                        nsh_ui_sdk::with_agent_scope(
                             AgentScope::new().reveal_by("test.settings", true),
                             || {
                                 let _ = use_input_parts(InputPartsConfig::new(
@@ -1836,7 +1836,7 @@ fn testing_harness_covers_off_page_confirm_and_ipc_contract() {
         assert_eq!(*reset_count.lock().unwrap(), 1);
 
         #[cfg(all(feature = "ipc-unix", unix))]
-        nsh_ui_nsh::testing::assert_ipc_socket_contract(&registry, "harness-demo", 2);
+        nsh_ui_sdk::testing::assert_ipc_socket_contract(&registry, "harness-demo", 2);
 
         if let Some(prev) = child_owner.lock().unwrap().take() {
             prev.dispose();
@@ -1847,7 +1847,7 @@ fn testing_harness_covers_off_page_confirm_and_ipc_contract() {
 #[test]
 fn parts_core_harness_covers_all_five_parts_with_ui_and_agent_parity() {
     use nsh_core::prelude::{ParentElement, view};
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentCoreHarness, DialogParts, DialogPartsConfig, ListParts, ListPartsConfig,
         OffPageDescriptor, SelectParts, SelectPartsConfig, SwitchParts, SwitchPartsConfig,
         TabsParts, TabsPartsConfig, assert_parts_parity, use_dialog_parts, use_list_parts,
@@ -2063,7 +2063,7 @@ fn parts_core_harness_covers_all_five_parts_with_ui_and_agent_parity() {
 #[test]
 fn testing_harness_with_setup_flushes_effects_synchronously_for_parts_reveal() {
     use nsh_core::prelude::{Owner, effect};
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentScope, AgentTestHarness, DialogPartsConfig, OffPageDescriptor, SwitchPartsConfig,
         assert_off_page_auto_reveal, use_dialog_parts, use_switch_parts, with_agent_scope,
     };
@@ -2128,7 +2128,7 @@ fn testing_harness_with_setup_flushes_effects_synchronously_for_parts_reveal() {
 #[test]
 fn v08_new_parts_core_harness_covers_input_button_disclosure_combobox_with_parity() {
     use nsh_core::prelude::{Interactive, ParentElement, untracked, view};
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentCoreHarness, AgentItem, AgentStep, ButtonParts, ButtonPartsConfig, ComboboxParts,
         ComboboxPartsConfig, DisclosureParts, DisclosurePartsConfig, InputParts, InputPartsConfig,
         assert_confirm_token_guardrail, assert_parts_parity, use_button_parts, use_combobox_parts,
@@ -2297,7 +2297,7 @@ fn v08_new_parts_core_harness_covers_input_button_disclosure_combobox_with_parit
 #[test]
 fn v08_revealed_scope_auto_syncs_off_page_on_agent_act_without_manual_sync_fn() {
     use nsh_core::prelude::view;
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentCoreHarness, AgentScope, AgentSnapshotOptions, AgentStep, DialogPartsConfig,
         OffPageDescriptor, SwitchParts, SwitchPartsConfig, assert_off_page_auto_reveal,
         use_dialog_parts, use_part_in, use_revealed_scope_unit, use_switch_parts, with_agent_scope,
@@ -2372,7 +2372,7 @@ fn v08_revealed_scope_auto_syncs_off_page_on_agent_act_without_manual_sync_fn() 
 #[test]
 fn v09_use_part_lazy_flushes_revealed_scope_without_explicit_sync_call() {
     use nsh_core::prelude::view;
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentCoreHarness, AgentItem, AgentScope, TabsParts, TabsPartsConfig, use_part_in,
         use_revealed_scope_unit, use_tabs_parts, with_agent_scope,
     };
@@ -2430,7 +2430,7 @@ fn v09_status_parts_and_bind_text_input_integrate_with_parts_store() {
 
     use nsh_core::element::{ParentElement, input};
     use nsh_core::prelude::view;
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentCoreHarness, AgentQueryOptions, InputParts, InputPartsConfig, StatusParts,
         StatusPartsConfig, use_input_parts, use_part_in, use_status_parts,
     };
@@ -2448,7 +2448,7 @@ fn v09_status_parts_and_bind_text_input_integrate_with_parts_store() {
             .text_fn(move || vec!["summary-line".to_string()])
             .action("bump", move |_| {
                 count_sig.update(|c| *c += 1);
-                nsh_ui_nsh::ActionOutcome::Ok
+                nsh_ui_sdk::ActionOutcome::Ok
             }),
         );
 
@@ -2489,7 +2489,7 @@ fn v09_status_parts_and_bind_text_input_integrate_with_parts_store() {
             Some(&["summary-line".to_string()][..])
         );
 
-        let res = registry.act(&[nsh_ui_nsh::AgentStep::new("v09.status", "bump")], None);
+        let res = registry.act(&[nsh_ui_sdk::AgentStep::new("v09.status", "bump")], None);
         assert!(res[0].ok);
         assert_eq!(count_sig.get_untracked(), 4);
 
@@ -2503,7 +2503,7 @@ fn v09_status_parts_and_bind_text_input_integrate_with_parts_store() {
 #[test]
 fn ipc_host_approval_policy_blocks_remote_self_approval_until_host_approves() {
     use nsh_ui_agent::ipc::{IpcClient, IpcId, IpcRequest};
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentIpcOptions, AgentScope, ButtonPartsConfig, host_approval_confirm_policy,
         start_agent_ipc, use_agent_root, use_button_parts, with_agent_scope,
     };
@@ -2512,7 +2512,7 @@ fn ipc_host_approval_policy_blocks_remote_self_approval_until_host_approves() {
 
     let presses = Arc::new(AtomicUsize::new(0));
     let pw = Arc::clone(&presses);
-    let harness = nsh_ui_nsh::AgentCoreHarness::mount(move || {
+    let harness = nsh_ui_sdk::AgentCoreHarness::mount(move || {
         let _root = use_agent_root();
         with_agent_scope(AgentScope::section("Governance"), move || {
             let btn = use_button_parts(
@@ -2541,7 +2541,7 @@ fn ipc_host_approval_policy_blocks_remote_self_approval_until_host_approves() {
         registry.clone(),
         AgentIpcOptions {
             socket_path: Some(sock.clone()),
-            exposure: nsh_ui_nsh::IpcExposurePolicy::Always,
+            exposure: nsh_ui_sdk::IpcExposurePolicy::Always,
             allow_decision: Some(host_approval_confirm_policy()),
             ..Default::default()
         },
@@ -2622,7 +2622,7 @@ fn ipc_host_approval_policy_blocks_remote_self_approval_until_host_approves() {
 #[test]
 fn parts_expose_pending_and_error_state_keys_for_snapshot_and_expect() {
     use nsh_core::element::ParentElement;
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentCoreHarness, AgentScope, AgentSnapshotOptions, AgentStep, ButtonPartsConfig,
         InputPartsConfig, SelectPartsConfig, use_button_parts, use_input_parts, use_select_parts,
         with_agent_scope,
@@ -2739,7 +2739,7 @@ fn parts_expose_pending_and_error_state_keys_for_snapshot_and_expect() {
 #[test]
 fn select_parts_on_clear_clears_selection_and_shares_test_id_with_use_part() {
     use nsh_core::element::ParentElement;
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         ActOptions, AgentCoreHarness, AgentStep, SelectParts, SelectPartsConfig, use_part,
         use_select_parts,
     };
@@ -2802,7 +2802,7 @@ fn select_parts_on_clear_clears_selection_and_shares_test_id_with_use_part() {
 fn desktop_parts_slider_number_field_accordion_tree_and_command_palette_parity() {
     use nsh_core::prelude::{ParentElement, signal, view};
     use nsh_ui_behaviors::ListboxItem;
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AccordionPartsConfig, AgentCoreHarness, CommandPaletteParts, CommandPalettePartsConfig,
         RangePartsConfig, TreeNode, TreeParts, TreePartsConfig, use_accordion_parts,
         use_command_palette_parts, use_number_field_parts, use_slider_parts, use_tree_parts,
@@ -2935,7 +2935,7 @@ fn desktop_parts_slider_number_field_accordion_tree_and_command_palette_parity()
 fn popover_tooltip_and_table_parts_support_sorting_selection_and_agent_bridge() {
     use nsh_core::prelude::{ParentElement, signal, view};
     use nsh_ui_behaviors::SelectionMode;
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentCoreHarness, PopoverPartsConfig, SortDirection, TableParts, TablePartsConfig,
         TableRowMeta, TooltipPartsConfig, use_popover_parts, use_table_parts, use_tooltip_parts,
     };

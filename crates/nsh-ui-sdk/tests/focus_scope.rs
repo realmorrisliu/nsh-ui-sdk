@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use nsh_core::element::Root;
 use nsh_core::prelude::*;
 use nsh_core::{ApproxTextEngine, Core};
-use nsh_ui_nsh::{
+use nsh_ui_sdk::{
     FocusDismissSource, FocusRestorePolicy, FocusScopeOptions, LayerDismissReason,
     provide_focus_scope, provide_layer_stack, use_focus_scope, use_focus_scope_context,
 };
@@ -420,7 +420,7 @@ fn ItemUnmountAndDisposeDemo() -> impl IntoElement {
     let container_ref = element_ref();
     let item_b_ref = element_ref();
 
-    let scope_holder: std::rc::Rc<RefCell<Option<nsh_ui_nsh::FocusScopeHandle>>> =
+    let scope_holder: std::rc::Rc<RefCell<Option<nsh_ui_sdk::FocusScopeHandle>>> =
         std::rc::Rc::new(RefCell::new(None));
     let scope_holder_ev = std::rc::Rc::clone(&scope_holder);
 

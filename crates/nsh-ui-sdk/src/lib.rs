@@ -1,4 +1,4 @@
-//! Native Shell (`nsh-core 0.9.0`) integration for `nsh-ui-sdk v0.9.0`.
+//! Headless UI and semantic agent controls for Native Shell apps.
 //!
 //! This crate connects the UI-agnostic [`nsh_ui_agent`] semantic Agent Bridge
 //! (`nsh-agent/0.3`) and [`nsh_ui_behaviors`] state machines to `nsh-core`'s
@@ -6,10 +6,7 @@
 //!
 //! - **Root bootstrap & fail-closed IPC**: [`use_agent_root`],
 //!   [`dispatch_ipc_request`], and [`fail_closed_confirm_policy`].
-//! - **10 Composable Headless Parts** ([`parts`]): `use_tabs_parts`,
-//!   `use_select_parts`, `use_switch_parts`, `use_dialog_parts`,
-//!   `use_list_parts`, `use_input_parts`, `use_button_parts`,
-//!   `use_disclosure_parts`, `use_combobox_parts`, and `use_status_parts` — each
+//! - **Composable Headless Parts** ([`parts`]) — each
 //!   uniting accessibility props, native [`RovingFocus`]/[`FocusScopeHandle`],
 //!   `ChangeSource::Pointer` auto-observation, and ambient lookup via
 //!   [`use_part`] / [`use_part_in`].

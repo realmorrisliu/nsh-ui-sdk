@@ -38,4 +38,4 @@ jobs:
         run: cargo check --manifest-path crates/Cargo.toml --workspace --no-default-features
 
       - name: Run MCP demo smoke test
-        run: cargo run --manifest-path crates/Cargo.toml -p nsh-ui-nsh --example mcp_demo -- --smoke
+        run: cargo run --manifest-path crates/Cargo.toml -p nsh-ui-sdk --example mcp_demo -- --smoke

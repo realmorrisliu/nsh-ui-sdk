@@ -1,9 +1,9 @@
 [package]
-name = "nsh-ui-nsh"
-version = "0.10.0"
+name = "nsh-ui-sdk"
+version = "0.11.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Native Shell (nsh-core 0.9.0) integration for nsh-ui-sdk: 15 composable Headless Parts, ambient PartsStore/AgentRegistry, lazy use_revealed_scope, and fail-closed confirmToken IPC."
+description = "Headless UI parts, interaction behaviors and a semantic agent bridge for Native Shell apps."
 homepage = "https://realmorrisliu.github.io/nsh-ui-sdk/"
 repository = "https://github.com/realmorrisliu/nsh-ui-sdk"
 keywords = ["nsh", "native-shell", "headless-ui", "agent", "mcp"]

@@ -7,7 +7,7 @@ TBD - created by archiving change ui-sdk-hardening-and-behaviors. Update Purpose
 ## Requirements
 
 ### Requirement: Numeric Range primitives (`Slider` and `NumberField`) MUST enforce bounds and expose Agent actions
-`Slider` and `NumberField` (TSX primitives and Rust `nsh-ui-nsh` Parts) MUST maintain `value`, `min`, `max`, and `step`, clamp updates to `[min, max]`, snap to `step`, and expose `setValue`, `increment`, and `decrement` to the Agent Bridge.
+`Slider` and `NumberField` (TSX primitives and Rust `nsh-ui-sdk` Parts) MUST maintain `value`, `min`, `max`, and `step`, clamp updates to `[min, max]`, snap to `step`, and expose `setValue`, `increment`, and `decrement` to the Agent Bridge.
 
 #### Scenario: Incrementing and clamping a Slider via Agent Bridge
 - **WHEN** a `Slider` with `min: 0, max: 100, step: 10, value: 95` receives `increment`
