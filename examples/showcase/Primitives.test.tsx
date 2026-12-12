@@ -4,15 +4,20 @@ import { captureScopeFor, createAgent } from "nsh-ui-sdk/agent";
 import { createLayerStack } from "nsh-ui-sdk/behaviors";
 import { observe, type ObservedChange } from "nsh-ui-sdk/observe";
 import {
+  accordion,
+  commandPalette,
   createDisclosureController,
   createSelectController,
   createStatusController,
   createSwitchController,
   disclosure,
+  numberField,
   select,
+  slider,
   status,
   switch as switchAlias,
   switchControl,
+  tree,
 } from "nsh-ui-sdk/primitives";
 import {
   assertPattern,
@@ -466,4 +471,106 @@ test("createParts projects all 4 new primitives cleanly without DOM globals", ()
   expect(typeof Disclosure.Content).toBe("function");
   expect(typeof Status.Root).toBe("function");
   expect(typeof Status.Message).toBe("function");
+});
+
+test("desktop primitives: slider, numberField, accordion, tree, and composed commandPalette", async () => {
+  const agent = createAgent();
+
+  // 1. Slider & NumberField clamping/snapping + Agent Bridge
+  const sl = slider.create({
+    id: "dp-slider",
+    min: 0,
+    max: 100,
+    step: 10,
+    defaultValue: 90,
+    accessibilityLabel: "Volume",
+  });
+  const nf = numberField.create({
+    id: "dp-num",
+    min: 1,
+    max: 10,
+    step: 1,
+    defaultValue: 2,
+    accessibilityLabel: "Replicas",
+  });
+
+  const acc = accordion.create({
+    id: "dp-acc",
+    type: "multiple",
+    accessibilityLabel: "Details",
+  });
+
+  const tr = tree.create({
+    id: "dp-tree",
+    accessibilityLabel: "Project Tree",
+  });
+  const unbindSrc = tr.bindRef(
+    tr.part("item", { value: "src", label: "src", hasChildren: true }),
+    createMockViewRef("src")
+  );
+  const unbindMain = tr.bindRef(
+    tr.part("item", { value: "main", label: "main.ts", parent: "src" }),
+    createMockViewRef("main")
+  );
+
+  const invoked: string[] = [];
+  const cp = commandPalette.create({
+    id: "dp-cp",
+    accessibilityLabel: "Quick Open",
+    onSelect: (k) => invoked.push(k),
+  });
+  const unbindSet = cp.bindRef(
+    cp.part("item", { value: "settings", label: "Open Settings" }),
+    createMockViewRef("settings")
+  );
+  const unbindGp = cp.bindRef(
+    cp.part("item", { value: "git-push", label: "Git Push" }),
+    createMockViewRef("git-push")
+  );
+
+  try {
+    const r = await agent.actBatch([
+      { ref: "Volume", action: "increment" },
+      { ref: "Volume", action: "increment" },
+      { ref: "Replicas", action: "decrement" },
+      { ref: "Details", action: "expand", args: ["sec-a"] },
+      { ref: "Details", action: "expand", args: ["sec-b"] },
+      { ref: "Quick Open", action: "open" },
+      { ref: "Quick Open", action: "setQuery", args: ["gp"] },
+      { ref: "Quick Open", action: "select", args: ["git-push"] },
+    ]);
+    if (!r.ok) {
+      throw new Error("actBatch failed: " + JSON.stringify(r.results));
+    }
+    expect(r.ok).toBe(true);
+    expect(sl.api.getValue()).toBe(100);
+    expect(nf.api.getValue()).toBe(1);
+    expect(acc.api.getExpanded()).toEqual(["sec-a", "sec-b"]);
+    expect(invoked).toEqual(["git-push"]);
+    expect(cp.api.isOpen()).toBe(false);
+
+    // Tree keyboard: ArrowRight expands collapsed parent; ArrowLeft on leaf jumps to parent
+    const srcPart = tr.part("item", { value: "src", label: "src", hasChildren: true });
+    const mainPart = tr.part("item", { value: "main", label: "main.ts", parent: "src" });
+    expect(tr.slots.item.state!(tr.store.get(), mainPart).visible).toBe(false);
+    tr.slots.item.bindings!(tr.store.get(), srcPart).onKeyDown?.(
+      createKeyEvent("ArrowRight")
+    );
+    expect(tr.api.getExpanded()).toEqual(["src"]);
+    expect(tr.slots.item.state!(tr.store.get(), mainPart).visible).toBe(true);
+    tr.slots.item.bindings!(tr.store.get(), mainPart).onKeyDown?.(
+      createKeyEvent("ArrowLeft")
+    );
+    expect(tr.api.getFocused()).toBe("src");
+  } finally {
+    unbindGp();
+    unbindSet();
+    cp.destroy();
+    unbindMain();
+    unbindSrc();
+    tr.destroy();
+    acc.destroy();
+    nf.destroy();
+    sl.destroy();
+  }
 });

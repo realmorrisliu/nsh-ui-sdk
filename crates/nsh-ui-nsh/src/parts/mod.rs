@@ -13,10 +13,13 @@
 
 mod button;
 mod combobox;
+mod command_palette;
 mod dialog;
 mod disclosure;
+mod hierarchy;
 mod input;
 mod list;
+mod range;
 mod select;
 mod status;
 mod switch;
@@ -24,10 +27,21 @@ mod tabs;
 
 pub use button::{ButtonParts, ButtonPartsConfig, use_button_parts};
 pub use combobox::{ComboboxParts, ComboboxPartsConfig, use_combobox_parts};
+pub use command_palette::{
+    CommandPaletteParts, CommandPalettePartsConfig, use_command_palette_parts,
+};
 pub use dialog::{DialogParts, DialogPartsConfig, use_dialog_parts};
 pub use disclosure::{DisclosureParts, DisclosurePartsConfig, use_disclosure_parts};
+pub use hierarchy::{
+    AccordionParts, AccordionPartsConfig, TreeNode, TreeParts, TreePartsConfig,
+    use_accordion_parts, use_tree_parts,
+};
 pub use input::{InputParts, InputPartsConfig, use_input_parts};
 pub use list::{ListParts, ListPartsConfig, use_list_parts};
+pub use range::{
+    NumberFieldParts, RangePartsConfig, SliderParts, clamp_and_snap, use_number_field_parts,
+    use_slider_parts,
+};
 pub use select::{SelectParts, SelectPartsConfig, use_select_parts};
 pub use status::{StatusParts, StatusPartsConfig, use_status_parts};
 pub use switch::{SwitchParts, SwitchPartsConfig, use_switch_parts};

@@ -83,3 +83,41 @@ export {
   type StatusOptions,
   type StatusState,
 } from "./status";
+export {
+  clampAndSnap,
+  createRangeController,
+  numberField,
+  slider,
+  type NumberFieldOptions,
+  type NumberFieldState,
+  type RangeController,
+  type RangeValueChangeReason,
+  type SliderOptions,
+  type SliderState,
+} from "./range";
+export {
+  accordion,
+  createAccordionController,
+  type AccordionChangeReason,
+  type AccordionController,
+  type AccordionItemSlotProps,
+  type AccordionOptions,
+  type AccordionState,
+} from "./accordion";
+export {
+  createTreeController,
+  tree,
+  type TreeChangeReason,
+  type TreeController,
+  type TreeItemSlotProps,
+  type TreeOptions,
+  type TreeState,
+} from "./tree";
+export {
+  commandPalette,
+  createCommandPaletteController,
+  type CommandPaletteController,
+  type CommandPaletteItemSlotProps,
+  type CommandPaletteOptions,
+  type CommandPaletteState,
+} from "./command-palette";
