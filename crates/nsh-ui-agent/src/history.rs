@@ -180,7 +180,9 @@ impl AgentHistory {
                 if is_redacted_value(&change.value) || is_redacted_value(&change.previous) {
                     return;
                 }
-                let reg_tok = reg_cb.live_registration_token_for_ref(&change.r#ref);
+                let reg_tok = reg_cb
+                    .current_observer_event_token()
+                    .or_else(|| reg_cb.live_registration_token_for_ref(&change.r#ref));
                 let mut st = state_cb.lock().unwrap_or_else(|e| e.into_inner());
                 st.event_seq = st.event_seq.saturating_add(1);
                 let seq = st.event_seq;

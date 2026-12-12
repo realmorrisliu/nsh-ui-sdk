@@ -622,10 +622,10 @@ fn try_private_socket_dir(candidate: PathBuf, euid: u32, max_dir_len: usize) -> 
 /// `$XDG_RUNTIME_DIR` if set, otherwise a `0o700` per-UID subdirectory under
 /// `$TMPDIR` / `std::env::temp_dir()`.
 pub fn default_socket_dir() -> PathBuf {
-    // Reserve space for `/nsh-agent-01234567-4294967295.sock` (35 bytes) so BOTH
-    // `default_socket_path()` and `app_socket_path()` (even with hash fallback) always fit
-    // within the OS `sockaddr_un.sun_path` limit.
-    const MAX_DIR_LEN: usize = MAX_UNIX_SOCKET_PATH_BYTES - 35;
+    // Reserve space for `/nsh-agent-4294967295.sock` (26 bytes) so `default_socket_path()`
+    // and bounded `app_socket_path()` (whose hash prefix scales to `max_prefix_len`) always
+    // fit within the OS `sockaddr_un.sun_path` limit without skipping valid `XDG_RUNTIME_DIR`.
+    const MAX_DIR_LEN: usize = MAX_UNIX_SOCKET_PATH_BYTES - 26;
 
     let euid = current_euid();
     if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {

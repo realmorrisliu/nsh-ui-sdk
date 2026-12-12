@@ -70,6 +70,10 @@ thread_local! {
     // `AgentHistory` recognizes our own undo writes without pulling observer-emitted writes
     // into `ActResult.changes` or undo attribution.
     static DELIVERING_OWN_INVOKE_EVENT: Cell<Option<u64>> = const { Cell::new(None) };
+    // Carries `(registry_id, entry.token)` of the originating `LiveEntry` during both
+    // immediate and deferred observer delivery so `AgentHistory` binds recorded changes
+    // to the exact emitting registration even if a replacement reclaims the same `ref`.
+    static CURRENT_OBSERVER_EVENT_TOKEN: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
     // Thread-local stack of active `AgentHistory::record_batch` group IDs (one per active
     // history instance) carried through deferred observer delivery so multiple independent
     // `AgentHistory` instances preserve their own batch boundaries without merging.
@@ -2061,19 +2065,24 @@ impl AgentRegistry {
             registry_id,
             prev: prev_capture_mode,
         };
-        struct ObserverDeliveryGuard;
+        struct ObserverDeliveryGuard {
+            prev_token: Option<(u64, u64)>,
+        }
         impl ObserverDeliveryGuard {
-            fn enter() -> Self {
+            fn enter(registry_id: u64, token: u64) -> Self {
                 DELIVERING_TO_OBSERVERS.with(|c| c.set(c.get() + 1));
-                Self
+                let prev_token =
+                    CURRENT_OBSERVER_EVENT_TOKEN.with(|c| c.replace(Some((registry_id, token))));
+                Self { prev_token }
             }
         }
         impl Drop for ObserverDeliveryGuard {
             fn drop(&mut self) {
+                CURRENT_OBSERVER_EVENT_TOKEN.with(|c| c.set(self.prev_token));
                 DELIVERING_TO_OBSERVERS.with(|c| c.set(c.get().saturating_sub(1)));
             }
         }
-        let _obs_guard = ObserverDeliveryGuard::enter();
+        let _obs_guard = ObserverDeliveryGuard::enter(registry_id, entry.token);
         let _own_delivery = if prev_capture_mode == Some(CaptureMode::Invoke) {
             Some(OwnInvokeDeliveryGuard::set(Some(registry_id)))
         } else {
@@ -2668,6 +2677,16 @@ impl AgentRegistry {
     /// summary (`ok`, `stopped_at`, `appeared`, `changes`, and `results`).
     pub fn act_batch(&self, steps: &[AgentStep], options: ActOptions<'_>) -> ActResult {
         self.act_batch_inner(steps, options, false, None).0
+    }
+
+    /// Returns the originating registration token of the event currently being delivered
+    /// to observers on this thread for this registry.
+    pub(crate) fn current_observer_event_token(&self) -> Option<u64> {
+        let registry_id = self.instance_id();
+        CURRENT_OBSERVER_EVENT_TOKEN
+            .with(|c| c.get())
+            .filter(|(rid, _)| *rid == registry_id)
+            .map(|(_, tok)| tok)
     }
 
     /// Returns the live registration token for `ref_id` without invoking any user predicates.
@@ -4512,16 +4531,23 @@ impl AgentRegistry {
                 }
                 struct FlushObserverGuard {
                     prev_groups: Vec<u64>,
+                    prev_token: Option<(u64, u64)>,
                 }
                 impl Drop for FlushObserverGuard {
                     fn drop(&mut self) {
+                        CURRENT_OBSERVER_EVENT_TOKEN.with(|c| c.set(self.prev_token));
                         replace_history_groups(std::mem::take(&mut self.prev_groups));
                         DELIVERING_TO_OBSERVERS.with(|c| c.set(c.get().saturating_sub(1)));
                     }
                 }
                 DELIVERING_TO_OBSERVERS.with(|c| c.set(c.get() + 1));
                 let prev_groups = replace_history_groups(hist_groups.clone());
-                let _flush_obs_guard = FlushObserverGuard { prev_groups };
+                let prev_token = CURRENT_OBSERVER_EVENT_TOKEN
+                    .with(|c| c.replace(Some((registry_id, entry.token))));
+                let _flush_obs_guard = FlushObserverGuard {
+                    prev_groups,
+                    prev_token,
+                };
                 with_source(ChangeSource::Programmatic, || {
                     if from_invoke {
                         // Deliver outside `CaptureScopeGuard` so observer-emitted writes are NEVER
