@@ -17,7 +17,7 @@
 - [x] C.3 Add parity unit tests across Rust & TSX, run full CI, open PR C, and squash-merge to `main`.
 
 ## PR D — Desktop Primitives & Native Parts (`Slider`/`NumberField`, `Accordion`/`Tree`, `CommandPalette`)
-- [ ] D.1 Implement `Slider` & `NumberField` in TSX (`src/primitives/`) and Rust (`crates/nsh-ui-nsh/src/parts/`).
-- [ ] D.2 Implement `Accordion` & `Tree` in TSX and Rust Parts with `offPage`/`reveals` integration.
-- [ ] D.3 Implement composed `CommandPalette` (`Dialog` + `Input` + `ListboxEngine` + `fuzzyScore`) in TSX and Rust Parts.
-- [ ] D.4 Add Rust integration tests & TSX showcase/primitive tests, archive OpenSpec change, run full CI, open PR D, and squash-merge to `main`.
+- [x] D.1 Implement `Slider` & `NumberField` in TSX (`src/primitives/`) and Rust (`crates/nsh-ui-nsh/src/parts/`).
+- [x] D.2 Implement `Accordion` & `Tree` in TSX and Rust Parts with `offPage`/`reveals` integration.
+- [x] D.3 Implement composed `CommandPalette` (`Dialog` + `Input` + `ListboxEngine` + `fuzzyScore`) in TSX and Rust Parts.
+- [x] D.4 Add Rust integration tests & TSX showcase/primitive tests, archive OpenSpec change, run full CI, open PR D, and squash-merge to `main`.

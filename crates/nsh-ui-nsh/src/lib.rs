@@ -67,12 +67,16 @@ pub use ipc::{
     is_ipc_exposure_allowed, spawn_agent_ipc, spawn_agent_ipc_if_enabled, start_agent_ipc,
 };
 pub use parts::{
-    ButtonParts, ButtonPartsConfig, ComboboxParts, ComboboxPartsConfig, DialogParts,
+    AccordionParts, AccordionPartsConfig, ButtonParts, ButtonPartsConfig, ComboboxParts,
+    ComboboxPartsConfig, CommandPaletteParts, CommandPalettePartsConfig, DialogParts,
     DialogPartsConfig, DisclosureParts, DisclosurePartsConfig, InputParts, InputPartsConfig,
-    ListParts, ListPartsConfig, SelectParts, SelectPartsConfig, StatusParts, StatusPartsConfig,
-    SwitchParts, SwitchPartsConfig, TabsParts, TabsPartsConfig, use_button_parts,
-    use_combobox_parts, use_dialog_parts, use_disclosure_parts, use_input_parts, use_list_parts,
-    use_select_parts, use_status_parts, use_switch_parts, use_tabs_parts,
+    ListParts, ListPartsConfig, NumberFieldParts, RangePartsConfig, SelectParts, SelectPartsConfig,
+    SliderParts, StatusParts, StatusPartsConfig, SwitchParts, SwitchPartsConfig, TabsParts,
+    TabsPartsConfig, TreeNode, TreeParts, TreePartsConfig, clamp_and_snap, use_accordion_parts,
+    use_button_parts, use_combobox_parts, use_command_palette_parts, use_dialog_parts,
+    use_disclosure_parts, use_input_parts, use_list_parts, use_number_field_parts,
+    use_select_parts, use_slider_parts, use_status_parts, use_switch_parts, use_tabs_parts,
+    use_tree_parts,
 };
 pub use parts_store::{use_part, use_part_in};
 pub use revealed::{RevealedScope, use_revealed_scope, use_revealed_scope_unit};

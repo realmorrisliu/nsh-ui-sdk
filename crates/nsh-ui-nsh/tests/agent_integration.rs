@@ -2797,3 +2797,128 @@ fn select_parts_on_clear_clears_selection_and_shares_test_id_with_use_part() {
         assert_eq!(*selected_out.lock().unwrap(), None);
     });
 }
+
+#[test]
+fn desktop_parts_slider_number_field_accordion_tree_and_command_palette_parity() {
+    use nsh_core::prelude::{signal, view};
+    use nsh_ui_behaviors::ListboxItem;
+    use nsh_ui_nsh::{
+        AccordionPartsConfig, AgentCoreHarness, CommandPaletteParts, CommandPalettePartsConfig,
+        RangePartsConfig, TreeNode, TreeParts, TreePartsConfig, use_accordion_parts,
+        use_command_palette_parts, use_number_field_parts, use_slider_parts, use_tree_parts,
+    };
+
+    let invoked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let invoked_cb = Arc::clone(&invoked);
+    let tree_slot: Arc<Mutex<Option<TreeParts>>> = Arc::new(Mutex::new(None));
+    let pal_slot: Arc<Mutex<Option<CommandPaletteParts>>> = Arc::new(Mutex::new(None));
+    let tree_slot_w = Arc::clone(&tree_slot);
+    let pal_slot_w = Arc::clone(&pal_slot);
+
+    let mut harness = AgentCoreHarness::mount(move || {
+        let vol = signal(95.0_f64);
+        let qty = signal(2.0_f64);
+        let acc = signal(Vec::<String>::new());
+        let tree_exp = signal(Vec::<String>::new());
+        let tree_sel = signal(None::<String>);
+        let pal_open = signal(false);
+
+        let slider = use_slider_parts(
+            RangePartsConfig::from_signal("vol", "Volume", vol).bounds(0.0, 100.0, 10.0),
+        );
+        let _num = use_number_field_parts(
+            RangePartsConfig::from_signal("qty", "Quantity", qty).bounds(1.0, 10.0, 1.0),
+        );
+        let _acc = use_accordion_parts(
+            AccordionPartsConfig::from_signal("faq", "FAQ", acc).multiple(true),
+        );
+        let tree = use_tree_parts(TreePartsConfig::from_signals(
+            "files",
+            "Files",
+            vec![
+                TreeNode::new("src", "src").has_children(true),
+                TreeNode::new("main", "main.rs").parent("src"),
+            ],
+            tree_exp,
+            tree_sel,
+        ));
+        let palette = use_command_palette_parts(CommandPalettePartsConfig::from_signal(
+            "cmd",
+            "Command Palette",
+            pal_open,
+            vec![
+                ListboxItem::new("open-settings".to_string(), "Open Settings"),
+                ListboxItem::new("git-push".to_string(), "Git Push"),
+            ],
+            move |cmd| invoked_cb.lock().unwrap().push(cmd.to_string()),
+        ));
+        *tree_slot_w.lock().unwrap() = Some(tree);
+        *pal_slot_w.lock().unwrap() = Some(palette);
+
+        slider.bind_thumb(view())
+    });
+
+    let tree_parts = tree_slot.lock().unwrap().clone().expect("tree mounted");
+    let palette_parts = pal_slot.lock().unwrap().clone().expect("palette mounted");
+
+    harness.with_agent(move |registry| {
+        // 1. Slider increment clamps 95 + 10 -> 100; NumberField decrements 2 - 1 -> 1.
+        let r1 = registry.act_batch(
+            &[
+                AgentStep::new("vol", "increment"),
+                AgentStep::new("qty", "decrement"),
+                AgentStep::new("faq", "expand").with_arg(json!("billing")),
+                AgentStep::new("faq", "expand").with_arg(json!("security")),
+                AgentStep::new("files", "expand").with_arg(json!("src")),
+                AgentStep::new("files", "select").with_arg(json!("main")),
+                AgentStep::new("cmd", "open"),
+                AgentStep::new("cmd", "setQuery").with_arg(json!("gp")),
+                AgentStep::new("cmd", "select").with_arg(json!("git-push")),
+            ],
+            ActOptions::default(),
+        );
+        assert!(r1.ok, "desktop parts act_batch failed: {r1:?}");
+
+        let snap = registry.snapshot(&nsh_ui_agent::AgentSnapshotOptions::default());
+        let vol = snap
+            .iter()
+            .find(|c| c.label.as_deref() == Some("Volume"))
+            .unwrap();
+        assert_eq!(vol.state.get("value"), Some(&json!(100.0)));
+        assert_eq!(vol.state.get("min"), Some(&json!(0.0)));
+        assert_eq!(vol.state.get("max"), Some(&json!(100.0)));
+        assert_eq!(vol.state.get("step"), Some(&json!(10.0)));
+
+        let qty = snap
+            .iter()
+            .find(|c| c.label.as_deref() == Some("Quantity"))
+            .unwrap();
+        assert_eq!(qty.state.get("value"), Some(&json!(1.0)));
+
+        let faq = snap
+            .iter()
+            .find(|c| c.label.as_deref() == Some("FAQ"))
+            .unwrap();
+        assert_eq!(
+            faq.state.get("expanded"),
+            Some(&json!(["billing", "security"]))
+        );
+
+        let files = snap
+            .iter()
+            .find(|c| c.label.as_deref() == Some("Files"))
+            .unwrap();
+        assert_eq!(files.state.get("selected"), Some(&json!("main")));
+
+        // Tree keyboard semantics: ArrowLeft on leaf jumps focus to parent.
+        assert_eq!(tree_parts.handle_arrow_left("main").as_deref(), Some("src"));
+        assert_eq!(tree_parts.handle_arrow_left("src").as_deref(), Some("src"));
+        assert!(!tree_parts.is_node_visible("main"));
+        assert_eq!(tree_parts.handle_arrow_right("src").as_deref(), Some("src"));
+        assert!(tree_parts.is_node_visible("main"));
+
+        // CommandPalette invoked "git-push" and closed cleanly.
+        assert_eq!(*invoked.lock().unwrap(), vec!["git-push".to_string()]);
+        assert!(!palette_parts.is_open());
+    });
+}
