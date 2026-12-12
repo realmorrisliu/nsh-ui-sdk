@@ -708,6 +708,7 @@ struct ObserveSubscription {
 
 struct RegistryInner {
     instance_id: u64,
+    wire_instance_id: String,
     app_name: Option<String>,
     windows: Vec<String>,
     next_ref_num: u64,
@@ -739,8 +740,14 @@ struct RegistryInner {
 
 impl RegistryInner {
     fn new() -> Self {
+        let instance_id = NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed);
+        let boot_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         Self {
-            instance_id: NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
+            instance_id,
+            wire_instance_id: format!("reg-{}-{instance_id}-{boot_nanos:x}", std::process::id()),
             app_name: None,
             windows: Vec::new(),
             next_ref_num: 1,
@@ -1039,10 +1046,14 @@ impl AgentRegistry {
             .instance_id
     }
 
-    /// Returns a stable wire-level instance identifier (`"reg-<pid>-<instance_id>"`)
-    /// advertised in `ping.instanceId` so reconnect logic can verify stream identity.
+    /// Returns a stable wire-level instance identifier advertised in `ping.instanceId`
+    /// so reconnect logic can verify stream identity even across PID reuse.
     pub fn wire_instance_id(&self) -> String {
-        format!("reg-{}-{}", std::process::id(), self.instance_id())
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wire_instance_id
+            .clone()
     }
 
     /// Sets the advertised application name reported in `ping.app` for generic socket discovery.
@@ -2113,6 +2124,18 @@ impl AgentRegistry {
         let mut stopped_at = None;
 
         for (idx, step) in steps.iter().enumerate() {
+            // Read-only `expect` assertions never mutate state; skip full-registry
+            // before/after diff snapshots so periodic `nsh_wait` checks stay O(1).
+            if step.action == "expect" {
+                let result = self.execute_step(step, &options);
+                let failed = !result.ok;
+                results.push(result);
+                if failed && !options.continue_on_error {
+                    stopped_at = Some(idx);
+                    break;
+                }
+                continue;
+            }
             let before_visible = snapshot_visible_raw();
             let step_change_start = ACTIVE_BATCH_CHANGES.with(|slot| {
                 slot.borrow()

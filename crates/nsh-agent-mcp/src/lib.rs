@@ -1185,20 +1185,48 @@ impl McpBridge {
         let wait_instance = match pre_probed {
             Some(inst) => inst,
             None => match remaining_budget(deadline) {
-                Some(rem) => Self::probe_server_instance_optional(
+                Some(rem) => match Self::probe_server_instance_optional(
                     &mut wait_client,
                     Instant::now() + rem.min(Duration::from_millis(100)),
-                )
-                .ok()
-                .flatten(),
+                ) {
+                    Ok(inst) => inst,
+                    Err(_) => {
+                        // A timed-out or errored ping leaves a potentially late reply on the
+                        // stream; discard and open a clean stream within remaining budget.
+                        let Some(_) = remaining_budget(deadline) else {
+                            return Ok(
+                                json!({ "matched": false, "timedOut": true, "changes": [] }),
+                            );
+                        };
+                        let (fresh, fresh_probed) = match self.connect_client(Some(deadline)) {
+                            Ok(pair) => pair,
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                ) =>
+                            {
+                                return Ok(
+                                    json!({ "matched": false, "timedOut": true, "changes": [] }),
+                                );
+                            }
+                            Err(err) => {
+                                return Err(format!("Failed to reconnect for `nsh_wait`: {err}"));
+                            }
+                        };
+                        wait_client = fresh;
+                        fresh_probed.flatten()
+                    }
+                },
                 None => None,
             },
         };
+        // Drop the cached RPC stream if the server rebound, while preserving
+        // `self.connected_instance` so `call_ipc` still rejects stale-ref `nsh_act` retries.
         if self.client.is_some()
             && (wait_instance.is_none() || self.connected_instance != wait_instance)
         {
             self.client = None;
-            self.connected_instance = None;
         }
 
         let mut next_id = 1i64;
@@ -1301,8 +1329,7 @@ impl McpBridge {
         let matches_event = |ev: &nsh_ui_agent::ObservedChange, cur_ref: Option<&str>| -> bool {
             match (target_ref.as_deref(), cur_ref) {
                 (None, _) => true,
-                (Some(_), Some(c)) if target_is_literal_ref => ev.r#ref == c,
-                (Some(raw), Some(c)) => ev.r#ref == c || matches_change_target(ev, raw),
+                (Some(_), Some(c)) => ev.r#ref == c,
                 (Some(raw), None) => matches_change_target(ev, raw),
             }
         };
