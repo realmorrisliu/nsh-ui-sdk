@@ -24,13 +24,18 @@ import {
   computeDragDelta,
   createFocusRecovery,
   createLayerStack,
+  createListbox,
   createPopup,
   createReorder,
   createRovingFocus,
   createSelection,
   createTypeahead,
   dropIndex,
+  fuzzyFilter,
+  fuzzyScore,
   isComposingKeyEvent,
+  nearestInDirection,
+  spatialMove,
 } from "nsh-ui-sdk/behaviors";
 import { observe, type ObservedChange } from "nsh-ui-sdk/observe";
 import { combobox, dialog, menu, searchField, sortableList, tabs } from "nsh-ui-sdk/primitives";
@@ -1725,4 +1730,67 @@ test("combobox updates highlighted on filter and resets query on close", () => {
   unbindUs();
   unbindAp();
   combo.destroy();
+});
+
+test("core behaviors: fuzzyScore/fuzzyFilter, spatialMove/nearestInDirection, and createListbox match Rust parity", () => {
+  expect(fuzzyScore("Settings", "settings")).toBe(1);
+  expect(fuzzyScore("Café", "cafe")).toBe(1);
+  expect(fuzzyScore("Settings Panel", "set")).toBeGreaterThan(
+    fuzzyScore("Open Settings", "set")
+  );
+  expect(fuzzyScore("Open Settings", "set")).toBeGreaterThan(
+    fuzzyScore("Git Push", "gp")
+  );
+  expect(fuzzyScore("Git Push", "set")).toBe(0);
+
+  const ranked = fuzzyFilter(
+    ["Open settings", "Settings", "Git push"],
+    "set"
+  ).map((m) => m.item);
+  expect(ranked).toEqual(["Settings", "Open settings"]);
+
+  const origin = { x: 0, y: 0, width: 40, height: 40 };
+  const candidates = [
+    { key: "aligned", rect: { x: 60, y: 0, width: 40, height: 40 } },
+    { key: "diagonal", rect: { x: 45, y: 50, width: 40, height: 40 } },
+  ];
+  expect(nearestInDirection(origin, candidates, "right")).toBe("aligned");
+  expect(
+    spatialMove(
+      [
+        { key: "tl", rect: { x: 0, y: 0, width: 40, height: 40 } },
+        { key: "tr", rect: { x: 60, y: 0, width: 40, height: 40 }, disabled: true },
+        { key: "tr2", rect: { x: 120, y: 0, width: 40, height: 40 } },
+      ],
+      "tl",
+      "right"
+    )
+  ).toBe("tr2");
+
+  const query = "set";
+  let hi: string | null = null;
+  const lb = createListbox({
+    items: () => [
+      { key: "open", label: "Open Settings" },
+      { key: "locked", label: "Settings (Locked)", disabled: true },
+      { key: "settings", label: "Settings" },
+      { key: "git", label: "Git Push" },
+    ],
+    query: () => query,
+    highlighted: () => hi,
+    onHighlight: (k) => {
+      hi = k;
+    },
+  });
+  expect(lb.filteredItems().map((i) => i.key)).toEqual([
+    "settings",
+    "locked",
+    "open",
+  ]);
+  expect(lb.syncHighlight()).toBe("settings");
+  expect(lb.move("next")).toBe("open");
+  expect(lb.move("next")).toBe("settings");
+  expect(lb.move("last")).toBe("open");
+  expect(lb.onKeyDown({ key: "PageUp" })).toBe(true);
+  expect(hi).toBe("settings");
 });

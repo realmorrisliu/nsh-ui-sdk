@@ -1,5 +1,6 @@
 import type { Align, Placement } from "nsh";
 import { declareOffPage, type OffPageDescriptor } from "../agent/index";
+import { createListbox } from "../behaviors/listbox";
 import {
   type LayerStack,
   type PopupOpenChangeReason,
@@ -224,13 +225,29 @@ export const select = definePrimitive({
       }
     );
 
-    const typeahead = createTypeahead({
+    const listbox = createListbox<string>({
       items: () =>
         roving.order().map((entry) => ({
           key: entry.key,
           label: entry.props.label ?? entry.key,
           disabled: entry.props.disabled,
         })),
+      highlighted: () => context.store.get().focused,
+      onHighlight: (key) => {
+        if (key !== null) {
+          roving.setStop(key);
+          context.ref("option", key)?.focus();
+          if ((context.options().activation ?? "manual") === "automatic") {
+            selection.replace(key, { reason: "list-navigation" });
+          }
+        }
+      },
+      focusMode: "real",
+      loop: () => context.options().loop ?? true,
+    });
+
+    const typeahead = createTypeahead({
+      items: () => listbox.filteredItems(),
       activeKey: () => context.store.get().focused,
       onMatch: (key) => {
         roving.setStop(key);
@@ -294,6 +311,7 @@ export const select = definePrimitive({
         popup,
         selection,
         roving,
+        listbox,
         typeahead,
         activateOption,
         selectedLabel,
@@ -434,6 +452,10 @@ export const select = definePrimitive({
               isTypeaheadKey(event) &&
               part.api.internal.typeahead.onKeyDown(event)
             ) {
+              return;
+            }
+            if (event.key === "PageDown" || event.key === "PageUp") {
+              part.api.internal.listbox.onKeyDown(event);
               return;
             }
             part.api.internal.roving.onKeyDown(part, event);

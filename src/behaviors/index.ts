@@ -40,6 +40,26 @@ export {
   type PopupState,
 } from "./popup";
 export {
+  fuzzyFilter,
+  fuzzyScore,
+  type FuzzyMatch,
+} from "./fuzzy";
+export {
+  nearestInDirection,
+  spatialMove,
+  type SpatialCandidate,
+  type SpatialDirection,
+  type SpatialRect,
+} from "./spatial";
+export {
+  createListbox,
+  type ListboxBehavior,
+  type ListboxFocusMode,
+  type ListboxItem,
+  type ListboxMove,
+  type ListboxOptions,
+} from "./listbox";
+export {
   arrayMove,
   computeDragDelta,
   createReorder,
