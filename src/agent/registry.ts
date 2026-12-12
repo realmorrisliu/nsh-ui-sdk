@@ -786,6 +786,16 @@ export function captureScopeFor(
 let activeBatchCollector: ObservedChange[] | undefined;
 let activeObserverWrittenKeys: Set<string> | undefined;
 let deliveringToObservers = 0;
+let batchExecutionTail: Promise<void> = Promise.resolve();
+
+function withSerializedBatch<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = batchExecutionTail;
+  let release!: () => void;
+  batchExecutionTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return prev.then(fn).finally(() => release());
+}
 
 function dispatchObservedChange(change: ObservedChange) {
   if (deliveringToObservers > 0) {
@@ -2746,7 +2756,8 @@ export function createAgentRegistryApi(): Agent {
       return { components };
     },
 
-    async actBatch(steps, options = {}) {
+    actBatch(steps, options = {}) {
+      return withSerializedBatch(async () => {
       const initialRefs = new Set<string>(entriesByRef.keys());
       const results: AgentStepResult[] = [];
       const changes: ObservedChange[] = [];
@@ -2755,7 +2766,12 @@ export function createAgentRegistryApi(): Agent {
       const snapshotVisible = () => {
         const map = new Map<
           string,
-          { comp: AgentComponent; state: Record<string, unknown>; secret: boolean }
+          {
+            comp: AgentComponent;
+            state: Record<string, unknown>;
+            raw: Record<string, unknown>;
+            secret: boolean;
+          }
         >();
         for (const [ref, entry] of entriesByRef.entries()) {
           if (isHidden(entry)) continue;
@@ -2763,6 +2779,7 @@ export function createAgentRegistryApi(): Agent {
           map.set(ref, {
             comp,
             state: extractRedactedState(comp) ?? {},
+            raw: readRawState(entry),
             secret: isSecret(entry),
           });
         }
@@ -2811,6 +2828,8 @@ export function createAgentRegistryApi(): Agent {
             const keys = new Set([
               ...Object.keys(before.state),
               ...Object.keys(after.state),
+              ...Object.keys(before.raw),
+              ...Object.keys(after.raw),
             ]);
             for (const key of keys) {
               if (RESERVED_COMPONENT_FIELDS.has(key)) continue;
@@ -2819,9 +2838,14 @@ export function createAgentRegistryApi(): Agent {
                 .slice(stepChangeStart)
                 .some((ev) => ev.ref === ref && ev.key === key);
               if (alreadyEmitted) continue;
-              const prevVal = normalizeEndpoint(key, before.state);
-              const nextVal = normalizeEndpoint(key, after.state);
-              if (sameValue(prevVal, nextVal)) continue;
+              const rawPrev = normalizeEndpoint(key, before.raw);
+              const rawNext = normalizeEndpoint(key, after.raw);
+              const serPrev = normalizeEndpoint(key, before.state);
+              const serNext = normalizeEndpoint(key, after.state);
+              const changed = secretEvent
+                ? !sameSlotState(rawPrev, rawNext)
+                : !sameSlotState(serPrev, serNext);
+              if (!changed) continue;
               changes.push({
                 ref,
                 component: after.comp.component,
@@ -2829,8 +2853,8 @@ export function createAgentRegistryApi(): Agent {
                 ...(after.comp.label ? { label: after.comp.label } : {}),
                 ...(after.comp.section ? { section: after.comp.section } : {}),
                 key,
-                value: secretEvent ? REDACTED : nextVal,
-                previous: secretEvent ? REDACTED : prevVal,
+                value: secretEvent ? REDACTED : serNext,
+                previous: secretEvent ? REDACTED : serPrev,
                 reason: "agent-action",
                 source: "agent",
               });
@@ -2861,6 +2885,7 @@ export function createAgentRegistryApi(): Agent {
         changes,
         results,
       };
+      });
     },
 
     async act(steps, options = {}) {

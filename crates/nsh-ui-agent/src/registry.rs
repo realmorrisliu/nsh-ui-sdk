@@ -1668,14 +1668,22 @@ impl AgentRegistry {
     where
         F: Fn() + Send + Sync + 'static,
     {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.closed_probe_hook = Some(Arc::new(hook));
+        // Drop any replaced hook AFTER releasing `self.inner` so a hook owning
+        // `RegistrationGuard`s cannot deadlock on `remove_declared_off_page`.
+        let old = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.closed_probe_hook.replace(Arc::new(hook))
+        };
+        drop(old);
     }
 
     /// Clears any previously installed closed-probe hook.
     pub fn clear_closed_probe_hook(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.closed_probe_hook = None;
+        let old = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.closed_probe_hook.take()
+        };
+        drop(old);
     }
 
     /// Approves a pending out-of-band host approval request in-process so the next
@@ -2007,6 +2015,7 @@ impl AgentRegistry {
         struct BatchChangesGuard {
             prev: Option<(u64, Vec<ObservedChange>)>,
             prev_obs_depth: usize,
+            finished: bool,
         }
         impl BatchChangesGuard {
             fn enter(reg_id: u64) -> Self {
@@ -2016,9 +2025,11 @@ impl AgentRegistry {
                 Self {
                     prev,
                     prev_obs_depth,
+                    finished: false,
                 }
             }
             fn finish(mut self) -> Vec<ObservedChange> {
+                self.finished = true;
                 let taken = ACTIVE_BATCH_CHANGES
                     .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), self.prev.take()));
                 DELIVERING_TO_OBSERVERS.with(|c| c.set(self.prev_obs_depth));
@@ -2027,27 +2038,113 @@ impl AgentRegistry {
         }
         impl Drop for BatchChangesGuard {
             fn drop(&mut self) {
-                if let Some(prev) = self.prev.take() {
-                    ACTIVE_BATCH_CHANGES.with(|slot| {
-                        *slot.borrow_mut() = Some(prev);
-                    });
-                } else {
-                    ACTIVE_BATCH_CHANGES.with(|slot| {
-                        *slot.borrow_mut() = None;
-                    });
+                if self.finished {
+                    return;
                 }
+                let prev = self.prev.take();
+                ACTIVE_BATCH_CHANGES.with(|slot| {
+                    *slot.borrow_mut() = prev;
+                });
                 DELIVERING_TO_OBSERVERS.with(|c| c.set(self.prev_obs_depth));
             }
         }
+
+        type VisibleRawMap = HashMap<String, (Arc<LiveEntry>, BTreeMap<String, Value>, bool)>;
+        let snapshot_visible_raw = || -> VisibleRawMap {
+            let entries = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.snapshot_live_entries()
+            };
+            let mut out = HashMap::with_capacity(entries.len());
+            for e in entries {
+                if is_hidden(&e) {
+                    continue;
+                }
+                let raw = read_raw_state(&e);
+                let sec = is_secret(&e, &raw);
+                out.insert(e.r#ref.clone(), (e, raw, sec));
+            }
+            out
+        };
 
         let collector = BatchChangesGuard::enter(self.instance_id());
         let mut results = Vec::with_capacity(steps.len());
         let mut stopped_at = None;
 
         for (idx, step) in steps.iter().enumerate() {
+            let before_visible = snapshot_visible_raw();
+            let step_change_start = ACTIVE_BATCH_CHANGES.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .map(|(_, list)| list.len())
+                    .unwrap_or(0)
+            });
             let result = self.execute_step(step, &options);
             let failed = !result.ok;
             results.push(result);
+
+            // Synthesize redacted deltas for any visible sibling control whose state changed
+            // silently during this step without emitting an explicit observe event.
+            let after_visible = snapshot_visible_raw();
+            let normalize = |k: &str, v: Option<&Value>| -> Value {
+                match k {
+                    "pending" | "disabled" => Value::Bool(v == Some(&Value::Bool(true))),
+                    "error" => match v.and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        Some(msg) => Value::String(msg.to_string()),
+                        None => Value::Null,
+                    },
+                    _ => v.cloned().unwrap_or(Value::Null),
+                }
+            };
+            let reg_id = self.instance_id();
+            ACTIVE_BATCH_CHANGES.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let Some((col_reg_id, list)) = guard.as_mut() else {
+                    return;
+                };
+                if *col_reg_id != reg_id {
+                    return;
+                }
+                for (ref_id, (entry, after_raw, after_sec)) in &after_visible {
+                    let Some((_, before_raw, before_sec)) = before_visible.get(ref_id) else {
+                        continue;
+                    };
+                    let secret_event = *before_sec || *after_sec;
+                    let mut keys: Vec<&String> =
+                        before_raw.keys().chain(after_raw.keys()).collect();
+                    keys.sort();
+                    keys.dedup();
+                    for key in keys {
+                        if is_reserved_component_field(key) {
+                            continue;
+                        }
+                        if list[step_change_start..]
+                            .iter()
+                            .any(|ev| ev.r#ref == *ref_id && ev.key == *key)
+                        {
+                            continue;
+                        }
+                        let prev = normalize(key, before_raw.get(key));
+                        let next = normalize(key, after_raw.get(key));
+                        if prev == next {
+                            continue;
+                        }
+                        list.push(ObservedChange {
+                            r#ref: entry.r#ref.clone(),
+                            component: entry.component.clone(),
+                            id: entry.id.clone(),
+                            label: read_label(entry),
+                            section: non_empty_opt(entry.scope.section.as_deref()),
+                            key: key.clone(),
+                            value: redact_value(next, secret_event),
+                            previous: redact_value(prev, secret_event),
+                            reason: "agent-action".to_string(),
+                            source: ChangeSource::Agent,
+                        });
+                    }
+                }
+            });
+
             if failed && !options.continue_on_error {
                 stopped_at = Some(idx);
                 break;
