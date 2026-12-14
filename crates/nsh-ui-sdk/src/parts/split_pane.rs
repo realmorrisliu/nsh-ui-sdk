@@ -123,14 +123,28 @@ impl SplitPaneParts {
         effective_test_id_for(&self.test_id_bindings, &self.id)
     }
 
+    fn sync_from_signal(&self) {
+        if let Some(sig_val) = untracked(|| self.size_signal.try_get()) {
+            let mut b = self.behavior.lock().unwrap_or_else(|e| e.into_inner());
+            if !b.is_dragging() && (b.size() - sig_val).abs() > f64::EPSILON {
+                let _ = b.set_size(sig_val);
+            }
+        }
+    }
+
     /// Returns the current primary pane size (reactive read).
     pub fn size(&self) -> f64 {
-        self.size_signal.try_get().unwrap_or_else(|| {
+        let val = self.size_signal.try_get().unwrap_or_else(|| {
             self.behavior
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .size()
-        })
+        });
+        let mut b = self.behavior.lock().unwrap_or_else(|e| e.into_inner());
+        if !b.is_dragging() && (b.size() - val).abs() > f64::EPSILON {
+            return b.set_size(val);
+        }
+        val
     }
 
     pub fn orientation(&self) -> SplitterOrientation {
@@ -148,6 +162,7 @@ impl SplitPaneParts {
     }
 
     pub fn ratio(&self) -> Option<f64> {
+        self.sync_from_signal();
         self.behavior
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -172,6 +187,7 @@ impl SplitPaneParts {
         if self.disabled_fn.as_ref().is_some_and(|f| f()) {
             return Err("disabled".to_string());
         }
+        self.sync_from_signal();
         let (prev, next) = {
             let mut b = self.behavior.lock().unwrap_or_else(|e| e.into_inner());
             let prev = b.size();
@@ -182,6 +198,7 @@ impl SplitPaneParts {
     }
 
     pub fn set_container_extent(&self, extent: Option<f64>) -> f64 {
+        self.sync_from_signal();
         let next = self
             .behavior
             .lock()
@@ -195,6 +212,7 @@ impl SplitPaneParts {
         if self.disabled_fn.as_ref().is_some_and(|f| f()) {
             return;
         }
+        self.sync_from_signal();
         self.behavior
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -255,6 +273,7 @@ impl SplitPaneParts {
         if self.disabled_fn.as_ref().is_some_and(|f| f()) {
             return Err("disabled".to_string());
         }
+        self.sync_from_signal();
         let (prev, next) = {
             let mut b = self.behavior.lock().unwrap_or_else(|e| e.into_inner());
             let prev = b.size();
@@ -268,6 +287,7 @@ impl SplitPaneParts {
         if self.disabled_fn.as_ref().is_some_and(|f| f()) {
             return Err("disabled".to_string());
         }
+        self.sync_from_signal();
         let (prev, next) = {
             let mut b = self.behavior.lock().unwrap_or_else(|e| e.into_inner());
             let prev = b.size();
@@ -410,7 +430,13 @@ pub fn use_split_pane_parts(config: SplitPanePartsConfig) -> SplitPaneParts {
         .controlled_keys(["size"])
         .test_id_fn(test_id_provider(&test_id_bindings))
         .state_fn(move || {
-            let b = state_b.lock().unwrap_or_else(|e| e.into_inner());
+            let mut b = state_b.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sig_val) = untracked(|| size_signal.try_get())
+                && !b.is_dragging()
+                && (b.size() - sig_val).abs() > f64::EPSILON
+            {
+                let _ = b.set_size(sig_val);
+            }
             let cfg = b.config();
             let mut map = BTreeMap::new();
             map.insert("size".to_string(), serde_json::json!(b.size()));
@@ -463,10 +489,16 @@ pub fn use_split_pane_parts(config: SplitPanePartsConfig) -> SplitPaneParts {
                 return ActionOutcome::Error("disabled".to_string());
             }
             let large = args.first().and_then(Value::as_bool).unwrap_or(false);
-            let next = inc_b
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .step_increase(large);
+            let next = {
+                let mut b = inc_b.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(sig_val) = untracked(|| size_signal.try_get())
+                    && !b.is_dragging()
+                    && (b.size() - sig_val).abs() > f64::EPSILON
+                {
+                    let _ = b.set_size(sig_val);
+                }
+                b.step_increase(large)
+            };
             let _ = size_signal.try_set(next);
             if let Some(ref cb) = inc_cb {
                 return outcome_from_result(cb(next));
@@ -478,10 +510,16 @@ pub fn use_split_pane_parts(config: SplitPanePartsConfig) -> SplitPaneParts {
                 return ActionOutcome::Error("disabled".to_string());
             }
             let large = args.first().and_then(Value::as_bool).unwrap_or(false);
-            let next = dec_b
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .step_decrease(large);
+            let next = {
+                let mut b = dec_b.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(sig_val) = untracked(|| size_signal.try_get())
+                    && !b.is_dragging()
+                    && (b.size() - sig_val).abs() > f64::EPSILON
+                {
+                    let _ = b.set_size(sig_val);
+                }
+                b.step_decrease(large)
+            };
             let _ = size_signal.try_set(next);
             if let Some(ref cb) = dec_cb {
                 return outcome_from_result(cb(next));

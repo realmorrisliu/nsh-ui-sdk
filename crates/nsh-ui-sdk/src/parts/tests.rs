@@ -766,3 +766,130 @@ fn closure_dialog_reconciles_synchronously_in_layer_stack_without_effect_flush()
         assert!(open_prompt.get().is_none());
     });
 }
+
+#[test]
+fn codex_review_fixes_menu_confirm_split_sync_sortable_reactive_and_palette_escape() {
+    use nsh_core::prelude::effect;
+    use nsh_ui_behaviors::{SplitterConfig, SplitterOrientation};
+
+    // 1. CommandPalette respects `close_on_escape(false)`.
+    AgentTestHarness::with_setup(
+        |_reg| {
+            let open = signal(true);
+            use_command_palette_parts(
+                CommandPalettePartsConfig::new("pal.noesc", "Palette", open, move |v| {
+                    open.set(v);
+                })
+                .close_on_escape(false),
+            )
+        },
+        |_reg, pal| {
+            assert!(!pal.handle_input_key("Escape"));
+            assert!(pal.is_open());
+        },
+    );
+
+    // 2. SplitPane syncs external signal updates into behavior for drag/step/snapshot.
+    AgentTestHarness::with_setup(
+        |_reg| {
+            let size = signal(200.0_f64);
+            let split = use_split_pane_parts(SplitPanePartsConfig::from_signal(
+                "split.ext",
+                "Ext Split",
+                size,
+                SplitterConfig::new()
+                    .orientation(SplitterOrientation::Horizontal)
+                    .bounds(100.0, 500.0)
+                    .keyboard_step(25.0),
+            ));
+            (split, size)
+        },
+        |reg, (split, size)| {
+            size.set(350.0);
+            assert_eq!(split.size(), 350.0);
+            split.step_increase(false).unwrap();
+            assert_eq!(size.get(), 375.0);
+            let snap = reg.snapshot(&nsh_ui_agent::AgentSnapshotOptions::default());
+            let comp = snap
+                .iter()
+                .find(|c| c.label.as_deref() == Some("Ext Split"))
+                .unwrap();
+            assert_eq!(comp.state["size"], json!(375.0));
+        },
+    );
+
+    // 3. Menu item `confirm` blocks unconfirmed `menu.select` and registers confirmed `menu-item`.
+    let slot: Slot<MenuParts> = Rc::new(RefCell::new(None));
+    let slot_w = Rc::clone(&slot);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_cb = Arc::clone(&hits);
+    let mut harness = AgentCoreHarness::mount(move || {
+        let open = signal(true);
+        let menu = use_menu_parts(
+            MenuPartsConfig::from_signal("menu.guarded", "Danger Menu", open).items(vec![
+                MenuItem::new("delete", "Delete")
+                    .confirm("Delete permanently?")
+                    .on_select(move || {
+                        hits_cb.fetch_add(1, Ordering::Relaxed);
+                    }),
+            ]),
+        );
+        let node = menu.bind_menu(view().child(menu.bind_item(view(), "delete", "Delete")));
+        *slot_w.borrow_mut() = Some(menu);
+        node
+    });
+    harness.with_agent(move |reg| {
+        let _menu = slot.borrow().clone().unwrap();
+        let mut step = AgentStep::new("menu.guarded", "select");
+        step.args = vec![json!("delete")];
+        let res = reg.act(&[step], None);
+        assert!(!res[0].ok, "menu.select must not bypass item confirm");
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        // Confirmed invocation through `menu.guarded.item.delete` succeeds via two-phase guardrail.
+        crate::testing::assert_confirm_token_guardrail(
+            reg,
+            "menu.guarded.item.delete",
+            "press",
+            &[],
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+    });
+
+    // 4. SortableList `display_order()` reacts to drag preview updates and cancels.
+    let observed = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let obs_cb = Arc::clone(&observed);
+    let sort_slot: Slot<SortableListParts> = Rc::new(RefCell::new(None));
+    let sort_slot_w = Rc::clone(&sort_slot);
+    let mut sort_harness = AgentCoreHarness::mount(move || {
+        let order = signal(vec!["a".to_string(), "b".to_string()]);
+        let list = use_sortable_list_parts(
+            SortableListPartsConfig::from_signal("sort.react", "Reactive", order).item_extent(40.0),
+        );
+        let list_eff = list.clone();
+        effect(move || {
+            obs_cb.lock().unwrap().push(list_eff.display_order());
+        });
+        let node = list.bind_list(view());
+        *sort_slot_w.borrow_mut() = Some(list);
+        node
+    });
+    let sort_slot_cancel = Rc::clone(&sort_slot);
+    sort_harness.with_agent(move |_reg| {
+        let list = sort_slot.borrow().clone().unwrap();
+        list.start_drag("a");
+        list.update_drag(0.0, 40.0);
+    });
+    assert_eq!(
+        observed.lock().unwrap().last().unwrap(),
+        &vec!["b".to_string(), "a".to_string()]
+    );
+    sort_harness.with_agent(move |_reg| {
+        let list = sort_slot_cancel.borrow().clone().unwrap();
+        list.cancel_drag();
+    });
+    assert_eq!(
+        observed.lock().unwrap().last().unwrap(),
+        &vec!["a".to_string(), "b".to_string()]
+    );
+}

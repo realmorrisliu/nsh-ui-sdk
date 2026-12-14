@@ -58,7 +58,7 @@ impl SortableListPartsConfig {
         Self::new(
             id,
             label,
-            move || untracked(|| order.try_get()).unwrap_or_default(),
+            move || order.try_get().unwrap_or_default(),
             move |next| {
                 if order.try_set(next) {
                     Ok(())
@@ -124,10 +124,16 @@ pub struct SortableListParts {
     on_reorder: OrderSetter,
     disabled_fn: Option<BoolPredicate>,
     reorder: Arc<Mutex<Reorder<String>>>,
+    revision: Signal<u64>,
     test_id_bindings: TestIdBindingSlot,
 }
 
 impl SortableListParts {
+    fn bump(&self) {
+        let next = untracked(|| self.revision.try_get()).unwrap_or(0) + 1;
+        let _ = self.revision.try_set(next);
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -149,21 +155,24 @@ impl SortableListParts {
         &self.roving
     }
 
-    /// Returns the committed item order.
+    /// Returns the committed item order (untracked snapshot).
     pub fn order(&self) -> Vec<String> {
         untracked(|| (self.get_order)())
     }
 
-    /// Returns the live display order (draft preview during drag, otherwise committed order).
+    /// Returns the live display order (reactive read: subscribes to drag drafts,
+    /// cancellations, commits, and the underlying order getter).
     pub fn display_order(&self) -> Vec<String> {
+        let _ = self.revision.try_get();
         if let Some(draft) = self.draft() {
             return draft.order;
         }
-        self.order()
+        (self.get_order)()
     }
 
-    /// Returns the active reorder draft, if a drag/grab is in progress.
+    /// Returns the active reorder draft, if a drag/grab is in progress (reactive read).
     pub fn draft(&self) -> Option<ReorderDraft<String>> {
+        let _ = self.revision.try_get();
         self.reorder
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -182,38 +191,58 @@ impl SortableListParts {
         }
         let keys = self.order();
         let key_owned = key.to_string();
-        self.reorder
+        let draft = self
+            .reorder
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pan_start(&keys, &key_owned)
-            .cloned()
+            .cloned();
+        if draft.is_some() {
+            self.bump();
+        }
+        draft
     }
 
     /// Updates the active drag draft from cumulative pan translation `(dx, dy)`.
     pub fn update_drag(&self, dx: f64, dy: f64) -> Option<ReorderDraft<String>> {
-        self.reorder
+        let draft = self
+            .reorder
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pan_move(dx, dy)
-            .cloned()
+            .cloned();
+        if draft.is_some() {
+            self.bump();
+        }
+        draft
     }
 
     /// Moves the active draft item to `index`.
     pub fn move_draft_to(&self, index: usize) -> Option<ReorderDraft<String>> {
-        self.reorder
+        let draft = self
+            .reorder
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .move_to(index)
-            .cloned()
+            .cloned();
+        if draft.is_some() {
+            self.bump();
+        }
+        draft
     }
 
     /// Moves the active draft item by signed `delta`.
     pub fn move_draft_by(&self, delta: isize) -> Option<ReorderDraft<String>> {
-        self.reorder
+        let draft = self
+            .reorder
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .move_by(delta)
-            .cloned()
+            .cloned();
+        if draft.is_some() {
+            self.bump();
+        }
+        draft
     }
 
     /// Cancels the active drag draft without committing.
@@ -222,6 +251,7 @@ impl SortableListParts {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .cancel();
+        self.bump();
     }
 
     fn apply_commit(
@@ -229,12 +259,14 @@ impl SortableListParts {
         commit: Option<ReorderCommit<String>>,
     ) -> Result<Option<ReorderCommit<String>>, String> {
         let Some(commit) = commit else {
+            self.bump();
             return Ok(None);
         };
         let prev = self.order();
         with_agent_source(AgentChangeSource::Pointer, || {
             (self.on_reorder)(commit.order.clone())
         })?;
+        self.bump();
         let next = self.order();
         emit_user_diff(
             &self.handle,
@@ -384,6 +416,11 @@ pub fn use_sortable_list_parts(config: SortableListPartsConfig) -> SortableListP
         machine = machine.with_threshold(th);
     }
     let reorder = Arc::new(Mutex::new(machine));
+    let revision = nsh_core::prelude::signal(0u64);
+    let bump_rev = move || {
+        let next = untracked(|| revision.try_get()).unwrap_or(0) + 1;
+        let _ = revision.try_set(next);
+    };
 
     let get_order = Arc::clone(&config.get_order);
     let on_reorder = Arc::clone(&config.on_reorder);
@@ -467,7 +504,11 @@ pub fn use_sortable_list_parts(config: SortableListPartsConfig) -> SortableListP
                 .unwrap_or_else(|e| e.into_inner())
                 .move_key_to(&keys, &key_owned, to_idx as usize, ReorderReason::Agent);
             match commit {
-                Some(c) => outcome_from_result((move_set)(c.order)),
+                Some(c) => {
+                    let res = outcome_from_result((move_set)(c.order));
+                    bump_rev();
+                    res
+                }
                 None if keys.iter().any(|k| k == key) => ActionOutcome::Ok,
                 None => ActionOutcome::Error(format!("invalid-option:{key}")),
             }
@@ -488,7 +529,11 @@ pub fn use_sortable_list_parts(config: SortableListPartsConfig) -> SortableListP
                 ReorderReason::Agent,
             );
             match commit {
-                Some(c) => outcome_from_result((up_set)(c.order)),
+                Some(c) => {
+                    let res = outcome_from_result((up_set)(c.order));
+                    bump_rev();
+                    res
+                }
                 None if keys.iter().any(|k| k == key) => ActionOutcome::Ok,
                 None => ActionOutcome::Error(format!("invalid-option:{key}")),
             }
@@ -509,7 +554,11 @@ pub fn use_sortable_list_parts(config: SortableListPartsConfig) -> SortableListP
                 ReorderReason::Agent,
             );
             match commit {
-                Some(c) => outcome_from_result((down_set)(c.order)),
+                Some(c) => {
+                    let res = outcome_from_result((down_set)(c.order));
+                    bump_rev();
+                    res
+                }
                 None if keys.iter().any(|k| k == key) => ActionOutcome::Ok,
                 None => ActionOutcome::Error(format!("invalid-option:{key}")),
             }
@@ -526,7 +575,9 @@ pub fn use_sortable_list_parts(config: SortableListPartsConfig) -> SortableListP
             let Some(next) = next else {
                 return ActionOutcome::Error("expected string array order".to_string());
             };
-            outcome_from_result((set_order_cb)(next))
+            let res = outcome_from_result((set_order_cb)(next));
+            bump_rev();
+            res
         });
 
     let scope = scope_for(config.section.as_deref(), config.reveal_by.as_ref());
@@ -554,6 +605,7 @@ pub fn use_sortable_list_parts(config: SortableListPartsConfig) -> SortableListP
         on_reorder,
         disabled_fn,
         reorder,
+        revision,
         test_id_bindings,
     };
     register_part_handle(&config.id, parts.clone());

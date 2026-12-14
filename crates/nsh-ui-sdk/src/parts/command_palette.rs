@@ -239,6 +239,7 @@ pub struct CommandPaletteParts {
     id: String,
     label: String,
     close_on_select: bool,
+    close_on_escape: bool,
     close_on_outside_click: bool,
     open_signal: Signal<bool>,
     derived_signal: bool,
@@ -412,7 +413,7 @@ impl CommandPaletteParts {
                 let _ = self.invoke_highlighted();
                 true
             }
-            "Escape" | "escape" => {
+            "Escape" | "escape" if self.close_on_escape => {
                 let _ = self.close();
                 true
             }
@@ -643,6 +644,7 @@ pub fn use_command_palette_parts(config: CommandPalettePartsConfig) -> CommandPa
         id: config.id.clone(),
         label: config.label,
         close_on_select,
+        close_on_escape,
         close_on_outside_click,
         open_signal,
         derived_signal,

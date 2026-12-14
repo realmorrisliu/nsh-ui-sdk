@@ -548,6 +548,67 @@ impl MenuParts {
         let items_state = Arc::clone(&self.items);
         let key_state = key.clone();
 
+        let item_confirm = self
+            .items()
+            .into_iter()
+            .find(|i| i.key == key)
+            .and_then(|i| i.confirm);
+        if let Some(prompt) = item_confirm {
+            let item_id = format!("{}.item.{key}", self.id);
+            let items_dis_agent = Arc::clone(&self.items);
+            let key_dis_agent = key.clone();
+            let make_runner = |key_run: String| {
+                let items_run = Arc::clone(&self.items);
+                let on_select_run = self.on_select.clone();
+                let on_set_open_run = Arc::clone(&self.on_set_open);
+                let get_open_run = Arc::clone(&self.get_open);
+                let open_sig = self.open_signal;
+                let derived = self.derived_signal;
+                let close_on_select = self.close_on_select;
+                move |_: &[Value]| {
+                    let items = untracked(|| (items_run)());
+                    let Some(matched) = items.iter().find(|i| i.key == key_run) else {
+                        return ActionOutcome::Error(format!("invalid-option:{key_run}"));
+                    };
+                    if matched.disabled {
+                        return ActionOutcome::Error(format!("disabled-option:{}", matched.key));
+                    }
+                    if let Some(ref item_cb) = matched.on_select
+                        && let Err(e) = item_cb()
+                    {
+                        return ActionOutcome::Error(e);
+                    }
+                    if let Some(ref cb) = on_select_run
+                        && let Err(e) = cb(&matched.key)
+                    {
+                        return ActionOutcome::Error(e);
+                    }
+                    if close_on_select {
+                        let _ = (on_set_open_run)(false);
+                        if derived {
+                            let _ = open_sig.try_set(untracked(|| (get_open_run)()));
+                        }
+                    }
+                    ActionOutcome::Ok
+                }
+            };
+            let desc = ComponentDescriptor::new("menu-item")
+                .id(item_id)
+                .label(label.to_string())
+                .confirm(prompt)
+                .disabled_fn(move || {
+                    untracked(|| (items_dis_agent)())
+                        .iter()
+                        .find(|i| i.key == key_dis_agent)
+                        .is_some_and(|i| i.disabled)
+                })
+                .action("press", make_runner(key.clone()))
+                .action("select", make_runner(key.clone()));
+            let _ = with_agent_scope(AgentScope::new().reveal_by(self.id.clone(), true), || {
+                register_control(desc)
+            });
+        }
+
         let member = self.roving.register(
             key,
             node,
@@ -704,6 +765,12 @@ pub fn use_menu_parts(config: MenuPartsConfig) -> MenuParts {
             if matched.disabled {
                 return ActionOutcome::Error(format!("disabled-option:{}", matched.key));
             }
+            if matched.confirm.is_some() {
+                return ActionOutcome::Error(
+                    "confirmed menu items must be invoked through the menu-item control"
+                        .to_string(),
+                );
+            }
             if let Some(ref item_cb) = matched.on_select
                 && let Err(e) = item_cb()
             {
@@ -725,6 +792,21 @@ pub fn use_menu_parts(config: MenuPartsConfig) -> MenuParts {
 
     let scope = scope_for(config.section.as_deref(), config.reveal_by.as_ref());
     let handle = with_agent_scope(scope, || register_control(desc));
+
+    let initial_items = untracked(|| (items_provider)());
+    if initial_items.iter().any(|i| i.confirm.is_some()) {
+        with_agent_scope(AgentScope::new().reveal_by(config.id.clone(), true), || {
+            for item in &initial_items {
+                if let Some(ref prompt) = item.confirm {
+                    let stub = OffPageDescriptor::new("menu-item")
+                        .id(format!("{}.item.{}", config.id, item.key))
+                        .label(item.label.clone())
+                        .confirm(prompt.clone());
+                    let _ = crate::agent::declare_agent_off_page(stub);
+                }
+            }
+        });
+    }
 
     if let Some(layers) = crate::behaviors::use_layer_stack() {
         let dismissible = close_on_escape || close_on_outside_click;
