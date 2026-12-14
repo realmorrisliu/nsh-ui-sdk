@@ -450,6 +450,7 @@ pub fn use_sortable_list_parts(config: SortableListPartsConfig) -> SortableListP
     let down_machine = Arc::clone(&reorder);
     let down_dis = disabled_fn.clone();
 
+    let set_order_get = Arc::clone(&get_order);
     let set_order_cb = Arc::clone(&on_reorder);
     let set_order_dis = disabled_fn.clone();
 
@@ -576,6 +577,12 @@ pub fn use_sortable_list_parts(config: SortableListPartsConfig) -> SortableListP
             let Some(next) = next else {
                 return ActionOutcome::Error("expected string array order".to_string());
             };
+            let current = untracked(|| (set_order_get)());
+            if !is_order_permutation(&current, &next) {
+                return ActionOutcome::Error(
+                    "invalid-order: must be a permutation of current items".to_string(),
+                );
+            }
             let res = outcome_from_result((set_order_cb)(next));
             bump_rev();
             res
@@ -611,4 +618,15 @@ pub fn use_sortable_list_parts(config: SortableListPartsConfig) -> SortableListP
     };
     register_part_handle(&config.id, parts.clone());
     parts
+}
+
+fn is_order_permutation(current: &[String], next: &[String]) -> bool {
+    if current.len() != next.len() {
+        return false;
+    }
+    let mut a: Vec<&str> = current.iter().map(String::as_str).collect();
+    let mut b: Vec<&str> = next.iter().map(String::as_str).collect();
+    a.sort_unstable();
+    b.sort_unstable();
+    a == b
 }

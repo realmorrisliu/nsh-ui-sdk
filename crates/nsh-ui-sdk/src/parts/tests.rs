@@ -903,3 +903,83 @@ fn codex_review_fixes_menu_confirm_split_sync_sortable_reactive_and_palette_esca
         &vec!["a".to_string(), "b".to_string()]
     );
 }
+
+#[test]
+fn sortable_set_order_permutation_and_scrub_bounds_reactivity() {
+    // 1. SortableList `setOrder` rejects non-permutations and accepts valid permutations.
+    let order_slot: Slot<Signal<Vec<String>>> = Rc::new(RefCell::new(None));
+    let order_slot_w = Rc::clone(&order_slot);
+    let mut sort_harness = AgentCoreHarness::mount(move || {
+        let order = signal(vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+        let list = use_sortable_list_parts(SortableListPartsConfig::from_signal(
+            "sort.perm",
+            "Permutation",
+            order,
+        ));
+        *order_slot_w.borrow_mut() = Some(order);
+        list.bind_list(view())
+    });
+    sort_harness.with_agent(move |reg| {
+        let order = order_slot.borrow().unwrap();
+        for bad in [
+            json!(["a"]),
+            json!(["a", "a", "b"]),
+            json!(["a", "b", "unknown"]),
+        ] {
+            let mut step = AgentStep::new("sort.perm", "setOrder");
+            step.args = vec![bad];
+            let res = reg.act(&[step], None);
+            assert!(!res[0].ok, "non-permutation setOrder must fail");
+        }
+        assert_eq!(
+            order.get(),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+
+        let mut ok_step = AgentStep::new("sort.perm", "setOrder");
+        ok_step.args = vec![json!(["c", "a", "b"])];
+        let res = reg.act(&[ok_step], None);
+        assert!(res[0].ok);
+        assert_eq!(
+            order.get(),
+            vec!["c".to_string(), "a".to_string(), "b".to_string()]
+        );
+    });
+
+    // 2. NumberField `scrub_sensitivity` before `bounds` uses final bounds and tracks scrub state reactively.
+    let drafts = Arc::new(Mutex::new(Vec::<(bool, Option<f64>)>::new()));
+    let drafts_cb = Arc::clone(&drafts);
+    let nf_slot: Slot<NumberFieldParts> = Rc::new(RefCell::new(None));
+    let nf_slot_w = Rc::clone(&nf_slot);
+    let mut nf_harness = AgentCoreHarness::mount(move || {
+        let val = signal(500.0_f64);
+        let nf = use_number_field_parts(
+            RangePartsConfig::from_signal("nf.scrub_order", "Width", val)
+                .scrub_sensitivity(1.0)
+                .bounds(0.0, 1000.0, 1.0),
+        );
+        let nf_eff = nf.clone();
+        nsh_core::element::effect(move || {
+            drafts_cb
+                .lock()
+                .unwrap()
+                .push((nf_eff.is_scrubbing(), nf_eff.scrub_draft()));
+        });
+        let node = nf.bind_scrub_area(view());
+        *nf_slot_w.borrow_mut() = Some(nf);
+        node
+    });
+    let nf_slot_cancel = Rc::clone(&nf_slot);
+    nf_harness.with_agent(move |_reg| {
+        let nf = nf_slot.borrow().clone().unwrap();
+        nf.begin_scrub(0.0);
+        // Move past deadzone => 500 + 13 = 513 (not clamped to 100!).
+        assert_eq!(nf.update_scrub(13.0, false), Some(513.0));
+    });
+    assert_eq!(*drafts.lock().unwrap().last().unwrap(), (true, Some(513.0)));
+    nf_harness.with_agent(move |_reg| {
+        let nf = nf_slot_cancel.borrow().clone().unwrap();
+        assert_eq!(nf.cancel_scrub(), Some(500.0));
+    });
+    assert_eq!(*drafts.lock().unwrap().last().unwrap(), (false, None));
+}

@@ -31,6 +31,7 @@ pub struct RangePartsConfig {
     pub max: f64,
     pub step: f64,
     scrub_config: Option<ScrubConfig>,
+    scrub_sensitivity: Option<f64>,
     section: Option<String>,
     reveal_by: Option<(String, Value)>,
     get: NumberGetter,
@@ -53,6 +54,7 @@ impl RangePartsConfig {
             max: 100.0,
             step: 1.0,
             scrub_config: None,
+            scrub_sensitivity: None,
             section: None,
             reveal_by: None,
             get: Arc::new(get),
@@ -97,11 +99,7 @@ impl RangePartsConfig {
 
     /// Sets pointer drag-to-scrub sensitivity (value units per pointer point).
     pub fn scrub_sensitivity(mut self, sensitivity: f64) -> Self {
-        let cfg = self
-            .scrub_config
-            .unwrap_or_else(|| ScrubConfig::new().range(self.min, self.max).step(self.step))
-            .sensitivity(sensitivity);
-        self.scrub_config = Some(cfg);
+        self.scrub_sensitivity = Some(sensitivity);
         self
     }
 
@@ -359,6 +357,7 @@ pub fn use_slider_parts(config: RangePartsConfig) -> SliderParts {
 pub struct NumberFieldParts {
     core: RangePartsCore,
     scrub: Arc<Mutex<ScrubController>>,
+    scrub_revision: Signal<u64>,
 }
 
 impl NumberFieldParts {
@@ -403,21 +402,31 @@ impl NumberFieldParts {
         self.clone()
     }
 
-    /// Returns the current drag-to-scrub state.
+    fn bump_scrub(&self) {
+        let next = untracked(|| self.scrub_revision.try_get())
+            .unwrap_or(0)
+            .wrapping_add(1);
+        let _ = self.scrub_revision.try_set(next);
+    }
+
+    /// Returns the current drag-to-scrub state (reactive read).
     pub fn scrub_state(&self) -> ScrubState {
+        let _ = self.scrub_revision.try_get();
         self.scrub.lock().unwrap_or_else(|e| e.into_inner()).state()
     }
 
-    /// Returns `true` while a pointer scrub gesture is active.
+    /// Returns `true` while a pointer scrub gesture is active (reactive read).
     pub fn is_scrubbing(&self) -> bool {
+        let _ = self.scrub_revision.try_get();
         self.scrub
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_scrubbing()
     }
 
-    /// Returns the live draft value during a scrub gesture, or `None` when idle.
+    /// Returns the live draft value during a scrub gesture, or `None` when idle (reactive read).
     pub fn scrub_draft(&self) -> Option<f64> {
+        let _ = self.scrub_revision.try_get();
         self.scrub
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -434,14 +443,20 @@ impl NumberFieldParts {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .begin(origin, pointer_pos);
+        self.bump_scrub();
     }
 
     /// Updates an active scrub gesture with the latest `pointer_pos` and Shift `precise` flag.
     pub fn update_scrub(&self, pointer_pos: f64, precise: bool) -> Option<f64> {
-        self.scrub
+        let draft = self
+            .scrub
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .update(pointer_pos, precise)
+            .update(pointer_pos, precise);
+        if draft.is_some() {
+            self.bump_scrub();
+        }
+        draft
     }
 
     /// Commits the active scrub gesture, invoking `set_value` when the value changed.
@@ -451,6 +466,9 @@ impl NumberFieldParts {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .commit();
+        if commit.is_some() {
+            self.bump_scrub();
+        }
         if let Some(c) = commit
             && c.changed
         {
@@ -461,10 +479,15 @@ impl NumberFieldParts {
 
     /// Cancels the active scrub gesture and returns the original value.
     pub fn cancel_scrub(&self) -> Option<f64> {
-        self.scrub
+        let origin = self
+            .scrub
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .cancel()
+            .cancel();
+        if origin.is_some() {
+            self.bump_scrub();
+        }
+        origin
     }
 
     /// Binds a scrubbable label/drag surface with `Adjustable` role, label, disabled state,
@@ -541,15 +564,19 @@ impl NumberFieldParts {
 
 /// Registers a [`NumberFieldParts`] controller in the ambient `AgentRegistry` and `PartsStore`.
 pub fn use_number_field_parts(config: RangePartsConfig) -> NumberFieldParts {
-    let scrub_cfg = config.scrub_config.unwrap_or_else(|| {
+    let mut scrub_cfg = config.scrub_config.unwrap_or_else(|| {
         ScrubConfig::new()
             .range(config.min, config.max)
             .step(config.step)
     });
+    if let Some(sensitivity) = config.scrub_sensitivity {
+        scrub_cfg = scrub_cfg.sensitivity(sensitivity);
+    }
     let core = RangePartsCore::build("number-field", config);
     let parts = NumberFieldParts {
         core,
         scrub: Arc::new(Mutex::new(ScrubController::new(scrub_cfg))),
+        scrub_revision: nsh_core::element::signal(0),
     };
     register_part_handle(parts.id(), parts.clone());
     parts
