@@ -292,6 +292,13 @@ impl ComboboxParts {
         let prev = untracked(|| self.query());
         with_agent_source(AgentChangeSource::Pointer, || on_query(query))?;
         let next = untracked(|| self.query());
+        // Reconcile virtual highlight against the new candidate set.
+        let keys = self.candidate_keys();
+        if let Some(cur) = untracked(|| self.highlighted_key.try_get()).flatten()
+            && !keys.iter().any(|k| k == &cur)
+        {
+            let _ = self.highlighted_key.try_set(keys.into_iter().next());
+        }
         emit_user_diff(
             &self.handle,
             "query",
@@ -301,29 +308,30 @@ impl ComboboxParts {
         Ok(())
     }
 
-    /// Returns the currently highlighted option key in the combobox listbox (reactive read).
+    /// Returns the currently highlighted enabled option key in the combobox listbox (reactive read).
     pub fn highlighted(&self) -> Option<String> {
-        self.highlighted_key
+        let keys = self.candidate_keys();
+        let candidate = self
+            .highlighted_key
             .try_get()
             .flatten()
             .or_else(|| untracked(|| self.roving.focused_key()))
-            .or_else(|| untracked(|| self.roving.active_stop()))
+            .or_else(|| untracked(|| self.roving.active_stop()));
+        candidate
+            .filter(|k| keys.iter().any(|c| c == k))
+            .or_else(|| keys.into_iter().next())
     }
 
     fn candidate_keys(&self) -> Vec<String> {
         let live_items = untracked(|| (self.items)());
-        let is_disabled = |key: &str| {
+        let is_enabled = |key: &str| {
             live_items
                 .iter()
-                .find(|i| i.value == key)
-                .is_some_and(AgentItem::is_disabled)
+                .any(|i| i.value == key && !i.is_disabled())
         };
         let roving_keys = untracked(|| self.roving.ordered_keys());
         if !roving_keys.is_empty() {
-            return roving_keys
-                .into_iter()
-                .filter(|k| !is_disabled(k))
-                .collect();
+            return roving_keys.into_iter().filter(|k| is_enabled(k)).collect();
         }
         live_items
             .into_iter()
@@ -357,7 +365,7 @@ impl ComboboxParts {
 
     /// Handles keyboard input on the combobox search input without stealing native focus:
     /// `ArrowDown`/`ArrowUp`/`Home`/`End` move virtual highlight (opening the popup if closed),
-    /// `Enter` selects the highlighted option, and `Escape` closes the popup.
+    /// `Enter` selects the highlighted enabled option, and `Escape` closes the popup.
     pub fn handle_input_key(&self, key: &str) -> bool {
         match key {
             "ArrowDown" | "down" => {
@@ -383,7 +391,10 @@ impl ComboboxParts {
                 true
             }
             "Enter" | "Return" | "enter" => {
-                if let Some(key) = untracked(|| self.highlighted()) {
+                let keys = self.candidate_keys();
+                if let Some(key) =
+                    untracked(|| self.highlighted()).filter(|k| keys.iter().any(|c| c == k))
+                {
                     let _ = self.select(&key);
                 }
                 true
