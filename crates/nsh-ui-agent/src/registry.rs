@@ -746,6 +746,7 @@ struct RegistryInner {
     entries_by_id: HashMap<String, Arc<LiveEntry>>,
     off_page_order: Vec<String>,
     off_page_by_ref: HashMap<String, OffPageEntry>,
+    off_page_ref_by_id: HashMap<String, String>,
     subscriptions: Vec<ObserveSubscription>,
     last_commit_by_id: HashMap<String, u64>,
     last_change_by_id: HashMap<String, u64>,
@@ -785,6 +786,7 @@ impl RegistryInner {
             entries_by_id: HashMap::new(),
             off_page_order: Vec::new(),
             off_page_by_ref: HashMap::new(),
+            off_page_ref_by_id: HashMap::new(),
             subscriptions: Vec::new(),
             last_commit_by_id: HashMap::new(),
             last_change_by_id: HashMap::new(),
@@ -836,18 +838,34 @@ impl RegistryInner {
 
     fn remove_off_page(&mut self, ref_id: &str) -> Option<OffPageEntry> {
         let removed = self.off_page_by_ref.remove(ref_id);
-        if removed.is_some() {
+        if let Some(entry) = &removed {
             self.off_page_order.retain(|r| r != ref_id);
+            if self
+                .off_page_ref_by_id
+                .get(&entry.id)
+                .is_some_and(|r| r == ref_id)
+            {
+                self.off_page_ref_by_id.remove(&entry.id);
+            }
         }
         removed
     }
 
     fn insert_off_page(&mut self, entry: OffPageEntry) {
         let ref_id = entry.r#ref.clone();
+        let control_id = entry.id.clone();
         if !self.off_page_by_ref.contains_key(&ref_id) {
             self.off_page_order.push(ref_id.clone());
         }
-        self.off_page_by_ref.insert(ref_id, entry);
+        if let Some(prev) = self.off_page_by_ref.insert(ref_id.clone(), entry)
+            && self
+                .off_page_ref_by_id
+                .get(&prev.id)
+                .is_some_and(|r| r == &prev.r#ref)
+        {
+            self.off_page_ref_by_id.remove(&prev.id);
+        }
+        self.off_page_ref_by_id.insert(control_id, ref_id);
     }
 
     fn purge_off_page_depending_on(
@@ -1575,6 +1593,60 @@ impl AgentRegistry {
             .entries_by_id
             .get(id)
             .is_some_and(|entry| entry.token == token)
+    }
+
+    /// Returns the registered control `id` for a runtime `ref_id` (e.g. `"c1"`) in O(1),
+    /// checking live entries first and retained/declared `offPage` entries second.
+    pub fn control_id_by_ref(&self, ref_id: &str) -> Option<String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .entries_by_ref
+            .get(ref_id)
+            .map(|e| e.id.clone())
+            .or_else(|| inner.off_page_by_ref.get(ref_id).map(|o| o.id.clone()))
+    }
+
+    /// Returns the runtime `ref` (e.g. `"c1"`) currently assigned to `control_id` in O(1),
+    /// checking live entries first and retained/declared `offPage` entries second.
+    pub fn ref_id_by_control(&self, control_id: &str) -> Option<String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .entries_by_id
+            .get(control_id)
+            .map(|e| e.r#ref.clone())
+            .or_else(|| inner.off_page_ref_by_id.get(control_id).cloned())
+    }
+
+    /// Resolves an `nsh-agent/0.3` target (`ref`, `"Section > Label"`, `label`, or explicit `id`)
+    /// with an optional `row` filter to its canonical control `id`.
+    ///
+    /// Returns `None` if no control matches or the target is ambiguous.
+    pub fn resolve_target_control_id(&self, target: &str, row: Option<&str>) -> Option<String> {
+        let row_filter = non_empty_opt(row);
+        let (live_entries, off_page_entries) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                inner.snapshot_live_entries(),
+                inner.snapshot_off_page_entries(),
+            )
+        };
+        match resolve_live_target(&live_entries, target, row_filter.as_deref()) {
+            TargetMatch::Found(e) => return Some(e.id.clone()),
+            TargetMatch::Ambiguous(_) => return None,
+            TargetMatch::NotFound => {}
+        }
+        match resolve_off_page_target(&off_page_entries, target, row_filter.as_deref()) {
+            TargetMatch::Found(e) => Some(e.id.clone()),
+            TargetMatch::Ambiguous(_) | TargetMatch::NotFound => None,
+        }
+    }
+
+    #[cfg(all(feature = "ipc-unix", unix))]
+    pub(crate) fn two_phase_confirm_enabled(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .two_phase_confirm
     }
 
     /// Emits a state transition event ONLY if `id` is still live with the exact registration `token`.

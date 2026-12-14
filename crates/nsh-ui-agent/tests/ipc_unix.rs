@@ -785,3 +785,279 @@ fn ipc_unix_atexit_unlinks_forgotten_server_socket() {
         sock_path.display()
     );
 }
+
+#[test]
+fn ipc_unix_channel_policy_supports_dual_tier_allowlist_and_custom_predicates() {
+    use nsh_ui_agent::ipc::{ChannelPolicy, dispatch_request_with_policy};
+    use nsh_ui_agent::{AgentItem, ChangeSource};
+    use std::sync::atomic::AtomicUsize;
+
+    let state_of = |k: &str, v: Value| {
+        let mut m = BTreeMap::new();
+        m.insert(k.to_string(), v);
+        m
+    };
+
+    let registry = AgentRegistry::new();
+    let stage_tab = Arc::new(Mutex::new("diff".to_string()));
+    let stage_tab_r = Arc::clone(&stage_tab);
+    let stage_tab_w = Arc::clone(&stage_tab);
+    let submit_clicks = Arc::new(AtomicUsize::new(0));
+    let submit_clicks_w = Arc::clone(&submit_clicks);
+
+    let g_focus = registry.register(
+        ComponentDescriptor::new("status")
+            .id("alan.session.focus")
+            .label("Session Focus")
+            .state(state_of("value", json!("workspace-1")))
+            .action("setValue", |_| ActionOutcome::Ok),
+    );
+    let g_tab = registry.register(
+        ComponentDescriptor::new("tabs")
+            .id("alan.viewport.stage_tab")
+            .label("Stage Tab")
+            .items(vec![
+                AgentItem::new("diff", "Diff"),
+                AgentItem::new("tape", "Tape"),
+            ])
+            .state_fn(move || state_of("value", json!(stage_tab_r.lock().unwrap().clone())))
+            .action("setValue", move |args| {
+                if let Some(v) = args.first().and_then(Value::as_str) {
+                    *stage_tab_w.lock().unwrap() = v.to_string();
+                }
+                ActionOutcome::Ok
+            })
+            .action("clear", |_| ActionOutcome::Ok),
+    );
+    let g_submit = registry.register(
+        ComponentDescriptor::new("button")
+            .id("alan.composer.submit")
+            .label("Submit")
+            .items(vec![AgentItem::new("secret-item", "Secret Item")])
+            .state(state_of("value", json!("ready")))
+            .action("click", move |_| {
+                submit_clicks_w.fetch_add(1, Ordering::SeqCst);
+                ActionOutcome::Ok
+            }),
+    );
+
+    let viewport_policy =
+        ChannelPolicy::allow_list_split(["alan.session.focus"], ["alan.viewport.stage_tab"])
+            .with_channel_name("viewport");
+
+    let control_sock = temp_socket_path("dual-control");
+    let viewport_sock = temp_socket_path("dual-viewport");
+
+    let control_server =
+        IpcServer::bind(&control_sock, registry.clone()).expect("bind control.sock");
+    let viewport_server = IpcServer::bind_with_policy(
+        &viewport_sock,
+        registry.clone(),
+        None,
+        viewport_policy.clone(),
+    )
+    .expect("bind viewport.sock");
+
+    // 1. `ping` on viewport.sock carries `"channel": "viewport"`, control.sock omits it.
+    let ctrl_ping = send_request(
+        &control_sock,
+        &IpcRequest::new("p-ctrl", "ping", json!({})),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert!(ctrl_ping.ok);
+    assert!(ctrl_ping.result.unwrap().get("channel").is_none());
+
+    let vp_ping = send_request(
+        &viewport_sock,
+        &IpcRequest::new("p-vp", "ping", json!({})),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert!(vp_ping.ok);
+    assert_eq!(vp_ping.result.unwrap()["channel"], json!("viewport"));
+
+    // 2. `snapshot` on viewport.sock exposes only allowlisted controls and applies `limit` post-filter.
+    let vp_snap = send_request(
+        &viewport_sock,
+        &IpcRequest::new("s-vp", "snapshot", json!({ "limit": 1 })),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let vp_snap_res = vp_snap.result.unwrap();
+    assert_eq!(vp_snap_res["components"].as_array().unwrap().len(), 1);
+    assert_eq!(vp_snap_res["more"], json!(1));
+
+    let vp_snap_all = send_request(
+        &viewport_sock,
+        &IpcRequest::new("s-vp-all", "snapshot", json!({ "limit": 0 })),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let vp_refs: Vec<String> = vp_snap_all.result.unwrap()["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["ref"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(vp_refs.len(), 2);
+    assert!(vp_refs.contains(&g_focus.ref_id().to_string()));
+    assert!(vp_refs.contains(&g_tab.ref_id().to_string()));
+    assert!(!vp_refs.contains(&g_submit.ref_id().to_string()));
+
+    // 3. `query` filters components and clears `items` when `within` targets a non-allowlisted control.
+    let q_denied = send_request(
+        &viewport_sock,
+        &IpcRequest::new(
+            "q-denied",
+            "query",
+            json!({ "within": "alan.composer.submit" }),
+        ),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let q_denied_res = q_denied.result.unwrap();
+    assert!(q_denied_res["components"].as_array().unwrap().is_empty());
+    assert!(q_denied_res["items"].as_array().unwrap().is_empty());
+
+    let q_allowed = send_request(
+        &viewport_sock,
+        &IpcRequest::new(
+            "q-ok",
+            "query",
+            json!({ "within": "alan.viewport.stage_tab" }),
+        ),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let q_allowed_res = q_allowed.result.unwrap();
+    assert_eq!(q_allowed_res["components"].as_array().unwrap().len(), 1);
+    assert_eq!(q_allowed_res["items"].as_array().unwrap().len(), 2);
+
+    // 4. `act`: mutable viewport control succeeds; read-only control & hidden control are denied;
+    //    `expect` succeeds on read-only control but is denied on hidden control.
+    let act_ok = send_request(
+        &viewport_sock,
+        &IpcRequest::new(
+            "a-ok",
+            "act",
+            json!({
+                "steps": [
+                    { "ref": "alan.session.focus", "action": "expect", "args": [{ "value": "workspace-1" }] },
+                    { "ref": "alan.viewport.stage_tab", "action": "setValue", "args": ["tape"] }
+                ]
+            }),
+        ),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert!(act_ok.ok);
+    assert_eq!(act_ok.result.unwrap()["ok"], json!(true));
+    assert_eq!(*stage_tab.lock().unwrap(), "tape");
+
+    let act_denied = send_request(
+        &viewport_sock,
+        &IpcRequest::new(
+            "a-deny",
+            "act",
+            json!({
+                "continueOnError": true,
+                "steps": [
+                    { "ref": "alan.session.focus", "action": "setValue", "args": ["hijack"] },
+                    { "ref": "alan.composer.submit", "action": "click" },
+                    { "ref": "alan.composer.submit", "action": "expect", "args": [{ "value": "ready" }] }
+                ]
+            }),
+        ),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert!(act_denied.ok);
+    let act_denied_res = act_denied.result.unwrap();
+    assert_eq!(act_denied_res["ok"], json!(false));
+    let step_results = act_denied_res["results"].as_array().unwrap();
+    assert_eq!(step_results.len(), 3);
+    for sr in step_results {
+        assert_eq!(sr["ok"], json!(false));
+        assert_eq!(sr["error"], json!("denied"));
+    }
+    assert_eq!(submit_clicks.load(Ordering::SeqCst), 0);
+
+    // 5. `observe` on viewport.sock receives changes ONLY for allowlisted controls.
+    let mut vp_client = IpcClient::connect(&viewport_sock, Duration::from_secs(2)).unwrap();
+    let sub_resp = vp_client
+        .send(&IpcRequest::new("obs-1", "observe", json!({})))
+        .unwrap();
+    assert!(sub_resp.ok);
+    let sub_id = sub_resp.result.unwrap()["subscriptionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    g_submit.emit_change(
+        "value",
+        json!("secret-change"),
+        json!("ready"),
+        "click",
+        ChangeSource::Pointer,
+    );
+    g_focus.emit_change(
+        "value",
+        json!("workspace-2"),
+        json!("workspace-1"),
+        "focus",
+        ChangeSource::Pointer,
+    );
+
+    let ev = vp_client.read_event().expect("expected focus event");
+    assert_eq!(ev.subscription_id, sub_id);
+    assert_eq!(ev.data.id, "alan.session.focus");
+    assert_eq!(ev.data.value, json!("workspace-2"));
+
+    let unsub = vp_client
+        .send(&IpcRequest::new(
+            "unobs-1",
+            "unobserve",
+            json!({ "subscriptionId": sub_id }),
+        ))
+        .unwrap();
+    assert!(unsub.ok);
+    drop(vp_client);
+
+    // 6. Custom policy can inspect both `control_id` and `req.action`.
+    let custom_policy = ChannelPolicy::custom(
+        |id| id.starts_with("alan.viewport."),
+        |id, req| id.starts_with("alan.viewport.") && req.action == "setValue",
+    );
+    let custom_clear = dispatch_request_with_policy(
+        &registry,
+        &IpcRequest::new(
+            "c-clear",
+            "act",
+            json!({ "steps": [{ "ref": "alan.viewport.stage_tab", "action": "clear" }] }),
+        ),
+        None,
+        &custom_policy,
+    );
+    assert_eq!(
+        custom_clear.result.unwrap()["results"][0]["error"],
+        json!("denied")
+    );
+
+    let custom_set = dispatch_request_with_policy(
+        &registry,
+        &IpcRequest::new(
+            "c-set",
+            "act",
+            json!({ "steps": [{ "ref": "alan.viewport.stage_tab", "action": "setValue", "args": ["diff"] }] }),
+        ),
+        None,
+        &custom_policy,
+    );
+    assert_eq!(custom_set.result.unwrap()["ok"], json!(true));
+    assert_eq!(*stage_tab.lock().unwrap(), "diff");
+
+    control_server.shutdown();
+    viewport_server.shutdown();
+    drop((g_focus, g_tab, g_submit));
+}

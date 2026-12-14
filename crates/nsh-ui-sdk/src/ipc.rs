@@ -12,11 +12,12 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use nsh_core::prelude::{cleanup, spawn};
+pub use nsh_ui_agent::ipc::{ActControlPredicate, ChannelPolicy, ReadControlPredicate};
 use nsh_ui_agent::ipc::{
-    ActParams, AllowPolicy, IpcRequest, IpcResponse, IpcServer, default_socket_path,
-    dispatch_request, fit_act_result_to_ipc_frame_for_id, validate_ipc_act_params,
+    AllowPolicy, IpcRequest, IpcResponse, IpcServer, default_socket_path,
+    dispatch_request_with_options,
 };
-use nsh_ui_agent::{ActOptions, AgentActionRequest, AgentRegistry, AllowDecision};
+use nsh_ui_agent::{AgentActionRequest, AgentRegistry, AllowDecision};
 
 /// Default timeout for waiting on the NSH engine thread to handle a single IPC request.
 pub const DEFAULT_DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -108,7 +109,25 @@ pub fn dispatch_ipc_request(
     req: &IpcRequest,
     allow_decision: Option<&AllowDecisionPolicy>,
 ) -> IpcResponse {
-    dispatch_ipc_request_with_cancel(registry, req, allow_decision, None, None)
+    dispatch_ipc_request_with_cancel(
+        registry,
+        req,
+        allow_decision,
+        None,
+        None,
+        &ChannelPolicy::AllowAll,
+    )
+}
+
+/// Dispatches an IPC request against `registry` while enforcing both `allow_decision` and
+/// a per-channel [`ChannelPolicy`] across `ping`, `snapshot`, `query`, and `act`.
+pub fn dispatch_ipc_request_with_policy(
+    registry: &AgentRegistry,
+    req: &IpcRequest,
+    allow_decision: Option<&AllowDecisionPolicy>,
+    policy: &ChannelPolicy,
+) -> IpcResponse {
+    dispatch_ipc_request_with_cancel(registry, req, allow_decision, None, None, policy)
 }
 
 fn dispatch_ipc_request_with_cancel(
@@ -117,41 +136,11 @@ fn dispatch_ipc_request_with_cancel(
     allow_decision: Option<&AllowDecisionPolicy>,
     allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
     cancel: Option<&AtomicBool>,
+    policy: &ChannelPolicy,
 ) -> IpcResponse {
-    if req.method == "act" && (allow_decision.is_some() || cancel.is_some()) {
-        return match serde_json::from_value::<ActParams>(req.params.clone()) {
-            Ok(params) => {
-                if let Err(msg) = validate_ipc_act_params(&req.id, &params) {
-                    return IpcResponse::err(req.id.clone(), "invalid-request", msg);
-                }
-                let decider_ref = allow_decision
-                    .map(|d| d.as_ref() as &dyn Fn(&AgentActionRequest) -> AllowDecision);
-                let act_res = fit_act_result_to_ipc_frame_for_id(
-                    &req.id,
-                    registry.act_batch(
-                        &params.steps,
-                        ActOptions {
-                            allow: if decider_ref.is_some() { None } else { allow },
-                            allow_decision: decider_ref,
-                            cancel,
-                            continue_on_error: params.continue_on_error,
-                            ..Default::default()
-                        },
-                    ),
-                );
-                match serde_json::to_value(act_res) {
-                    Ok(val) => IpcResponse::ok(req.id.clone(), val),
-                    Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),
-                }
-            }
-            Err(err) => IpcResponse::err(
-                req.id.clone(),
-                "invalid-request",
-                format!("Invalid act params: {err}"),
-            ),
-        };
-    }
-    dispatch_request(registry, req, allow)
+    let decider_ref =
+        allow_decision.map(|d| d.as_ref() as &dyn Fn(&AgentActionRequest) -> AllowDecision);
+    dispatch_request_with_options(registry, req, allow, decider_ref, cancel, policy)
 }
 
 /// Optional granular decision policy for IPC `act` calls (`allow` / `deny` / `require-confirmation`).
@@ -185,6 +174,8 @@ pub struct AgentIpcOptions {
     /// Controls whether Unix socket IPC is allowed to bind in debug/release builds
     /// (defaults to [`IpcExposurePolicy::DebugOrEnv`]).
     pub exposure: IpcExposurePolicy,
+    /// Optional per-channel visibility and action filter (defaults to [`ChannelPolicy::AllowAll`]).
+    pub channel_policy: ChannelPolicy,
 }
 
 /// Queued IPC request handed from a background socket thread to the NSH engine thread.
@@ -302,6 +293,7 @@ pub struct AgentIpcReceiver {
     registry: AgentRegistry,
     allow: Option<AllowPolicy>,
     allow_decision: Option<AllowDecisionPolicy>,
+    channel_policy: ChannelPolicy,
 }
 
 impl AgentIpcReceiver {
@@ -360,6 +352,7 @@ impl AgentIpcReceiver {
             self.allow_decision.as_ref(),
             allow_ref,
             Some(item.cancelled.as_ref()),
+            &self.channel_policy,
         );
         let _ = item.reply.send(response);
         true
@@ -414,6 +407,7 @@ pub fn start_agent_ipc(
         confirm_request_hook,
         host_approval_hook,
         exposure,
+        channel_policy,
     } = options;
 
     if !ipc_exposure_enabled(exposure) {
@@ -439,15 +433,18 @@ pub fn start_agent_ipc(
     let wait_timeout = timeout.unwrap_or(DEFAULT_DISPATCH_TIMEOUT);
     let queue = AgentIpcQueue::new();
     let dispatch_queue = queue.clone();
-    let server =
-        IpcServer::bind_with_registry_and_dispatcher(path, registry.clone(), move |req| {
-            dispatch_queue.dispatch_blocking(req, wait_timeout)
-        })?;
+    let server = IpcServer::bind_with_registry_policy_and_dispatcher(
+        path,
+        registry.clone(),
+        channel_policy.clone(),
+        move |req| dispatch_queue.dispatch_blocking(req, wait_timeout),
+    )?;
     let receiver = AgentIpcReceiver {
         queue,
         registry,
         allow,
         allow_decision,
+        channel_policy,
     };
     Ok((server, receiver))
 }
@@ -587,5 +584,68 @@ mod tests {
             .expect("expected PermissionDenied when EnvOptIn is unset");
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         }
+    }
+
+    #[test]
+    fn dispatch_ipc_request_with_policy_enforces_allowlist_and_confirm_policy() {
+        use nsh_ui_agent::{ActionOutcome, ComponentDescriptor};
+        use serde_json::json;
+
+        let reg = AgentRegistry::new();
+        let _g_pub = reg.register(
+            ComponentDescriptor::new("button")
+                .id("viewport.zoom")
+                .label("Zoom")
+                .action("click", |_| ActionOutcome::Ok),
+        );
+        let _g_priv = reg.register(
+            ComponentDescriptor::new("button")
+                .id("admin.reset")
+                .label("Reset")
+                .confirm("Reset workspace?")
+                .action("click", |_| ActionOutcome::Ok),
+        );
+
+        let policy = ChannelPolicy::allow_list(["viewport.zoom"]).with_channel_name("viewport");
+        let confirm = fail_closed_confirm_policy();
+
+        let snap = dispatch_ipc_request_with_policy(
+            &reg,
+            &IpcRequest::new("s1", "snapshot", json!({})),
+            Some(&confirm),
+            &policy,
+        );
+        let comps = snap.result.unwrap()["components"].as_array().unwrap().len();
+        assert_eq!(comps, 1);
+
+        let ok_act = dispatch_ipc_request_with_policy(
+            &reg,
+            &IpcRequest::new(
+                "a1",
+                "act",
+                json!({ "steps": [{ "ref": "viewport.zoom", "action": "click" }] }),
+            ),
+            Some(&confirm),
+            &policy,
+        );
+        assert_eq!(ok_act.result.unwrap()["ok"], json!(true));
+
+        let denied_act = dispatch_ipc_request_with_policy(
+            &reg,
+            &IpcRequest::new(
+                "a2",
+                "act",
+                json!({ "steps": [{ "ref": "admin.reset", "action": "click" }] }),
+            ),
+            Some(&confirm),
+            &policy,
+        );
+        let denied_res = denied_act.result.unwrap();
+        assert_eq!(denied_res["ok"], json!(false));
+        // Channel policy denies before confirmToken minting.
+        assert_eq!(
+            denied_res["results"][0]["error"],
+            json!("confirmation-denied")
+        );
     }
 }

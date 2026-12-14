@@ -15,9 +15,12 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::catalog::{CatalogQuery, CommandCatalog, CommandExecutor, ExecRequest};
-use crate::guard::AgentActionRequest;
+use crate::guard::{AgentActionRequest, AllowDecision};
 use crate::registry::{ActOptions, AgentRegistry, ObserveGuard};
-use crate::types::{AgentQueryOptions, AgentSnapshotOptions, ObserveOptions, PROTOCOL_VERSION};
+use crate::types::{
+    AgentComponent, AgentErrorCode, AgentQueryOptions, AgentQueryResult, AgentSnapshotOptions,
+    AgentStepResult, MAX_SNAPSHOT_COMPONENTS, ObserveOptions, PROTOCOL_VERSION,
+};
 pub use crate::wire::{
     ActParams, ActResult, IpcError, IpcEvent, IpcId, IpcRequest, IpcResponse, ObserveResult,
     PingResult, SnapshotResult, UnobserveParams, UnobserveResult,
@@ -582,6 +585,186 @@ pub type IpcDispatcher = Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync>;
 
 /// Thread-safe host authorization policy for IPC `act` requests.
 pub type AllowPolicy = Arc<dyn Fn(&AgentActionRequest) -> bool + Send + Sync>;
+
+/// Predicate testing whether a control (`control_id`) is readable (`snapshot`, `query`,
+/// `observe`, and `act` `"expect"`) on an IPC channel.
+pub type ReadControlPredicate = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Predicate testing whether a mutating `act` request on `control_id` is permitted on an IPC channel.
+pub type ActControlPredicate = Arc<dyn Fn(&str, &AgentActionRequest) -> bool + Send + Sync>;
+
+/// Pluggable per-channel visibility and action filter for `nsh-agent/0.3` IPC servers.
+///
+/// Enables dual-tier IPC architectures (for example a full-access `control.sock` alongside a
+/// restricted presentation-only `viewport.sock`) without reimplementing socket framing,
+/// peer-UID verification, or `observe`/`act` dispatch.
+#[derive(Clone, Default)]
+pub enum ChannelPolicy {
+    /// Full unrestricted access (default, backwards-compatible behavior).
+    #[default]
+    AllowAll,
+    /// Restricts visibility (`snapshot`/`query`/`observe`/`expect`) and mutations (`act`)
+    /// to explicit allowlists of control IDs.
+    AllowList {
+        /// Optional channel tag attached to `ping` responses as `"channel": "<name>"`.
+        channel: Option<String>,
+        /// Control IDs visible to `snapshot`, `query`, `observe`, and `act` `"expect"`.
+        readable: Arc<HashSet<String>>,
+        /// Control IDs permitted to execute mutating `act` actions.
+        mutable: Arc<HashSet<String>>,
+    },
+    /// Restricts visibility and mutations using arbitrary thread-safe predicates.
+    Custom {
+        /// Optional channel tag attached to `ping` responses as `"channel": "<name>"`.
+        channel: Option<String>,
+        /// Returns `true` if `control_id` is visible in `snapshot`, `query`, `observe`,
+        /// and `act` `"expect"` steps.
+        can_read: ReadControlPredicate,
+        /// Returns `true` if `req` targeting `control_id` is permitted to execute in `act`.
+        can_act: ActControlPredicate,
+    },
+}
+
+impl std::fmt::Debug for ChannelPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AllowAll => f.write_str("ChannelPolicy::AllowAll"),
+            Self::AllowList {
+                channel,
+                readable,
+                mutable,
+            } => f
+                .debug_struct("ChannelPolicy::AllowList")
+                .field("channel", channel)
+                .field("readable_count", &readable.len())
+                .field("mutable_count", &mutable.len())
+                .finish(),
+            Self::Custom { channel, .. } => f
+                .debug_struct("ChannelPolicy::Custom")
+                .field("channel", channel)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl ChannelPolicy {
+    /// Unrestricted channel policy (equivalent to [`Self::AllowAll`]).
+    pub fn allow_all() -> Self {
+        Self::AllowAll
+    }
+
+    /// Creates an allowlist policy where every ID in `control_ids` is both readable and mutable.
+    pub fn allow_list<I, S>(control_ids: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let set: Arc<HashSet<String>> = Arc::new(control_ids.into_iter().map(Into::into).collect());
+        Self::AllowList {
+            channel: None,
+            readable: Arc::clone(&set),
+            mutable: set,
+        }
+    }
+
+    /// Creates an allowlist policy with separate read-only and mutable control ID sets.
+    ///
+    /// Every ID in `mutable` is automatically included in `readable` so mutable controls
+    /// remain inspectable via `snapshot`/`query`/`observe`/`expect`.
+    pub fn allow_list_split<R, M, SR, SM>(readable: R, mutable: M) -> Self
+    where
+        R: IntoIterator<Item = SR>,
+        M: IntoIterator<Item = SM>,
+        SR: Into<String>,
+        SM: Into<String>,
+    {
+        let mutable_set: HashSet<String> = mutable.into_iter().map(Into::into).collect();
+        let mut readable_set: HashSet<String> = readable.into_iter().map(Into::into).collect();
+        readable_set.extend(mutable_set.iter().cloned());
+        Self::AllowList {
+            channel: None,
+            readable: Arc::new(readable_set),
+            mutable: Arc::new(mutable_set),
+        }
+    }
+
+    /// Creates a custom predicate-driven channel policy.
+    pub fn custom<R, A>(can_read: R, can_act: A) -> Self
+    where
+        R: Fn(&str) -> bool + Send + Sync + 'static,
+        A: Fn(&str, &AgentActionRequest) -> bool + Send + Sync + 'static,
+    {
+        Self::Custom {
+            channel: None,
+            can_read: Arc::new(can_read),
+            can_act: Arc::new(can_act),
+        }
+    }
+
+    /// Attaches an optional `"channel"` tag reported in `ping` responses.
+    ///
+    /// For [`Self::AllowAll`], this converts the policy into a named pass-through policy so
+    /// the tag is preserved on `ping` without restricting access.
+    pub fn with_channel_name(self, name: impl Into<String>) -> Self {
+        let trimmed = name.into().trim().to_string();
+        let channel = (!trimmed.is_empty()).then_some(trimmed);
+        match self {
+            Self::AllowAll => match channel {
+                Some(ch) => Self::Custom {
+                    channel: Some(ch),
+                    can_read: Arc::new(|_| true),
+                    can_act: Arc::new(|_, _| true),
+                },
+                None => Self::AllowAll,
+            },
+            Self::AllowList {
+                readable, mutable, ..
+            } => Self::AllowList {
+                channel,
+                readable,
+                mutable,
+            },
+            Self::Custom {
+                can_read, can_act, ..
+            } => Self::Custom {
+                channel,
+                can_read,
+                can_act,
+            },
+        }
+    }
+
+    /// Returns `true` when this policy is [`Self::AllowAll`].
+    pub fn is_allow_all(&self) -> bool {
+        matches!(self, Self::AllowAll)
+    }
+
+    /// Returns the configured `"channel"` tag for `ping`, if any.
+    pub fn channel_name(&self) -> Option<&str> {
+        match self {
+            Self::AllowAll => None,
+            Self::AllowList { channel, .. } | Self::Custom { channel, .. } => channel.as_deref(),
+        }
+    }
+
+    /// Returns `true` if `control_id` is visible to `snapshot`, `query`, `observe`, and `expect`.
+    pub fn allows_read(&self, control_id: &str) -> bool {
+        match self {
+            Self::AllowAll => true,
+            Self::AllowList { readable, .. } => readable.contains(control_id),
+            Self::Custom { can_read, .. } => can_read(control_id),
+        }
+    }
+
+    /// Returns `true` if `req` targeting `control_id` is permitted to execute in `act`.
+    pub fn allows_act(&self, control_id: &str, req: &AgentActionRequest) -> bool {
+        match self {
+            Self::AllowAll => true,
+            Self::AllowList { mutable, .. } => mutable.contains(control_id),
+            Self::Custom { can_act, .. } => can_act(control_id, req),
+        }
+    }
+}
 
 #[cfg(any(
     target_os = "macos",
@@ -1191,7 +1374,15 @@ pub fn dispatch_request(
     req: &IpcRequest,
     allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
 ) -> IpcResponse {
-    dispatch_request_with_catalog(registry, None, req, allow)
+    dispatch_request_with_catalog_and_options(
+        registry,
+        None,
+        req,
+        allow,
+        None,
+        None,
+        &ChannelPolicy::AllowAll,
+    )
 }
 
 /// Dispatches a non-streaming `nsh-agent/0.3` [`IpcRequest`] (`ping`, `snapshot`, `query`, `act`,
@@ -1203,6 +1394,61 @@ pub fn dispatch_request_with_catalog(
     req: &IpcRequest,
     allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
 ) -> IpcResponse {
+    dispatch_request_with_catalog_and_options(
+        registry,
+        command_catalog,
+        req,
+        allow,
+        None,
+        None,
+        &ChannelPolicy::AllowAll,
+    )
+}
+
+/// Dispatches a non-streaming `nsh-agent/0.3` [`IpcRequest`] against `registry` while
+/// enforcing a [`ChannelPolicy`] across `ping`, `snapshot`, `query`, and `act`.
+pub fn dispatch_request_with_policy(
+    registry: &AgentRegistry,
+    req: &IpcRequest,
+    allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
+    policy: &ChannelPolicy,
+) -> IpcResponse {
+    dispatch_request_with_catalog_and_options(registry, None, req, allow, None, None, policy)
+}
+
+/// Dispatches a non-streaming `nsh-agent/0.3` [`IpcRequest`] against `registry` with full
+/// authorization (`allow` / `allow_decision`), cooperative cancellation (`cancel`), and
+/// per-channel visibility/action filtering (`policy`).
+pub fn dispatch_request_with_options(
+    registry: &AgentRegistry,
+    req: &IpcRequest,
+    allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
+    allow_decision: Option<&dyn Fn(&AgentActionRequest) -> AllowDecision>,
+    cancel: Option<&AtomicBool>,
+    policy: &ChannelPolicy,
+) -> IpcResponse {
+    dispatch_request_with_catalog_and_options(
+        registry,
+        None,
+        req,
+        allow,
+        allow_decision,
+        cancel,
+        policy,
+    )
+}
+
+/// Dispatches a non-streaming `nsh-agent/0.3` [`IpcRequest`] against `registry` and an optional
+/// [`CommandCatalogBackend`] with full authorization, cancellation, and [`ChannelPolicy`] filtering.
+pub fn dispatch_request_with_catalog_and_options(
+    registry: &AgentRegistry,
+    command_catalog: Option<&CommandCatalogBackend>,
+    req: &IpcRequest,
+    allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
+    allow_decision: Option<&dyn Fn(&AgentActionRequest) -> AllowDecision>,
+    cancel: Option<&AtomicBool>,
+    policy: &ChannelPolicy,
+) -> IpcResponse {
     match req.method.as_str() {
         "ping" => {
             let mut ping = PingResult::current_rust()
@@ -1213,7 +1459,14 @@ pub fn dispatch_request_with_catalog(
                 ping = ping.with_command_catalog(true);
             }
             match serde_json::to_value(ping) {
-                Ok(val) => IpcResponse::ok(req.id.clone(), val),
+                Ok(mut val) => {
+                    if let Some(channel) = policy.channel_name()
+                        && let Some(obj) = val.as_object_mut()
+                    {
+                        obj.insert("channel".to_string(), json!(channel));
+                    }
+                    IpcResponse::ok(req.id.clone(), val)
+                }
                 Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),
             }
         }
@@ -1276,7 +1529,34 @@ pub fn dispatch_request_with_catalog(
                     );
                 }
             };
-            let result = registry.snapshot_page(&params);
+            let result = if policy.is_allow_all() {
+                registry.snapshot_page(&params)
+            } else {
+                let full = registry.snapshot_page(&AgentSnapshotOptions {
+                    section: params.section.clone(),
+                    include_off_page: params.include_off_page,
+                    limit: Some(0),
+                });
+                let mut filtered: Vec<AgentComponent> = full
+                    .components
+                    .into_iter()
+                    .filter(|c| {
+                        registry
+                            .control_id_by_ref(&c.r#ref)
+                            .is_some_and(|id| policy.allows_read(&id))
+                    })
+                    .collect();
+                let limit = params.limit.unwrap_or(MAX_SNAPSHOT_COMPONENTS);
+                let more = (limit > 0 && filtered.len() > limit).then(|| {
+                    let omitted = filtered.len() - limit;
+                    filtered.truncate(limit);
+                    omitted
+                });
+                SnapshotResult {
+                    components: filtered,
+                    more,
+                }
+            };
             match serde_json::to_value(result) {
                 Ok(val) => IpcResponse::ok(req.id.clone(), val),
                 Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),
@@ -1293,7 +1573,26 @@ pub fn dispatch_request_with_catalog(
                     );
                 }
             };
-            let result = registry.query(&params);
+            let result = if policy.is_allow_all() {
+                registry.query(&params)
+            } else {
+                let raw = registry.query(&params);
+                let components: Vec<AgentComponent> = raw
+                    .components
+                    .into_iter()
+                    .filter(|c| {
+                        registry
+                            .control_id_by_ref(&c.r#ref)
+                            .is_some_and(|id| policy.allows_read(&id))
+                    })
+                    .collect();
+                let items = if components.is_empty() {
+                    raw.items.map(|_| Vec::new())
+                } else {
+                    raw.items
+                };
+                AgentQueryResult { components, items }
+            };
             match serde_json::to_value(result) {
                 Ok(val) => IpcResponse::ok(req.id.clone(), val),
                 Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),
@@ -1313,17 +1612,35 @@ pub fn dispatch_request_with_catalog(
             if let Err(msg) = validate_ipc_act_params(&req.id, &params) {
                 return IpcResponse::err(req.id.clone(), "invalid-request", msg);
             }
-            let act_result = fit_act_result_to_ipc_frame_for_id(
-                &req.id,
-                registry.act_batch(
-                    &params.steps,
-                    ActOptions {
-                        allow,
-                        continue_on_error: params.continue_on_error,
-                        ..Default::default()
-                    },
-                ),
-            );
+            let act_result = if policy.is_allow_all() {
+                fit_act_result_to_ipc_frame_for_id(
+                    &req.id,
+                    registry.act_batch(
+                        &params.steps,
+                        ActOptions {
+                            allow: if allow_decision.is_some() {
+                                None
+                            } else {
+                                allow
+                            },
+                            allow_decision,
+                            cancel,
+                            continue_on_error: params.continue_on_error,
+                            ..Default::default()
+                        },
+                    ),
+                )
+            } else {
+                execute_act_with_policy(
+                    registry,
+                    &req.id,
+                    &params,
+                    allow,
+                    allow_decision,
+                    cancel,
+                    policy,
+                )
+            };
             match serde_json::to_value(act_result) {
                 Ok(val) => IpcResponse::ok(req.id.clone(), val),
                 Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),
@@ -1337,15 +1654,148 @@ pub fn dispatch_request_with_catalog(
     }
 }
 
+fn execute_act_with_policy(
+    registry: &AgentRegistry,
+    req_id: &IpcId,
+    params: &ActParams,
+    allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
+    allow_decision: Option<&dyn Fn(&AgentActionRequest) -> AllowDecision>,
+    cancel: Option<&AtomicBool>,
+    policy: &ChannelPolicy,
+) -> ActResult {
+    let policy_decider = |auth_req: &AgentActionRequest| -> AllowDecision {
+        let Some(control_id) = registry.control_id_by_ref(&auth_req.r#ref) else {
+            return AllowDecision::Deny;
+        };
+        if !policy.allows_act(&control_id, auth_req) {
+            return AllowDecision::Deny;
+        }
+        if let Some(decider) = allow_decision {
+            decider(auth_req)
+        } else if let Some(allow_fn) = allow {
+            if allow_fn(auth_req) {
+                AllowDecision::Allow
+            } else {
+                AllowDecision::Deny
+            }
+        } else if auth_req.confirm.is_some() {
+            if registry.two_phase_confirm_enabled() {
+                AllowDecision::RequireConfirmation
+            } else {
+                AllowDecision::Deny
+            }
+        } else {
+            AllowDecision::Allow
+        }
+    };
+
+    let has_expect = params.steps.iter().any(|step| step.action == "expect");
+    let mut act_result = if !has_expect {
+        registry.act_batch(
+            &params.steps,
+            ActOptions {
+                allow: None,
+                allow_decision: Some(&policy_decider),
+                cancel,
+                continue_on_error: params.continue_on_error,
+                ..Default::default()
+            },
+        )
+    } else {
+        let mut results = Vec::with_capacity(params.steps.len());
+        let mut appeared = Vec::new();
+        let mut changes = Vec::new();
+        let mut stopped_at = None;
+        for (idx, step) in params.steps.iter().enumerate() {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                results.push(
+                    AgentStepResult::failure(&step.r#ref, &step.action, AgentErrorCode::Canceled)
+                        .with_detail("Canceled"),
+                );
+                stopped_at = Some(idx);
+                break;
+            }
+            let step_res = if step.action == "expect" {
+                let readable = registry
+                    .resolve_target_control_id(&step.r#ref, step.row.as_deref())
+                    .is_some_and(|id| policy.allows_read(&id));
+                if !readable {
+                    AgentStepResult::failure(&step.r#ref, &step.action, AgentErrorCode::Denied)
+                } else {
+                    let batch = registry.act_batch(
+                        std::slice::from_ref(step),
+                        ActOptions {
+                            allow: None,
+                            allow_decision: Some(&policy_decider),
+                            cancel,
+                            continue_on_error: false,
+                            ..Default::default()
+                        },
+                    );
+                    batch.results.into_iter().next().unwrap_or_else(|| {
+                        AgentStepResult::failure(&step.r#ref, &step.action, AgentErrorCode::Denied)
+                    })
+                }
+            } else {
+                let batch = registry.act_batch(
+                    std::slice::from_ref(step),
+                    ActOptions {
+                        allow: None,
+                        allow_decision: Some(&policy_decider),
+                        cancel,
+                        continue_on_error: false,
+                        ..Default::default()
+                    },
+                );
+                for r in batch.appeared {
+                    if !appeared.contains(&r) {
+                        appeared.push(r);
+                    }
+                }
+                changes.extend(batch.changes);
+                batch.results.into_iter().next().unwrap_or_else(|| {
+                    AgentStepResult::failure(&step.r#ref, &step.action, AgentErrorCode::Denied)
+                })
+            };
+            let failed = !step_res.ok;
+            results.push(step_res);
+            if failed && !params.continue_on_error {
+                stopped_at = Some(idx);
+                break;
+            }
+        }
+        ActResult {
+            ok: results.iter().all(|r| r.ok),
+            stopped_at,
+            appeared,
+            changes,
+            changes_truncated: None,
+            results,
+        }
+    };
+
+    // Never leak non-readable controls in `appeared` or `changes`.
+    act_result.appeared.retain(|r| {
+        registry
+            .control_id_by_ref(r)
+            .is_some_and(|id| policy.allows_read(&id))
+    });
+    act_result.changes.retain(|ch| policy.allows_read(&ch.id));
+
+    fit_act_result_to_ipc_frame_for_id(req_id, act_result)
+}
+
 enum ServerBackend {
     Direct {
         registry: AgentRegistry,
         allow: Option<AllowPolicy>,
         command_catalog: Option<CommandCatalogBackend>,
+        policy: ChannelPolicy,
     },
     Dispatched {
         registry: Option<AgentRegistry>,
         dispatcher: IpcDispatcher,
+        policy: ChannelPolicy,
     },
 }
 
@@ -1487,14 +1937,7 @@ pub struct IpcServer {
 impl IpcServer {
     /// Binds a Unix socket server directly backed by `registry` with fail-closed `confirm` policy.
     pub fn bind(path: impl Into<PathBuf>, registry: AgentRegistry) -> io::Result<Self> {
-        Self::bind_backend(
-            path.into(),
-            Arc::new(ServerBackend::Direct {
-                registry,
-                allow: None,
-                command_catalog: None,
-            }),
-        )
+        Self::bind_with_policy(path, registry, None, ChannelPolicy::AllowAll)
     }
 
     /// Binds a Unix socket server backed by `registry` with a host-side `allow` policy callback.
@@ -1503,12 +1946,24 @@ impl IpcServer {
         registry: AgentRegistry,
         allow: AllowPolicy,
     ) -> io::Result<Self> {
+        Self::bind_with_policy(path, registry, Some(allow), ChannelPolicy::AllowAll)
+    }
+
+    /// Binds a Unix socket server directly backed by `registry` with an optional host-side `allow`
+    /// callback and a [`ChannelPolicy`] filtering `ping`/`snapshot`/`query`/`act`/`observe`.
+    pub fn bind_with_policy(
+        path: impl Into<PathBuf>,
+        registry: AgentRegistry,
+        allow: Option<AllowPolicy>,
+        policy: ChannelPolicy,
+    ) -> io::Result<Self> {
         Self::bind_backend(
             path.into(),
             Arc::new(ServerBackend::Direct {
                 registry,
-                allow: Some(allow),
+                allow,
                 command_catalog: None,
+                policy,
             }),
         )
     }
@@ -1528,6 +1983,7 @@ impl IpcServer {
                 registry,
                 allow: None,
                 command_catalog: Some(CommandCatalogBackend::new(catalog, executor)),
+                policy: ChannelPolicy::AllowAll,
             }),
         )
     }
@@ -1547,6 +2003,7 @@ impl IpcServer {
                 registry,
                 allow: Some(allow),
                 command_catalog: Some(CommandCatalogBackend::new(catalog, executor)),
+                policy: ChannelPolicy::AllowAll,
             }),
         )
     }
@@ -1563,6 +2020,7 @@ impl IpcServer {
             Arc::new(ServerBackend::Dispatched {
                 registry: None,
                 dispatcher: Arc::new(dispatcher),
+                policy: ChannelPolicy::AllowAll,
             }),
         )
     }
@@ -1577,11 +2035,32 @@ impl IpcServer {
     where
         F: Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static,
     {
+        Self::bind_with_registry_policy_and_dispatcher(
+            path,
+            registry,
+            ChannelPolicy::AllowAll,
+            dispatcher,
+        )
+    }
+
+    /// Binds a Unix socket server that marshals `ping`/`snapshot`/`query`/`act` through
+    /// `dispatcher` while handling streaming `observe`/`unobserve` subscriptions via `registry`
+    /// filtered by `policy`.
+    pub fn bind_with_registry_policy_and_dispatcher<F>(
+        path: impl Into<PathBuf>,
+        registry: AgentRegistry,
+        policy: ChannelPolicy,
+        dispatcher: F,
+    ) -> io::Result<Self>
+    where
+        F: Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static,
+    {
         Self::bind_backend(
             path.into(),
             Arc::new(ServerBackend::Dispatched {
                 registry: Some(registry),
                 dispatcher: Arc::new(dispatcher),
+                policy,
             }),
         )
     }
@@ -1823,24 +2302,29 @@ pub struct IpcSession<W: Write + Send + 'static = UnixStream> {
 impl<W: Write + Send + 'static> IpcSession<W> {
     /// Creates a session backed directly by `registry` with fail-closed `confirm` policy.
     pub fn new(writer: Arc<Mutex<W>>, registry: AgentRegistry) -> Self {
-        Self::from_backend(
-            writer,
-            Arc::new(ServerBackend::Direct {
-                registry,
-                allow: None,
-                command_catalog: None,
-            }),
-        )
+        Self::with_policy(writer, registry, None, ChannelPolicy::AllowAll)
     }
 
     /// Creates a session backed directly by `registry` with a host-side `allow` policy callback.
     pub fn with_allow(writer: Arc<Mutex<W>>, registry: AgentRegistry, allow: AllowPolicy) -> Self {
+        Self::with_policy(writer, registry, Some(allow), ChannelPolicy::AllowAll)
+    }
+
+    /// Creates a session backed directly by `registry` with an optional `allow` callback and a
+    /// [`ChannelPolicy`] filtering `ping`/`snapshot`/`query`/`act`/`observe`.
+    pub fn with_policy(
+        writer: Arc<Mutex<W>>,
+        registry: AgentRegistry,
+        allow: Option<AllowPolicy>,
+        policy: ChannelPolicy,
+    ) -> Self {
         Self::from_backend(
             writer,
             Arc::new(ServerBackend::Direct {
                 registry,
-                allow: Some(allow),
+                allow,
                 command_catalog: None,
+                policy,
             }),
         )
     }
@@ -1858,6 +2342,7 @@ impl<W: Write + Send + 'static> IpcSession<W> {
                 registry,
                 allow: None,
                 command_catalog: Some(CommandCatalogBackend::new(catalog, executor)),
+                policy: ChannelPolicy::AllowAll,
             }),
         )
     }
@@ -1872,6 +2357,7 @@ impl<W: Write + Send + 'static> IpcSession<W> {
             Arc::new(ServerBackend::Dispatched {
                 registry: None,
                 dispatcher: Arc::new(dispatcher),
+                policy: ChannelPolicy::AllowAll,
             }),
         )
     }
@@ -1886,11 +2372,32 @@ impl<W: Write + Send + 'static> IpcSession<W> {
     where
         F: Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static,
     {
+        Self::with_registry_policy_and_dispatcher(
+            writer,
+            registry,
+            ChannelPolicy::AllowAll,
+            dispatcher,
+        )
+    }
+
+    /// Creates a session that marshals `ping`/`snapshot`/`query`/`act` through `dispatcher`
+    /// while handling streaming `observe`/`unobserve` subscriptions via `registry` filtered
+    /// by `policy`.
+    pub fn with_registry_policy_and_dispatcher<F>(
+        writer: Arc<Mutex<W>>,
+        registry: AgentRegistry,
+        policy: ChannelPolicy,
+        dispatcher: F,
+    ) -> Self
+    where
+        F: Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static,
+    {
         Self::from_backend(
             writer,
             Arc::new(ServerBackend::Dispatched {
                 registry: Some(registry),
                 dispatcher: Arc::new(dispatcher),
+                policy,
             }),
         )
     }
@@ -2054,24 +2561,28 @@ impl<W: Write + Send + 'static> IpcSession<W> {
         self.prune_dead_subscriptions();
 
         enum ObserveBackend {
-            Direct(AgentRegistry),
-            DispatchedWithRegistry(AgentRegistry),
+            Direct(AgentRegistry, ChannelPolicy),
+            DispatchedWithRegistry(AgentRegistry, ChannelPolicy),
             None,
         }
 
         let observe_backend = match self.backend.as_ref() {
-            ServerBackend::Direct { registry, .. } => ObserveBackend::Direct(registry.clone()),
+            ServerBackend::Direct {
+                registry, policy, ..
+            } => ObserveBackend::Direct(registry.clone(), policy.clone()),
             ServerBackend::Dispatched {
                 registry: Some(registry),
+                policy,
                 ..
-            } => ObserveBackend::DispatchedWithRegistry(registry.clone()),
+            } => ObserveBackend::DispatchedWithRegistry(registry.clone(), policy.clone()),
             ServerBackend::Dispatched { registry: None, .. } => ObserveBackend::None,
         };
 
         match (req.method.as_str(), observe_backend) {
             (
                 "observe",
-                ObserveBackend::Direct(registry) | ObserveBackend::DispatchedWithRegistry(registry),
+                ObserveBackend::Direct(registry, policy)
+                | ObserveBackend::DispatchedWithRegistry(registry, policy),
             ) => match serde_json::from_value::<ObserveOptions>(req.params.clone()) {
                 Ok(opts) => match self.ensure_event_tx() {
                     Ok(tx) => {
@@ -2087,6 +2598,9 @@ impl<W: Write + Send + 'static> IpcSession<W> {
                         let dead_subs_cb = Arc::clone(&self.dead_subs);
                         let guard = registry.observe(
                             move |change| {
+                                if !policy.allows_read(&change.id) {
+                                    return;
+                                }
                                 let mut st = state_cb.lock().unwrap_or_else(|e| e.into_inner());
                                 if !st.active || broken_cb.load(Ordering::SeqCst) {
                                     return;
@@ -2124,7 +2638,7 @@ impl<W: Write + Send + 'static> IpcSession<W> {
             },
             (
                 "unobserve",
-                ObserveBackend::Direct(_) | ObserveBackend::DispatchedWithRegistry(_),
+                ObserveBackend::Direct(_, _) | ObserveBackend::DispatchedWithRegistry(_, _),
             ) => match serde_json::from_value::<UnobserveParams>(req.params.clone()) {
                 Ok(params) => {
                     if let Some(removed) = self.subscriptions.remove(&params.subscription_id) {
@@ -2169,15 +2683,19 @@ impl<W: Write + Send + 'static> IpcSession<W> {
                     registry,
                     allow,
                     command_catalog,
+                    policy,
                 } => {
                     let allow_ref = allow
                         .as_ref()
                         .map(|f| f.as_ref() as &dyn Fn(&AgentActionRequest) -> bool);
-                    dispatch_request_with_catalog(
+                    dispatch_request_with_catalog_and_options(
                         registry,
                         command_catalog.as_ref(),
                         &req,
                         allow_ref,
+                        None,
+                        None,
+                        policy,
                     )
                 }
                 ServerBackend::Dispatched { dispatcher, .. } => dispatcher(req),

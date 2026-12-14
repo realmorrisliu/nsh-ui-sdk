@@ -1578,3 +1578,109 @@ fn act_batch_stops_immediately_when_cancel_flag_is_set() {
     assert_eq!(res.results[1].error, Some(AgentErrorCode::Canceled));
     assert_eq!(step2_runs.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn reverse_index_tracks_register_overwrite_unregister_offpage_and_missing() {
+    let registry = AgentRegistry::new();
+
+    // Missing lookups return None.
+    assert_eq!(registry.control_id_by_ref("c1"), None);
+    assert_eq!(registry.ref_id_by_control("missing.id"), None);
+    assert_eq!(registry.resolve_target_control_id("missing.id", None), None);
+
+    // Register explicit ID and auto-generated ID.
+    let g_explicit = registry.register(
+        ComponentDescriptor::new("button")
+            .id("alan.viewport.stage_tab")
+            .label("Stage Tab"),
+    );
+    let g_auto = registry.register(ComponentDescriptor::new("button").label("Auto Button"));
+    let ref_explicit = g_explicit.ref_id().to_string();
+    let ref_auto = g_auto.ref_id().to_string();
+    let id_auto = g_auto.id().to_string();
+
+    assert_eq!(
+        registry.control_id_by_ref(&ref_explicit).as_deref(),
+        Some("alan.viewport.stage_tab")
+    );
+    assert_eq!(
+        registry
+            .ref_id_by_control("alan.viewport.stage_tab")
+            .as_deref(),
+        Some(ref_explicit.as_str())
+    );
+    assert_eq!(
+        registry.control_id_by_ref(&ref_auto).as_deref(),
+        Some(id_auto.as_str())
+    );
+    assert_eq!(
+        registry.ref_id_by_control(&id_auto).as_deref(),
+        Some(ref_auto.as_str())
+    );
+    assert_eq!(
+        registry
+            .resolve_target_control_id("Stage Tab", None)
+            .as_deref(),
+        Some("alan.viewport.stage_tab")
+    );
+
+    // Overwrite same explicit ID with a new registration: old ref is invalidated,
+    // new ref points to the control ID, and dropping the stale guard must not clobber it.
+    let g_overwrite = registry.register(
+        ComponentDescriptor::new("button")
+            .id("alan.viewport.stage_tab")
+            .label("Stage Tab v2"),
+    );
+    let ref_overwrite = g_overwrite.ref_id().to_string();
+    assert_ne!(ref_explicit, ref_overwrite);
+    assert_eq!(registry.control_id_by_ref(&ref_explicit), None);
+    assert_eq!(
+        registry.control_id_by_ref(&ref_overwrite).as_deref(),
+        Some("alan.viewport.stage_tab")
+    );
+    assert_eq!(
+        registry
+            .ref_id_by_control("alan.viewport.stage_tab")
+            .as_deref(),
+        Some(ref_overwrite.as_str())
+    );
+
+    drop(g_explicit);
+    assert_eq!(
+        registry.control_id_by_ref(&ref_overwrite).as_deref(),
+        Some("alan.viewport.stage_tab")
+    );
+    assert_eq!(
+        registry
+            .ref_id_by_control("alan.viewport.stage_tab")
+            .as_deref(),
+        Some(ref_overwrite.as_str())
+    );
+
+    // Unregister clears both directions.
+    drop(g_overwrite);
+    drop(g_auto);
+    assert_eq!(registry.control_id_by_ref(&ref_overwrite), None);
+    assert_eq!(registry.ref_id_by_control("alan.viewport.stage_tab"), None);
+    assert_eq!(registry.control_id_by_ref(&ref_auto), None);
+    assert_eq!(registry.ref_id_by_control(&id_auto), None);
+
+    // Off-page declared control is also resolvable in O(1) until removed.
+    let g_off = registry.declare_off_page(
+        nsh_ui_agent::OffPageDescriptor::new("tabs")
+            .id("prefs.hidden_tab")
+            .label("Hidden Tab"),
+    );
+    let off_ref = g_off.ref_id().to_string();
+    assert_eq!(
+        registry.control_id_by_ref(&off_ref).as_deref(),
+        Some("prefs.hidden_tab")
+    );
+    assert_eq!(
+        registry.ref_id_by_control("prefs.hidden_tab").as_deref(),
+        Some(off_ref.as_str())
+    );
+    drop(g_off);
+    assert_eq!(registry.control_id_by_ref(&off_ref), None);
+    assert_eq!(registry.ref_id_by_control("prefs.hidden_tab"), None);
+}
