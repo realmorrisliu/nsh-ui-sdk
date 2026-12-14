@@ -367,34 +367,48 @@ impl ComboboxParts {
         Some(next)
     }
 
+    fn is_popup_open_for_input(&self) -> bool {
+        self.open_fn.as_ref().is_none_or(|f| untracked(|| f()))
+    }
+
     /// Handles keyboard input on the combobox search input without stealing native focus:
-    /// `ArrowDown`/`ArrowUp`/`Home`/`End` move virtual highlight (opening the popup if closed),
-    /// `Enter` selects the highlighted enabled option, and `Escape` closes the popup.
+    /// `ArrowDown`/`ArrowUp` open the popup if closed and move virtual highlight,
+    /// `Home`/`End` move virtual highlight while open, `Enter` selects the highlighted
+    /// enabled option while open, and `Escape` closes the popup.
     pub fn handle_input_key(&self, key: &str) -> bool {
         match key {
             "ArrowDown" | "down" => {
-                if !self.is_open() {
+                if !untracked(|| self.is_open()) {
                     let _ = self.set_open(true);
                 }
                 self.move_virtual_highlight(crate::roving::RovingStep::Next);
                 true
             }
             "ArrowUp" | "up" => {
-                if !self.is_open() {
+                if !untracked(|| self.is_open()) {
                     let _ = self.set_open(true);
                 }
                 self.move_virtual_highlight(crate::roving::RovingStep::Previous);
                 true
             }
             "Home" | "home" => {
+                if !self.is_popup_open_for_input() {
+                    return false;
+                }
                 self.move_virtual_highlight(crate::roving::RovingStep::First);
                 true
             }
             "End" | "end" => {
+                if !self.is_popup_open_for_input() {
+                    return false;
+                }
                 self.move_virtual_highlight(crate::roving::RovingStep::Last);
                 true
             }
             "Enter" | "Return" | "enter" => {
+                if !self.is_popup_open_for_input() {
+                    return false;
+                }
                 let keys = self.candidate_keys();
                 if let Some(key) =
                     untracked(|| self.highlighted()).filter(|k| keys.iter().any(|c| c == k))

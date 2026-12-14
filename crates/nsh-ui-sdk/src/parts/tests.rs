@@ -210,6 +210,11 @@ fn combobox_handle_input_key_navigates_selects_and_closes() {
         combo.set_query("gem").unwrap();
         assert_eq!(combo.query(), "gem");
 
+        // Enter while popup is closed must not select an invisible option.
+        assert!(!combo.is_open());
+        assert!(!combo.handle_input_key("Enter"));
+        assert_eq!(selected.get(), None);
+
         // ArrowDown opens popup and moves highlight.
         assert!(combo.handle_input_key("ArrowDown"));
         assert!(combo.is_open());
@@ -220,6 +225,11 @@ fn combobox_handle_input_key_navigates_selects_and_closes() {
 
         assert!(combo.handle_input_key("Escape"));
         assert!(!combo.is_open());
+
+        // Enter after Escape dismissal must also be ignored while closed.
+        selected.set(None);
+        assert!(!combo.handle_input_key("Enter"));
+        assert_eq!(selected.get(), None);
     });
 }
 
