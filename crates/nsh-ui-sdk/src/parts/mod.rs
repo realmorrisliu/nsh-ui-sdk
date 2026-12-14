@@ -11,6 +11,7 @@
 //! create the parts controller once in the owning component and bind `.bind_*()` onto
 //! the actual rendered `View` / `Input` nodes.
 
+mod autocomplete;
 mod button;
 mod combobox;
 mod command_palette;
@@ -19,18 +20,26 @@ mod disclosure;
 mod hierarchy;
 mod input;
 mod list;
+mod menu;
 mod overlay;
 mod range;
 mod select;
+mod shortcut;
+mod sortable_list;
+mod split_pane;
 mod status;
 mod switch;
 mod table;
 mod tabs;
+#[cfg(test)]
+mod tests;
+mod toast;
 
-pub use button::{ButtonParts, ButtonPartsConfig, use_button_parts};
+pub use autocomplete::{AutocompleteParts, AutocompletePartsConfig, use_autocomplete_parts};
+pub use button::{ButtonParts, ButtonPartsConfig, DEFAULT_DOUBLE_PRESS_WINDOW, use_button_parts};
 pub use combobox::{ComboboxParts, ComboboxPartsConfig, use_combobox_parts};
 pub use command_palette::{
-    CommandPaletteParts, CommandPalettePartsConfig, use_command_palette_parts,
+    CommandPaletteItem, CommandPaletteParts, CommandPalettePartsConfig, use_command_palette_parts,
 };
 pub use dialog::{DialogParts, DialogPartsConfig, use_dialog_parts};
 pub use disclosure::{DisclosureParts, DisclosurePartsConfig, use_disclosure_parts};
@@ -40,6 +49,11 @@ pub use hierarchy::{
 };
 pub use input::{InputParts, InputPartsConfig, use_input_parts};
 pub use list::{ListParts, ListPartsConfig, use_list_parts};
+pub use menu::{
+    ClampedMenuPosition, ContextMenuParts, ContextMenuPartsConfig, MenuItem, MenuParts,
+    MenuPartsConfig, MenuPlacement, MenuRect, clamp_context_menu_position, clamp_menu_position,
+    use_context_menu_parts, use_menu_parts,
+};
 pub use overlay::{
     PopoverParts, PopoverPartsConfig, TooltipParts, TooltipPartsConfig, use_popover_parts,
     use_tooltip_parts,
@@ -49,10 +63,19 @@ pub use range::{
     use_slider_parts,
 };
 pub use select::{SelectParts, SelectPartsConfig, use_select_parts};
+pub use shortcut::{
+    ShortcutRegistryHandle, provide_shortcut_registry, use_modal_shortcut_pause,
+    use_shortcut_registry, use_shortcut_scope,
+};
+pub use sortable_list::{SortableListParts, SortableListPartsConfig, use_sortable_list_parts};
+pub use split_pane::{SplitPaneParts, SplitPanePartsConfig, use_split_pane_parts};
 pub use status::{StatusParts, StatusPartsConfig, use_status_parts};
 pub use switch::{SwitchParts, SwitchPartsConfig, use_switch_parts};
 pub use table::{SortDirection, TableParts, TablePartsConfig, TableRowMeta, use_table_parts};
 pub use tabs::{TabsParts, TabsPartsConfig, use_tabs_parts};
+pub use toast::{
+    BannerParts, BannerPartsConfig, ToastParts, ToastPartsConfig, use_banner_parts, use_toast_parts,
+};
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -61,8 +84,8 @@ use std::sync::{Arc, Mutex};
 use nsh_core::Checked;
 use nsh_core::geometry::Axis;
 use nsh_core::prelude::{
-    AccessibilityRole, AccessibilityState, Accessible, ElementRef, Interactive, SharedString,
-    Signal, element_ref, untracked,
+    AccessibilityRole, AccessibilityState, Accessible, Element, ElementRef, Interactive,
+    SharedString, Signal, element_ref, untracked,
 };
 use nsh_ui_agent::{
     ActionContext, ActionOutcome, AgentChoice, AgentItem, ChangeSource as AgentChangeSource,
@@ -92,6 +115,69 @@ pub(super) type BoolBeforeHook = Arc<dyn Fn(bool) -> bool + Send + Sync>;
 pub(super) type ActionRunner = Arc<dyn Fn(&[Value]) -> ActionOutcome + Send + Sync>;
 pub(super) type ContextActionRunner =
     Arc<dyn Fn(&ActionContext, &[Value]) -> ActionOutcome + Send + Sync>;
+
+/// Conversion into a reactive boolean getter accepted by overlay/dialog/menu parts configs.
+///
+/// Implemented for both `Signal<bool>` (preserving backwards compatibility) and arbitrary
+/// `Fn() -> bool + Send + Sync + 'static` closures (e.g. `move || active.get().is_some()`).
+pub trait IntoBoolGetter {
+    fn into_bool_getter(self) -> (Option<Signal<bool>>, BoolGetter);
+}
+
+impl IntoBoolGetter for Signal<bool> {
+    fn into_bool_getter(self) -> (Option<Signal<bool>>, BoolGetter) {
+        (
+            Some(self),
+            Arc::new(move || self.try_get().unwrap_or(false)),
+        )
+    }
+}
+
+impl<F> IntoBoolGetter for F
+where
+    F: Fn() -> bool + Send + Sync + 'static,
+{
+    fn into_bool_getter(self) -> (Option<Signal<bool>>, BoolGetter) {
+        (None, Arc::new(self))
+    }
+}
+
+/// Conversion into `Result<(), String>` for setter closures that may return either `()`
+/// or `Result<(), String>`.
+pub trait IntoSetResult {
+    fn into_set_result(self) -> Result<(), String>;
+}
+
+impl IntoSetResult for () {
+    fn into_set_result(self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl IntoSetResult for Result<(), String> {
+    fn into_set_result(self) -> Result<(), String> {
+        self
+    }
+}
+
+/// Resolves a reactive `Signal<bool>` for `AgentLayerStack` / `FocusScopeHandle` from either
+/// a direct `Signal<bool>` or a closure getter (syncing via an internal `effect` when closure-backed).
+pub(super) fn resolve_open_signal(
+    open_signal: Option<Signal<bool>>,
+    get_open: &BoolGetter,
+) -> (Signal<bool>, bool) {
+    if let Some(sig) = open_signal {
+        return (sig, false);
+    }
+    let initial = untracked(|| (get_open)());
+    let sig = nsh_core::prelude::signal(initial);
+    let getter = Arc::clone(get_open);
+    nsh_core::prelude::effect(move || {
+        let next = getter();
+        let _ = sig.try_set(next);
+    });
+    (sig, true)
+}
 
 pub(super) fn outcome_from_result(res: Result<(), String>) -> ActionOutcome {
     match res {

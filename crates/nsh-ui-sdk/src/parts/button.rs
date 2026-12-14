@@ -1,4 +1,9 @@
+use std::time::{Duration, Instant};
+
 use super::*;
+
+/// Default double-press detection window (`400ms`).
+pub const DEFAULT_DOUBLE_PRESS_WINDOW: Duration = Duration::from_millis(400);
 
 // ============================================================================
 // 7. ButtonParts (`use_button_parts`)
@@ -16,6 +21,9 @@ pub struct ButtonPartsConfig {
     reveal_by: Option<(String, Value)>,
     on_press: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     on_press_args: Option<ContextActionRunner>,
+    on_double_press: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+    double_press_window: Duration,
+    extra_actions: Vec<(String, ContextActionRunner)>,
     extra_state_fn: Option<ExtraStateProvider>,
     disabled_fn: Option<BoolPredicate>,
     hidden_fn: Option<BoolPredicate>,
@@ -39,6 +47,9 @@ impl ButtonPartsConfig {
             reveal_by: None,
             on_press: Some(Arc::new(on_press)),
             on_press_args: None,
+            on_double_press: None,
+            double_press_window: DEFAULT_DOUBLE_PRESS_WINDOW,
+            extra_actions: Vec::new(),
             extra_state_fn: None,
             disabled_fn: None,
             hidden_fn: None,
@@ -64,6 +75,9 @@ impl ButtonPartsConfig {
             reveal_by: None,
             on_press: None,
             on_press_args: Some(Arc::new(move |ctx, args| on_press(ctx, args).into())),
+            on_double_press: None,
+            double_press_window: DEFAULT_DOUBLE_PRESS_WINDOW,
+            extra_actions: Vec::new(),
             extra_state_fn: None,
             disabled_fn: None,
             hidden_fn: None,
@@ -102,6 +116,48 @@ impl ButtonPartsConfig {
         F: Fn() -> Result<(), String> + Send + Sync + 'static,
     {
         self.on_press = Some(Arc::new(f));
+        self
+    }
+
+    /// Registers an optional double-press callback triggered when two presses occur within
+    /// `double_press_window` (default `400ms`), and exposes a `"doublePress"` agent action.
+    pub fn on_double_press<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.on_double_press = Some(Arc::new(f));
+        self
+    }
+
+    /// Overrides the double-press detection window (default `400ms`).
+    pub fn double_press_window(mut self, window: Duration) -> Self {
+        self.double_press_window = window;
+        self
+    }
+
+    /// Registers an additional named semantic action on the button's `ComponentDescriptor`.
+    pub fn action<F, O>(mut self, name: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(&[Value]) -> O + Send + Sync + 'static,
+        O: Into<ActionOutcome>,
+    {
+        self.extra_actions.push((
+            name.into(),
+            Arc::new(move |_ctx, args| handler(args).into()),
+        ));
+        self
+    }
+
+    /// Registers an additional named semantic action with full [`ActionContext`].
+    pub fn action_with_context<F, O>(mut self, name: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(&ActionContext, &[Value]) -> O + Send + Sync + 'static,
+        O: Into<ActionOutcome>,
+    {
+        self.extra_actions.push((
+            name.into(),
+            Arc::new(move |ctx, args| handler(ctx, args).into()),
+        ));
         self
     }
 
@@ -154,6 +210,9 @@ pub struct ButtonParts {
     handle: Option<AgentControlHandle>,
     label: String,
     on_press: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+    on_double_press: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+    double_press_window: Duration,
+    last_press_at: Arc<Mutex<Option<Instant>>>,
     disabled_fn: Option<BoolPredicate>,
     test_id_bindings: TestIdBindingSlot,
 }
@@ -179,10 +238,50 @@ impl ButtonParts {
     }
 
     /// Invokes the button from UI interaction under `ChangeSource::Pointer`.
+    /// When `on_double_press` is configured, two presses within `double_press_window`
+    /// (`400ms` by default) also fire the double-press handler.
     pub fn press(&self) -> Result<(), String> {
+        self.press_at(Instant::now())
+    }
+
+    /// Deterministic variant of [`Self::press`] using an explicit timestamp for testing.
+    pub fn press_at(&self, now: Instant) -> Result<(), String> {
         with_agent_source(AgentChangeSource::Pointer, || {
             if let Some(ref cb) = self.on_press {
                 cb()?;
+            }
+            if let Some(ref dbl) = self.on_double_press {
+                let is_double = {
+                    let mut slot = self.last_press_at.lock().unwrap_or_else(|e| e.into_inner());
+                    match *slot {
+                        Some(prev)
+                            if now.saturating_duration_since(prev) <= self.double_press_window =>
+                        {
+                            *slot = None;
+                            true
+                        }
+                        _ => {
+                            *slot = Some(now);
+                            false
+                        }
+                    }
+                };
+                if is_double {
+                    dbl()?;
+                }
+            }
+            if let Some(ref h) = self.handle {
+                h.emit_commit();
+            }
+            Ok(())
+        })
+    }
+
+    /// Directly invokes the configured double-press callback under `ChangeSource::Pointer`.
+    pub fn double_press(&self) -> Result<(), String> {
+        with_agent_source(AgentChangeSource::Pointer, || {
+            if let Some(ref dbl) = self.on_double_press {
+                dbl()?;
             }
             if let Some(ref h) = self.handle {
                 h.emit_commit();
@@ -239,6 +338,10 @@ pub fn use_button_parts(config: ButtonPartsConfig) -> ButtonParts {
     let on_press_agent = config.on_press.clone();
     let on_press_args = config.on_press_args.clone();
     let on_press_ui = config.on_press;
+    let on_double_press_agent = config.on_double_press.clone();
+    let on_double_press_ui = config.on_double_press;
+    let double_press_window = config.double_press_window;
+    let extra_actions = config.extra_actions;
     let disabled_ui = config.disabled_fn.clone();
     let label = config.label.clone();
 
@@ -271,6 +374,19 @@ pub fn use_button_parts(config: ButtonPartsConfig) -> ButtonParts {
             })
         };
 
+        if let Some(dbl_cb) = on_double_press_agent {
+            desc = desc.action_with_context("doublePress", move |ctx, _| {
+                let outcome = outcome_from_result(dbl_cb());
+                if matches!(outcome, ActionOutcome::Ok) {
+                    ctx.emit_commit();
+                }
+                outcome
+            });
+        }
+        for (name, runner) in extra_actions {
+            desc = desc.action_with_context(name, move |ctx, args| runner(ctx, args));
+        }
+
         if let Some(prompt) = config.confirm {
             desc = desc.confirm(prompt);
         }
@@ -296,6 +412,9 @@ pub fn use_button_parts(config: ButtonPartsConfig) -> ButtonParts {
         handle,
         label,
         on_press: on_press_ui,
+        on_double_press: on_double_press_ui,
+        double_press_window,
+        last_press_at: Arc::new(Mutex::new(None)),
         disabled_fn: disabled_ui,
         test_id_bindings,
     };

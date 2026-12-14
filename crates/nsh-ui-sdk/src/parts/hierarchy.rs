@@ -132,6 +132,10 @@ impl AccordionParts {
         &self.id
     }
 
+    pub fn handle(&self) -> Option<&AgentControlHandle> {
+        self.handle.as_ref()
+    }
+
     pub fn expanded(&self) -> Vec<String> {
         (self.get_expanded)()
     }
@@ -468,6 +472,15 @@ impl TreePartsConfig {
         }
     }
 
+    /// Replaces static nodes with a dynamic reactive/computed nodes provider.
+    pub fn nodes_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Vec<TreeNode> + Send + Sync + 'static,
+    {
+        self.nodes = Arc::new(f);
+        self
+    }
+
     pub fn section(mut self, section: impl Into<String>) -> Self {
         self.section = Some(section.into());
         self
@@ -509,6 +522,10 @@ pub struct TreeParts {
 impl TreeParts {
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    pub fn handle(&self) -> Option<&AgentControlHandle> {
+        self.handle.as_ref()
     }
 
     pub fn expanded(&self) -> Vec<String> {

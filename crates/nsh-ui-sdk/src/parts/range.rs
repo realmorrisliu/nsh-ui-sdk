@@ -1,3 +1,5 @@
+use nsh_ui_behaviors::{ScrubCommit, ScrubConfig, ScrubController, ScrubState};
+
 use super::*;
 
 pub(super) type NumberGetter = Arc<dyn Fn() -> f64 + Send + Sync>;
@@ -28,6 +30,8 @@ pub struct RangePartsConfig {
     pub min: f64,
     pub max: f64,
     pub step: f64,
+    scrub_config: Option<ScrubConfig>,
+    scrub_sensitivity: Option<f64>,
     section: Option<String>,
     reveal_by: Option<(String, Value)>,
     get: NumberGetter,
@@ -49,6 +53,8 @@ impl RangePartsConfig {
             min: 0.0,
             max: 100.0,
             step: 1.0,
+            scrub_config: None,
+            scrub_sensitivity: None,
             section: None,
             reveal_by: None,
             get: Arc::new(get),
@@ -82,6 +88,18 @@ impl RangePartsConfig {
         self.min = min;
         self.max = max;
         self.step = step;
+        self
+    }
+
+    /// Configures drag-to-scrub behavior for [`NumberFieldParts::bind_scrub_area`].
+    pub fn scrub_config(mut self, scrub_config: ScrubConfig) -> Self {
+        self.scrub_config = Some(scrub_config);
+        self
+    }
+
+    /// Sets pointer drag-to-scrub sensitivity (value units per pointer point).
+    pub fn scrub_sensitivity(mut self, sensitivity: f64) -> Self {
+        self.scrub_sensitivity = Some(sensitivity);
         self
     }
 
@@ -268,6 +286,10 @@ impl SliderParts {
         &self.0.id
     }
 
+    pub fn handle(&self) -> Option<&AgentControlHandle> {
+        self.0.handle.as_ref()
+    }
+
     pub fn value(&self) -> f64 {
         self.0.value()
     }
@@ -332,55 +354,199 @@ pub fn use_slider_parts(config: RangePartsConfig) -> SliderParts {
 
 /// Composable headless parts controller for a numeric stepper/input (`use_number_field_parts`).
 #[derive(Clone)]
-pub struct NumberFieldParts(RangePartsCore);
+pub struct NumberFieldParts {
+    core: RangePartsCore,
+    scrub: Arc<Mutex<ScrubController>>,
+    scrub_revision: Signal<u64>,
+}
 
 impl NumberFieldParts {
     pub fn id(&self) -> &str {
-        &self.0.id
+        &self.core.id
+    }
+
+    pub fn handle(&self) -> Option<&AgentControlHandle> {
+        self.core.handle.as_ref()
     }
 
     pub fn value(&self) -> f64 {
-        self.0.value()
+        self.core.value()
     }
 
     pub fn min(&self) -> f64 {
-        self.0.min
+        self.core.min
     }
 
     pub fn max(&self) -> f64 {
-        self.0.max
+        self.core.max
     }
 
     pub fn step(&self) -> f64 {
-        self.0.step
+        self.core.step
     }
 
     pub fn set_value(&self, next: f64) -> Result<(), String> {
-        self.0.set_value(next)
+        self.core.set_value(next)
     }
 
     pub fn increment(&self, steps: f64) -> Result<(), String> {
-        self.0.increment(steps)
+        self.core.increment(steps)
     }
 
     pub fn decrement(&self, steps: f64) -> Result<(), String> {
-        self.0.decrement(steps)
+        self.core.decrement(steps)
     }
 
     pub fn with_test_id(&self, test_id: impl Into<String>) -> Self {
-        set_custom_test_id(&self.0.test_id_slot, &test_id.into());
+        set_custom_test_id(&self.core.test_id_slot, &test_id.into());
         self.clone()
+    }
+
+    fn bump_scrub(&self) {
+        let next = untracked(|| self.scrub_revision.try_get())
+            .unwrap_or(0)
+            .wrapping_add(1);
+        let _ = self.scrub_revision.try_set(next);
+    }
+
+    /// Returns the current drag-to-scrub state (reactive read).
+    pub fn scrub_state(&self) -> ScrubState {
+        let _ = self.scrub_revision.try_get();
+        self.scrub.lock().unwrap_or_else(|e| e.into_inner()).state()
+    }
+
+    /// Returns `true` while a pointer scrub gesture is active (reactive read).
+    pub fn is_scrubbing(&self) -> bool {
+        let _ = self.scrub_revision.try_get();
+        self.scrub
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_scrubbing()
+    }
+
+    /// Returns the live draft value during a scrub gesture, or `None` when idle (reactive read).
+    pub fn scrub_draft(&self) -> Option<f64> {
+        let _ = self.scrub_revision.try_get();
+        self.scrub
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .draft_value()
+    }
+
+    /// Starts a pointer scrub gesture from the current value at `pointer_pos`.
+    pub fn begin_scrub(&self, pointer_pos: f64) {
+        if self.core.disabled_fn.as_ref().is_some_and(|f| f()) {
+            return;
+        }
+        let origin = self.value();
+        self.scrub
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin(origin, pointer_pos);
+        self.bump_scrub();
+    }
+
+    /// Updates an active scrub gesture with the latest `pointer_pos` and Shift `precise` flag.
+    pub fn update_scrub(&self, pointer_pos: f64, precise: bool) -> Option<f64> {
+        let draft = self
+            .scrub
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update(pointer_pos, precise);
+        if draft.is_some() {
+            self.bump_scrub();
+        }
+        draft
+    }
+
+    /// Commits the active scrub gesture, invoking `set_value` when the value changed.
+    pub fn commit_scrub(&self) -> Result<Option<ScrubCommit>, String> {
+        let commit = self
+            .scrub
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commit();
+        if commit.is_some() {
+            self.bump_scrub();
+        }
+        if let Some(c) = commit
+            && c.changed
+        {
+            self.set_value(c.value)?;
+        }
+        Ok(commit)
+    }
+
+    /// Cancels the active scrub gesture and returns the original value.
+    pub fn cancel_scrub(&self) -> Option<f64> {
+        let origin = self
+            .scrub
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel();
+        if origin.is_some() {
+            self.bump_scrub();
+        }
+        origin
+    }
+
+    /// Handles keyboard input during a scrub gesture (`Escape` cancels the active scrub).
+    pub fn handle_scrub_key(&self, key: &str) -> bool {
+        if matches!(key, "Escape" | "escape") && untracked(|| self.is_scrubbing()) {
+            let _ = self.cancel_scrub();
+            return true;
+        }
+        false
+    }
+
+    /// Binds a scrubbable label/drag surface with `Adjustable` role, label, disabled state,
+    /// and Escape cancel support while scrubbing.
+    pub fn bind_scrub_area<V>(&self, view: V) -> V
+    where
+        V: Accessible + Interactive,
+    {
+        let label: SharedString = self.core.label.clone().into();
+        let disabled_fn = self.core.disabled_fn.clone();
+        let focus_disabled = disabled_fn.clone();
+        let this_esc = self.clone();
+        nsh_core::element::effect(move || {
+            if !this_esc.is_scrubbing() || nsh_core::element::try_os().is_none() {
+                return;
+            }
+            let cancel_this = this_esc.clone();
+            nsh_core::element::on_key_with(
+                "escape",
+                nsh_core::element::KeyOptions {
+                    repeat: false,
+                    ..Default::default()
+                },
+                move |_| {
+                    let _ = cancel_this.cancel_scrub();
+                },
+            );
+        });
+        view.accessible(true)
+            .role(AccessibilityRole::Adjustable)
+            .label(label)
+            .focusable(move || !focus_disabled.as_ref().is_some_and(|f| f()))
+            .accessibility_state(move || AccessibilityState {
+                disabled: disabled_fn.as_ref().is_some_and(|f| f()),
+                ..Default::default()
+            })
     }
 
     pub fn bind_input<V>(&self, view: V) -> V
     where
         V: Accessible + Interactive,
     {
-        let label: SharedString = self.0.label.clone().into();
-        let disabled_fn = self.0.disabled_fn.clone();
+        let label: SharedString = self.core.label.clone().into();
+        let disabled_fn = self.core.disabled_fn.clone();
         let disabled_for_focus = disabled_fn.clone();
-        let test_id = effective_test_id_for(&self.0.test_id_slot, &self.0.id);
-        let guard = Arc::new(TestIdBindingGuard::acquire(&self.0.test_id_slot, &test_id));
+        let test_id = effective_test_id_for(&self.core.test_id_slot, &self.core.id);
+        let guard = Arc::new(TestIdBindingGuard::acquire(
+            &self.core.test_id_slot,
+            &test_id,
+        ));
         view.role(AccessibilityRole::Spinbutton)
             .label(label)
             .focusable(move || !disabled_for_focus.as_ref().is_some_and(|f| f()))
@@ -398,7 +564,7 @@ impl NumberFieldParts {
         V: Accessible + Interactive,
     {
         let this = self.clone();
-        let disabled_fn = self.0.disabled_fn.clone();
+        let disabled_fn = self.core.disabled_fn.clone();
         view.role(AccessibilityRole::Button)
             .label(SharedString::from("Increment"))
             .focusable(move || !disabled_fn.as_ref().is_some_and(|f| f()))
@@ -412,7 +578,7 @@ impl NumberFieldParts {
         V: Accessible + Interactive,
     {
         let this = self.clone();
-        let disabled_fn = self.0.disabled_fn.clone();
+        let disabled_fn = self.core.disabled_fn.clone();
         view.role(AccessibilityRole::Button)
             .label(SharedString::from("Decrement"))
             .focusable(move || !disabled_fn.as_ref().is_some_and(|f| f()))
@@ -424,7 +590,20 @@ impl NumberFieldParts {
 
 /// Registers a [`NumberFieldParts`] controller in the ambient `AgentRegistry` and `PartsStore`.
 pub fn use_number_field_parts(config: RangePartsConfig) -> NumberFieldParts {
-    let parts = NumberFieldParts(RangePartsCore::build("number-field", config));
+    let mut scrub_cfg = config.scrub_config.unwrap_or_else(|| {
+        ScrubConfig::new()
+            .range(config.min, config.max)
+            .step(config.step)
+    });
+    if let Some(sensitivity) = config.scrub_sensitivity {
+        scrub_cfg = scrub_cfg.sensitivity(sensitivity);
+    }
+    let core = RangePartsCore::build("number-field", config);
+    let parts = NumberFieldParts {
+        core,
+        scrub: Arc::new(Mutex::new(ScrubController::new(scrub_cfg))),
+        scrub_revision: nsh_core::element::signal(0),
+    };
     register_part_handle(parts.id(), parts.clone());
     parts
 }

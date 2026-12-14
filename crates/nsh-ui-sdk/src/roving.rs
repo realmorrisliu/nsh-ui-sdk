@@ -641,12 +641,52 @@ impl RovingMember {
         }
     }
 
-    /// Attaches `element_ref`, `focusable`, `on_focus`, and `on_blur` to an
+    /// Handles keyboard activation keys (`"enter"`/`"Enter"`/`"Return"`,
+    /// `"space"`/`"Space"`/`" "`) when this member currently has keyboard focus
+    /// and an `on_activate` callback is registered.
+    pub fn handle_key(&self, key: &str) -> bool {
+        if self.on_activate.is_none() || !untracked(|| self.is_focused()) {
+            return false;
+        }
+        match key {
+            "enter" | "Enter" | "Return" | "space" | "Space" | " " => {
+                self.activate();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Attaches `element_ref`, `focusable`, `on_focus`, `on_blur`, and built-in
+    /// `Enter`/`Space` keyboard activation (respecting [`When::NotEditing`]) to an
     /// `nsh-core` [`Interactive`] view in one step.
     pub fn bind<V: Interactive>(&self, view: V) -> V {
         let stop = self.clone();
         let on_focus = self.clone();
         let on_blur = self.clone();
+        if self.on_activate.is_some() {
+            let member = self.clone();
+            effect(move || {
+                if !member.is_focused() || try_os().is_none() {
+                    return;
+                }
+                for keystroke in ["enter", "space"] {
+                    let act = member.clone();
+                    on_key_with(
+                        keystroke,
+                        KeyOptions {
+                            when: When::NotEditing,
+                            repeat: false,
+                            for_focus: true,
+                            ..Default::default()
+                        },
+                        move |_| {
+                            act.activate();
+                        },
+                    );
+                }
+            });
+        }
         view.element_ref(&self.node)
             .focusable(move || stop.is_stop())
             .on_focus(move || on_focus.focused())

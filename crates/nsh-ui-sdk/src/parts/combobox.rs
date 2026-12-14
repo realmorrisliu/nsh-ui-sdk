@@ -210,10 +210,14 @@ pub struct ComboboxParts {
     roving: RovingFocus,
     orientation: RovingOrientation,
     label: String,
+    items: ItemsProvider,
     get: StringOptGetter,
     on_select: StringSetter,
     open_fn: Option<BoolGetter>,
     on_open_change: Option<BoolSetter>,
+    query_fn: Option<StringGetter>,
+    on_query_change: Option<StringSetter>,
+    highlighted_key: Signal<Option<String>>,
     trigger_ref: Arc<Mutex<Option<ElementRef>>>,
     list_ref: Arc<Mutex<Option<ElementRef>>>,
     test_id_bindings: TestIdBindingSlot,
@@ -253,6 +257,12 @@ impl ComboboxParts {
 
     /// Selects a combobox item from UI interaction under `ChangeSource::Pointer`.
     pub fn select(&self, key: &str) -> Result<(), String> {
+        if untracked(|| (self.items)())
+            .iter()
+            .any(|i| i.value == key && i.is_disabled())
+        {
+            return Err(format!("disabled-option:{key}"));
+        }
         let prev = untracked(|| (self.get)()).map_or(Value::Null, Value::String);
         with_agent_source(AgentChangeSource::Pointer, || (self.on_select)(key))?;
         let next = untracked(|| (self.get)()).map_or(Value::Null, Value::String);
@@ -274,6 +284,178 @@ impl ComboboxParts {
 
     pub fn toggle_open(&self) -> Result<(), String> {
         self.set_open(!self.is_open())
+    }
+
+    pub fn query(&self) -> String {
+        self.query_fn.as_ref().map_or_else(String::new, |f| f())
+    }
+
+    /// Updates the combobox search query from UI interaction under `ChangeSource::Pointer`.
+    pub fn set_query(&self, query: &str) -> Result<(), String> {
+        let Some(ref on_query) = self.on_query_change else {
+            return Ok(());
+        };
+        let prev = untracked(|| self.query());
+        with_agent_source(AgentChangeSource::Pointer, || on_query(query))?;
+        let next = untracked(|| self.query());
+        // Reconcile virtual highlight against the new candidate set.
+        let keys = self.candidate_keys();
+        if let Some(cur) = untracked(|| self.highlighted_key.try_get()).flatten()
+            && !keys.iter().any(|k| k == &cur)
+        {
+            let _ = self.highlighted_key.try_set(keys.into_iter().next());
+        }
+        emit_user_diff(
+            &self.handle,
+            "query",
+            Value::String(prev),
+            Value::String(next),
+        );
+        Ok(())
+    }
+
+    /// Returns the currently highlighted enabled option key in the combobox listbox (reactive read).
+    pub fn highlighted(&self) -> Option<String> {
+        let keys = self.candidate_keys_tracked();
+        let candidate = self
+            .highlighted_key
+            .try_get()
+            .flatten()
+            .or_else(|| self.roving.focused_key())
+            .or_else(|| self.roving.active_stop());
+        candidate
+            .filter(|k| keys.iter().any(|c| c == k))
+            .or_else(|| keys.into_iter().next())
+    }
+
+    fn candidate_keys_tracked(&self) -> Vec<String> {
+        let live_items = (self.items)();
+        let is_enabled = |key: &str| {
+            live_items
+                .iter()
+                .any(|i| i.value == key && !i.is_disabled())
+        };
+        let roving_keys = self.roving.ordered_keys();
+        if !roving_keys.is_empty() {
+            return roving_keys.into_iter().filter(|k| is_enabled(k)).collect();
+        }
+        live_items
+            .into_iter()
+            .filter(|i| !i.is_disabled())
+            .map(|i| i.value)
+            .collect()
+    }
+
+    fn candidate_keys(&self) -> Vec<String> {
+        untracked(|| self.candidate_keys_tracked())
+    }
+
+    fn move_virtual_highlight(&self, step: crate::roving::RovingStep) -> Option<String> {
+        let keys = self.candidate_keys();
+        if keys.is_empty() {
+            let _ = self.highlighted_key.try_set(None);
+            return None;
+        }
+        let current = untracked(|| self.highlighted());
+        let pos = current
+            .as_deref()
+            .and_then(|cur| keys.iter().position(|k| k == cur));
+        let next_idx = match (step, pos) {
+            (crate::roving::RovingStep::First, _) | (crate::roving::RovingStep::Next, None) => 0,
+            (crate::roving::RovingStep::Last, _) | (crate::roving::RovingStep::Previous, None) => {
+                keys.len() - 1
+            }
+            (crate::roving::RovingStep::Next, Some(i)) => (i + 1) % keys.len(),
+            (crate::roving::RovingStep::Previous, Some(i)) => (i + keys.len() - 1) % keys.len(),
+        };
+        let next = keys[next_idx].clone();
+        let _ = self.highlighted_key.try_set(Some(next.clone()));
+        Some(next)
+    }
+
+    fn is_popup_open_for_input(&self) -> bool {
+        self.open_fn.as_ref().is_none_or(|f| untracked(|| f()))
+    }
+
+    /// Handles keyboard input on the combobox search input without stealing native focus:
+    /// `ArrowDown`/`ArrowUp` open the popup if closed and move virtual highlight,
+    /// `Home`/`End` move virtual highlight while open, `Enter` selects the highlighted
+    /// enabled option while open, and `Escape` closes the popup.
+    pub fn handle_input_key(&self, key: &str) -> bool {
+        match key {
+            "ArrowDown" | "down" => {
+                if !untracked(|| self.is_open()) {
+                    let _ = self.set_open(true);
+                }
+                self.move_virtual_highlight(crate::roving::RovingStep::Next);
+                true
+            }
+            "ArrowUp" | "up" => {
+                if !untracked(|| self.is_open()) {
+                    let _ = self.set_open(true);
+                }
+                self.move_virtual_highlight(crate::roving::RovingStep::Previous);
+                true
+            }
+            "Home" | "home" => {
+                if !self.is_popup_open_for_input() {
+                    return false;
+                }
+                self.move_virtual_highlight(crate::roving::RovingStep::First);
+                true
+            }
+            "End" | "end" => {
+                if !self.is_popup_open_for_input() {
+                    return false;
+                }
+                self.move_virtual_highlight(crate::roving::RovingStep::Last);
+                true
+            }
+            "Enter" | "Return" | "enter" => {
+                if !self.is_popup_open_for_input() {
+                    return false;
+                }
+                let keys = self.candidate_keys();
+                if let Some(key) =
+                    untracked(|| self.highlighted()).filter(|k| keys.iter().any(|c| c == k))
+                {
+                    let _ = self.select(&key);
+                }
+                true
+            }
+            "Escape" | "escape" => {
+                let _ = self.set_open(false);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Binds an [`nsh_core::element::Input`] to combobox query updates and keyboard navigation
+    /// (`ArrowDown`/`ArrowUp` highlight movement, `Enter` select highlighted, `Escape` close).
+    pub fn bind_input(&self, input: nsh_core::element::Input) -> nsh_core::element::Input {
+        let open_fn = self.open_fn.clone();
+        let trigger_ref = self.trigger_ref();
+        let list_ref = self.list_ref();
+        let on_change_this = self.clone();
+        let on_key_this = self.clone();
+        input
+            .accessible(true)
+            .role(AccessibilityRole::Combobox)
+            .label(SharedString::from(self.label.clone()))
+            .element_ref(&trigger_ref)
+            .accessibility_controls(Some(list_ref))
+            .accessibility_state(move || AccessibilityState {
+                has_popup: true,
+                expanded: open_fn.as_ref().map(|f| f()),
+                ..Default::default()
+            })
+            .on_change(move |val: &str| {
+                let _ = on_change_this.set_query(val);
+            })
+            .on_key_press(move |key: &str| {
+                let _ = on_key_this.handle_input_key(key);
+            })
     }
 
     pub fn trigger_ref(&self) -> ElementRef {
@@ -348,16 +530,30 @@ impl ComboboxParts {
         let node = element_ref();
         let get_state = Arc::clone(&self.get);
         let key_state = key.clone();
+        let items_state = Arc::clone(&self.items);
+        let key_items_state = key.clone();
+        let items_disabled = Arc::clone(&self.items);
+        let key_disabled = key.clone();
         let get_current = Arc::clone(&self.get);
         let key_current = key.clone();
         let this_press = self.clone();
         let key_press = key.clone();
+        let this_act = self.clone();
+        let key_act = key.clone();
 
         let member = self.roving.register(
             key,
             node,
             RovingItemOptions::new()
-                .current(move || get_current().as_deref() == Some(&key_current)),
+                .disabled(move || {
+                    items_disabled()
+                        .iter()
+                        .any(|i| i.value == key_disabled && i.is_disabled())
+                })
+                .current(move || get_current().as_deref() == Some(&key_current))
+                .on_activate(move || {
+                    let _ = this_act.select(&key_act);
+                }),
         );
 
         let bound = view
@@ -366,6 +562,9 @@ impl ComboboxParts {
             .label(label)
             .accessibility_state(move || AccessibilityState {
                 selected: get_state().as_deref() == Some(&key_state),
+                disabled: items_state()
+                    .iter()
+                    .any(|i| i.value == key_items_state && i.is_disabled()),
                 ..Default::default()
             })
             .on_press(move || {
@@ -396,6 +595,7 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
     let scope = scope_for(config.section.as_deref(), config.reveal_by.as_ref());
     let items_state = Arc::clone(&config.items);
     let items_act = Arc::clone(&config.items);
+    let items_ui = Arc::clone(&config.items);
     let get_state = Arc::clone(&config.get);
     let get_ui = Arc::clone(&config.get);
     let select_act = Arc::clone(&config.on_select);
@@ -405,7 +605,9 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
     let open_cb_act = config.on_open_change.clone();
     let open_cb_ui = config.on_open_change.clone();
     let query_state = config.query_fn.clone();
+    let query_ui = config.query_fn.clone();
     let query_act = config.on_query_change.clone();
+    let query_cb_ui = config.on_query_change.clone();
     let extra_state = config.extra_state_fn.clone();
     let closed = config.closed;
     let label = config.label.clone();
@@ -525,10 +727,14 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
         roving,
         orientation: config.roving_options.orientation,
         label,
+        items: items_ui,
         get: get_ui,
         on_select: select_ui,
         open_fn: open_ui,
         on_open_change: open_cb_ui,
+        query_fn: query_ui,
+        on_query_change: query_cb_ui,
+        highlighted_key: nsh_core::prelude::signal(None),
         trigger_ref: Arc::new(Mutex::new(None)),
         list_ref: Arc::new(Mutex::new(None)),
         test_id_bindings,
