@@ -310,26 +310,26 @@ impl ComboboxParts {
 
     /// Returns the currently highlighted enabled option key in the combobox listbox (reactive read).
     pub fn highlighted(&self) -> Option<String> {
-        let keys = self.candidate_keys();
+        let keys = self.candidate_keys_tracked();
         let candidate = self
             .highlighted_key
             .try_get()
             .flatten()
-            .or_else(|| untracked(|| self.roving.focused_key()))
-            .or_else(|| untracked(|| self.roving.active_stop()));
+            .or_else(|| self.roving.focused_key())
+            .or_else(|| self.roving.active_stop());
         candidate
             .filter(|k| keys.iter().any(|c| c == k))
             .or_else(|| keys.into_iter().next())
     }
 
-    fn candidate_keys(&self) -> Vec<String> {
-        let live_items = untracked(|| (self.items)());
+    fn candidate_keys_tracked(&self) -> Vec<String> {
+        let live_items = (self.items)();
         let is_enabled = |key: &str| {
             live_items
                 .iter()
                 .any(|i| i.value == key && !i.is_disabled())
         };
-        let roving_keys = untracked(|| self.roving.ordered_keys());
+        let roving_keys = self.roving.ordered_keys();
         if !roving_keys.is_empty() {
             return roving_keys.into_iter().filter(|k| is_enabled(k)).collect();
         }
@@ -338,6 +338,10 @@ impl ComboboxParts {
             .filter(|i| !i.is_disabled())
             .map(|i| i.value)
             .collect()
+    }
+
+    fn candidate_keys(&self) -> Vec<String> {
+        untracked(|| self.candidate_keys_tracked())
     }
 
     fn move_virtual_highlight(&self, step: crate::roving::RovingStep) -> Option<String> {
