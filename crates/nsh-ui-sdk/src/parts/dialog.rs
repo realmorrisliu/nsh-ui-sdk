@@ -12,8 +12,9 @@ pub struct DialogPartsConfig {
     pub component: String,
     pub section: Option<String>,
     reveal_by: Option<(String, Value)>,
-    pub open: Signal<bool>,
-    on_set_open: Arc<dyn Fn(bool) + Send + Sync>,
+    open_signal: Option<Signal<bool>>,
+    get_open: BoolGetter,
+    on_set_open: BoolSetter,
     pub off_page: Vec<OffPageDescriptor>,
     pub trap_focus: bool,
     pub restore_focus: bool,
@@ -22,23 +23,29 @@ pub struct DialogPartsConfig {
 }
 
 impl DialogPartsConfig {
-    pub fn new<F>(
+    /// Creates a dialog config from either a `Signal<bool>` or a closure getter `Fn() -> bool`,
+    /// paired with a setter returning `()` or `Result<(), String>`.
+    pub fn new<G, S, R>(
         id: impl Into<String>,
         label: impl Into<String>,
-        open: Signal<bool>,
-        on_set_open: F,
+        get_open: G,
+        on_set_open: S,
     ) -> Self
     where
-        F: Fn(bool) + Send + Sync + 'static,
+        G: IntoBoolGetter,
+        S: Fn(bool) -> R + Send + Sync + 'static,
+        R: IntoSetResult,
     {
+        let (open_signal, get_open) = get_open.into_bool_getter();
         Self {
             id: id.into(),
             label: label.into(),
             component: "dialog".to_string(),
             section: None,
             reveal_by: None,
-            open,
-            on_set_open: Arc::new(on_set_open),
+            open_signal,
+            get_open,
+            on_set_open: Arc::new(move |next| on_set_open(next).into_set_result()),
             off_page: Vec::new(),
             trap_focus: true,
             restore_focus: true,
@@ -110,8 +117,10 @@ impl DialogPartsConfig {
 pub struct DialogParts {
     id: String,
     handle: Option<AgentControlHandle>,
-    open: Signal<bool>,
-    on_set_open: Arc<dyn Fn(bool) + Send + Sync>,
+    open_signal: Signal<bool>,
+    derived_signal: bool,
+    get_open: BoolGetter,
+    on_set_open: BoolSetter,
     trigger_ref: Arc<Mutex<Option<ElementRef>>>,
     container_ref: Arc<Mutex<Option<ElementRef>>>,
     trap_focus: bool,
@@ -141,13 +150,16 @@ impl DialogParts {
     }
 
     pub fn is_open(&self) -> bool {
-        untracked(|| self.open.try_get()).unwrap_or(false)
+        untracked(|| (self.get_open)())
     }
 
     pub fn set_open(&self, next: bool) {
         let prev = self.is_open();
-        with_agent_source(AgentChangeSource::Pointer, || (self.on_set_open)(next));
+        let _ = with_agent_source(AgentChangeSource::Pointer, || (self.on_set_open)(next));
         let after = self.is_open();
+        if self.derived_signal {
+            let _ = self.open_signal.try_set(after);
+        }
         emit_user_diff(&self.handle, "open", Value::Bool(prev), Value::Bool(after));
     }
 
@@ -179,7 +191,7 @@ impl DialogParts {
         label: impl Into<SharedString>,
         test_id_guard: Option<TestIdBindingGuard>,
     ) -> V {
-        let open_sig = self.open;
+        let get_open = Arc::clone(&self.get_open);
         let trigger_ref = self.trigger_ref();
         let this = self.clone();
         view.accessible(true)
@@ -191,7 +203,7 @@ impl DialogParts {
                     g.mark_mounted();
                 }
                 AccessibilityState {
-                    expanded: Some(open_sig.try_get().unwrap_or(false)),
+                    expanded: Some(get_open()),
                     has_popup: true,
                     ..Default::default()
                 }
@@ -239,7 +251,7 @@ impl DialogParts {
         let container_ref = self.container_ref();
         let restore_target = self.restore_focus.then(|| self.trigger_ref());
         let scope = use_focus_scope(
-            self.open,
+            self.open_signal,
             container_ref,
             restore_target,
             FocusScopeOptions::new()
@@ -274,9 +286,10 @@ impl DialogParts {
 /// active [`crate::AgentLayerStack`], and active `Owner`.
 pub fn use_dialog_parts(config: DialogPartsConfig) -> DialogParts {
     let on_set = Arc::clone(&config.on_set_open);
+    let get_open = Arc::clone(&config.get_open);
+    let (open_signal, derived_signal) = resolve_open_signal(config.open_signal, &get_open);
     let id = config.id.clone();
     let label = config.label;
-    let open = config.open;
     let off_page = config.off_page;
     let component = config.component;
     let section = config.section.clone();
@@ -286,85 +299,110 @@ pub fn use_dialog_parts(config: DialogPartsConfig) -> DialogParts {
     let test_id_bindings = new_test_id_slot();
     let test_id_fn_provider = test_id_provider(&test_id_bindings);
 
-    let mount_layer = move || {
-        let setter = Arc::clone(&on_set);
-        let scope_base = match section {
-            Some(ref sec) => AgentScope::new().with_section(sec.clone()),
-            None => AgentScope::new(),
-        };
+    let mount_layer = {
+        let get_open = Arc::clone(&get_open);
+        move || {
+            let setter = Arc::clone(&on_set);
+            let scope_base = match section {
+                Some(ref sec) => AgentScope::new().with_section(sec.clone()),
+                None => AgentScope::new(),
+            };
 
-        let handle = with_agent_scope(scope_base.clone(), || {
-            let setter_set_open = Arc::clone(&setter);
-            let setter_open = Arc::clone(&setter);
-            let setter_close = Arc::clone(&setter);
-            let setter_toggle = Arc::clone(&setter);
+            let handle = with_agent_scope(scope_base.clone(), || {
+                let setter_set_open = Arc::clone(&setter);
+                let setter_open = Arc::clone(&setter);
+                let setter_close = Arc::clone(&setter);
+                let setter_toggle = Arc::clone(&setter);
+                let get_state = Arc::clone(&get_open);
+                let get_toggle = Arc::clone(&get_open);
+                let get_after_set = Arc::clone(&get_open);
+                let get_after_open = Arc::clone(&get_open);
+                let get_after_close = Arc::clone(&get_open);
+                let get_after_toggle = Arc::clone(&get_open);
 
-            let desc = ComponentDescriptor::new(component)
-                .id(id.clone())
-                .test_id_fn(test_id_fn_provider)
-                .label(label)
-                .reveals(true)
-                .auto_observe(true)
-                .controlled_keys(["open"])
-                .state_fn(move || {
-                    let mut map = BTreeMap::new();
-                    if let Some(is_open) = untracked(|| open.try_get()) {
+                let desc = ComponentDescriptor::new(component)
+                    .id(id.clone())
+                    .test_id_fn(test_id_fn_provider)
+                    .label(label)
+                    .reveals(true)
+                    .auto_observe(true)
+                    .controlled_keys(["open"])
+                    .state_fn(move || {
+                        let mut map = BTreeMap::new();
+                        let is_open = untracked(|| get_state());
                         map.insert("open".to_string(), Value::Bool(is_open));
-                    }
-                    map
-                })
-                .action("setOpen", move |args| {
-                    let Some(next) = args.first().and_then(Value::as_bool) else {
-                        return ActionOutcome::Error("expected boolean open state".to_string());
-                    };
-                    setter_set_open(next);
-                    ActionOutcome::Ok
-                })
-                .action("open", move |_| {
-                    setter_open(true);
-                    ActionOutcome::Ok
-                })
-                .action("close", move |_| {
-                    setter_close(false);
-                    ActionOutcome::Ok
-                })
-                .action("toggle", move |_| {
-                    let next = !untracked(|| open.try_get()).unwrap_or(false);
-                    setter_toggle(next);
-                    ActionOutcome::Ok
-                });
+                        map
+                    })
+                    .action("setOpen", move |args| {
+                        let Some(next) = args.first().and_then(Value::as_bool) else {
+                            return ActionOutcome::Error("expected boolean open state".to_string());
+                        };
+                        let res = outcome_from_result(setter_set_open(next));
+                        if derived_signal {
+                            let _ = open_signal.try_set(untracked(|| get_after_set()));
+                        }
+                        res
+                    })
+                    .action("open", move |_| {
+                        let res = outcome_from_result(setter_open(true));
+                        if derived_signal {
+                            let _ = open_signal.try_set(untracked(|| get_after_open()));
+                        }
+                        res
+                    })
+                    .action("close", move |_| {
+                        let res = outcome_from_result(setter_close(false));
+                        if derived_signal {
+                            let _ = open_signal.try_set(untracked(|| get_after_close()));
+                        }
+                        res
+                    })
+                    .action("toggle", move |_| {
+                        let next = !untracked(|| get_toggle());
+                        let res = outcome_from_result(setter_toggle(next));
+                        if derived_signal {
+                            let _ = open_signal.try_set(untracked(|| get_after_toggle()));
+                        }
+                        res
+                    });
 
-            register_control(desc)
-        });
-
-        if !off_page.is_empty() {
-            with_agent_scope(scope_base.reveal_by(id.clone(), true), || {
-                for stub in off_page {
-                    crate::agent::declare_agent_off_page(stub);
-                }
+                register_control(desc)
             });
-        }
 
-        if let Some(layers) = crate::behaviors::use_layer_stack() {
-            let dismissible = close_on_escape || close_on_backdrop;
-            let setter_dismiss = Arc::clone(&setter);
-            layers.register_layer_with_dismissible(
-                id.clone(),
-                open,
-                dismissible,
-                move |reason: nsh_ui_behaviors::LayerDismissReason| {
-                    let allow = match reason {
-                        nsh_ui_behaviors::LayerDismissReason::EscapeKey => close_on_escape,
-                        nsh_ui_behaviors::LayerDismissReason::PressOutside => close_on_backdrop,
-                    };
-                    if allow {
-                        setter_dismiss(false);
+            if !off_page.is_empty() {
+                with_agent_scope(scope_base.reveal_by(id.clone(), true), || {
+                    for stub in off_page {
+                        crate::agent::declare_agent_off_page(stub);
                     }
-                },
-            );
-        }
+                });
+            }
 
-        handle
+            if let Some(layers) = crate::behaviors::use_layer_stack() {
+                let dismissible = close_on_escape || close_on_backdrop;
+                let setter_dismiss = Arc::clone(&setter);
+                let get_layer = Arc::clone(&get_open);
+                let get_after_dismiss = Arc::clone(&get_open);
+                layers.register_layer_with_getter(
+                    id.clone(),
+                    move || get_layer(),
+                    dismissible,
+                    move |reason: nsh_ui_behaviors::LayerDismissReason| {
+                        let allow = match reason {
+                            nsh_ui_behaviors::LayerDismissReason::EscapeKey => close_on_escape,
+                            nsh_ui_behaviors::LayerDismissReason::PressOutside => close_on_backdrop,
+                        };
+                        if allow {
+                            let _ = setter_dismiss(false);
+                            if derived_signal {
+                                let _ = open_signal.try_set(untracked(|| get_after_dismiss()));
+                            }
+                        }
+                    },
+                );
+            }
+
+            handle
+        }
     };
 
     let handle = if let Some((revealer, val)) = config.reveal_by {
@@ -377,7 +415,9 @@ pub fn use_dialog_parts(config: DialogPartsConfig) -> DialogParts {
     let parts = DialogParts {
         id: config.id.clone(),
         handle,
-        open: config.open,
+        open_signal,
+        derived_signal,
+        get_open: config.get_open,
         on_set_open: config.on_set_open,
         trigger_ref: Arc::new(Mutex::new(None)),
         container_ref: Arc::new(Mutex::new(None)),

@@ -223,6 +223,74 @@ impl SwitchParts {
         let guard = TestIdBindingGuard::acquire(&self.test_id_bindings, &tid);
         self.bind_inner(view, Some(guard)).test_id(&tid)
     }
+
+    fn bind_segment_trigger<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        label: impl Into<SharedString>,
+        target_state: bool,
+    ) -> V {
+        let get_state = Arc::clone(&self.get);
+        let disabled_fn = self.disabled_fn.clone();
+        let this = self.clone();
+        view.accessible(true)
+            .role(AccessibilityRole::Radio)
+            .label(label.into())
+            .accessibility_state(move || {
+                let active = get_state() == target_state;
+                AccessibilityState {
+                    disabled: disabled_fn.as_ref().is_some_and(|f| f()),
+                    selected: active,
+                    checked: Some(if active {
+                        Checked::True
+                    } else {
+                        Checked::False
+                    }),
+                    ..Default::default()
+                }
+            })
+            .on_press(move || {
+                let _ = this.set_checked(target_state);
+            })
+    }
+
+    /// Binds the "off" (`false`) segment of a 2-state segmented control.
+    pub fn bind_off_trigger<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        label: impl Into<SharedString>,
+    ) -> V {
+        self.bind_segment_trigger(view, label, false)
+    }
+
+    /// Binds the "on" (`true`) segment of a 2-state segmented control.
+    pub fn bind_on_trigger<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        label: impl Into<SharedString>,
+    ) -> V {
+        self.bind_segment_trigger(view, label, true)
+    }
+
+    /// Binds the "off" (`false`) segment and attaches `<testId>.off`.
+    pub fn bind_off_trigger_with_test_id<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        label: impl Into<SharedString>,
+    ) -> V {
+        let tid = format!("{}.off", self.effective_test_id());
+        self.bind_off_trigger(view, label).test_id(&tid)
+    }
+
+    /// Binds the "on" (`true`) segment and attaches `<testId>.on`.
+    pub fn bind_on_trigger_with_test_id<V: Accessible + Interactive>(
+        &self,
+        view: V,
+        label: impl Into<SharedString>,
+    ) -> V {
+        let tid = format!("{}.on", self.effective_test_id());
+        self.bind_on_trigger(view, label).test_id(&tid)
+    }
 }
 
 /// Mounts a [`SwitchParts`] controller on the ambient [`AgentRegistry`] and active `Owner`.

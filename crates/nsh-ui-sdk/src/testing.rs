@@ -377,10 +377,18 @@ pub fn assert_confirm_token_guardrail(
 ) -> AgentStepResult {
     let base_step = build_step(target, action, args);
 
+    let policy = |req: &nsh_ui_agent::AgentActionRequest| {
+        if req.confirm.is_some() {
+            AllowDecision::RequireConfirmation
+        } else {
+            AllowDecision::Allow
+        }
+    };
+
     let challenge = registry.act_with_options(
         std::slice::from_ref(&base_step),
         ActOptions {
-            allow_decision: Some(&|_| AllowDecision::RequireConfirmation),
+            allow_decision: Some(&policy),
             ..Default::default()
         },
     );
@@ -400,7 +408,7 @@ pub fn assert_confirm_token_guardrail(
     let confirmed = registry.act_with_options(
         &[base_step.with_confirm_token(token)],
         ActOptions {
-            allow_decision: Some(&|_| AllowDecision::RequireConfirmation),
+            allow_decision: Some(&policy),
             ..Default::default()
         },
     );

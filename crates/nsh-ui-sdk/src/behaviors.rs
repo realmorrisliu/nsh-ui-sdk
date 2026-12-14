@@ -16,11 +16,12 @@ use nsh_ui_behaviors::{
 };
 
 type DismissHandler = Arc<dyn Fn(LayerDismissReason) + Send + Sync>;
+type LayerOpenGetter = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
 
 #[derive(Clone)]
 struct RegisteredLayer {
     id: String,
-    open: Signal<bool>,
+    get_open: LayerOpenGetter,
     dismissible: bool,
 }
 
@@ -32,12 +33,12 @@ struct LayerStackInner {
 }
 
 impl LayerStackInner {
-    /// Synchronizes any synchronous `Signal<bool>` changes that have not yet
-    /// been flushed through an NSH `effect` tick.
+    /// Synchronizes any synchronous `Signal<bool>` or closure getter changes that
+    /// have not yet been flushed through an NSH `effect` tick.
     fn reconcile(&mut self) -> Vec<String> {
         let entries = self.registered.clone();
         for layer in entries {
-            let Some(is_open) = untracked(|| layer.open.try_get()) else {
+            let Some(is_open) = untracked(|| (layer.get_open)()) else {
                 self.stack.remove(&layer.id);
                 continue;
             };
@@ -109,6 +110,44 @@ impl AgentLayerStack {
     ) where
         F: Fn(LayerDismissReason) + Send + Sync + 'static,
     {
+        self.register_layer_with_getter_opt(
+            id,
+            Arc::new(move || open.try_get()),
+            dismissible,
+            on_dismiss,
+        );
+    }
+
+    /// Registers a modal/overlay layer backed by a reactive closure `get_open` so
+    /// synchronous mutations (e.g. `Signal<Option<T>>::set(Some(...))`) are observed
+    /// immediately by `reconcile` / `dismiss_top` without waiting for an `effect` tick.
+    pub fn register_layer_with_getter<G, F>(
+        &self,
+        id: impl Into<String>,
+        get_open: G,
+        dismissible: bool,
+        on_dismiss: F,
+    ) where
+        G: Fn() -> bool + Send + Sync + 'static,
+        F: Fn(LayerDismissReason) + Send + Sync + 'static,
+    {
+        self.register_layer_with_getter_opt(
+            id,
+            Arc::new(move || Some(get_open())),
+            dismissible,
+            on_dismiss,
+        );
+    }
+
+    fn register_layer_with_getter_opt<F>(
+        &self,
+        id: impl Into<String>,
+        get_open: LayerOpenGetter,
+        dismissible: bool,
+        on_dismiss: F,
+    ) where
+        F: Fn(LayerDismissReason) + Send + Sync + 'static,
+    {
         let id = id.into();
         let handler: DismissHandler = Arc::new(on_dismiss);
 
@@ -118,10 +157,10 @@ impl AgentLayerStack {
             inner.registered.retain(|entry| entry.id != id);
             inner.registered.push(RegisteredLayer {
                 id: id.clone(),
-                open,
+                get_open: Arc::clone(&get_open),
                 dismissible,
             });
-            if untracked(|| open.try_get()).unwrap_or(false) {
+            if untracked(|| get_open()).unwrap_or(false) {
                 inner.stack.push_with_dismissible(id.clone(), dismissible);
             } else {
                 inner.stack.remove(&id);
@@ -133,7 +172,7 @@ impl AgentLayerStack {
         let this = self.clone();
         let eff_id = id.clone();
         effect(move || {
-            let is_open = open.get();
+            let is_open = get_open().unwrap_or(false);
             let next_order = {
                 let mut inner = this.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if is_open {

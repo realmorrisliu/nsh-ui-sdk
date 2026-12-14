@@ -50,6 +50,8 @@ impl TableRowMeta {
 }
 
 pub(super) type TableRowsProvider = Arc<dyn Fn() -> Vec<TableRowMeta> + Send + Sync>;
+type TableSortCallback = Arc<dyn Fn(Option<&str>, Option<SortDirection>) + Send + Sync>;
+type TableSelectCallback = Arc<dyn Fn(&[String]) + Send + Sync>;
 
 #[derive(Debug, Clone)]
 struct TableInternalState {
@@ -78,6 +80,8 @@ pub struct TablePartsConfig {
     section: Option<String>,
     reveal_by: Option<(String, Value)>,
     rows: TableRowsProvider,
+    on_sort: Option<TableSortCallback>,
+    on_select: Option<TableSelectCallback>,
     disabled_fn: Option<BoolPredicate>,
 }
 
@@ -91,8 +95,37 @@ impl TablePartsConfig {
             section: None,
             reveal_by: None,
             rows: Arc::new(move || rows.clone()),
+            on_sort: None,
+            on_select: None,
             disabled_fn: None,
         }
+    }
+
+    /// Replaces static rows with a dynamic reactive/computed rows provider.
+    pub fn rows_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Vec<TableRowMeta> + Send + Sync + 'static,
+    {
+        self.rows = Arc::new(f);
+        self
+    }
+
+    /// Registers a callback invoked whenever sort column or direction changes (UI or agent).
+    pub fn on_sort<F>(mut self, f: F) -> Self
+    where
+        F: Fn(Option<&str>, Option<SortDirection>) + Send + Sync + 'static,
+    {
+        self.on_sort = Some(Arc::new(f));
+        self
+    }
+
+    /// Registers a callback invoked whenever selected rows change (UI or agent).
+    pub fn on_select<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&[String]) + Send + Sync + 'static,
+    {
+        self.on_select = Some(Arc::new(f));
+        self
     }
 
     pub fn interactive_grid(mut self, grid: bool) -> Self {
@@ -134,6 +167,8 @@ pub struct TableParts {
     selection_mode: SelectionMode,
     rows: TableRowsProvider,
     state: Arc<Mutex<TableInternalState>>,
+    on_sort: Option<TableSortCallback>,
+    on_select: Option<TableSelectCallback>,
     disabled_fn: Option<BoolPredicate>,
     handle: Option<AgentControlHandle>,
 }
@@ -141,6 +176,10 @@ pub struct TableParts {
 impl TableParts {
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    pub fn handle(&self) -> Option<&AgentControlHandle> {
+        self.handle.as_ref()
     }
 
     pub fn sort_by(&self) -> Option<String> {
@@ -188,6 +227,9 @@ impl TableParts {
             st.sort_direction = next_dir;
             old
         };
+        if let Some(ref cb) = self.on_sort {
+            cb(next_col.as_deref(), next_dir);
+        }
         emit_user_diff(
             &self.handle,
             "sortBy",
@@ -228,6 +270,11 @@ impl TableParts {
             let next = st.selection.selected().to_vec();
             (prev, next)
         };
+        if prev != next
+            && let Some(ref cb) = self.on_select
+        {
+            cb(&next);
+        }
         emit_user_diff(
             &self.handle,
             "selectedRows",
@@ -352,6 +399,8 @@ pub fn use_table_parts(config: TablePartsConfig) -> TableParts {
     let selection_mode = config.selection_mode;
     let state = Arc::new(Mutex::new(TableInternalState::new(selection_mode)));
     let disabled_fn = config.disabled_fn.clone();
+    let on_sort = config.on_sort.clone();
+    let on_select = config.on_select.clone();
 
     let state_r = Arc::clone(&state);
     let rows_r = Arc::clone(&rows);
@@ -359,17 +408,21 @@ pub fn use_table_parts(config: TablePartsConfig) -> TableParts {
 
     let sort_state = Arc::clone(&state);
     let sort_dis = disabled_fn.clone();
+    let sort_cb = on_sort.clone();
 
     let sel_state = Arc::clone(&state);
     let sel_rows = Arc::clone(&rows);
     let sel_dis = disabled_fn.clone();
+    let sel_cb = on_select.clone();
 
     let tog_state = Arc::clone(&state);
     let tog_rows = Arc::clone(&rows);
     let tog_dis = disabled_fn.clone();
+    let tog_cb = on_select.clone();
 
     let clr_state = Arc::clone(&state);
     let clr_dis = disabled_fn.clone();
+    let clr_cb = on_select.clone();
 
     let desc = ComponentDescriptor::new("table")
         .id(config.id.clone())
@@ -410,13 +463,19 @@ pub fn use_table_parts(config: TablePartsConfig) -> TableParts {
                 .get(1)
                 .and_then(|v| v.as_str())
                 .and_then(SortDirection::parse);
-            let mut st = sort_state.lock().unwrap_or_else(|e| e.into_inner());
-            if col.is_none() {
-                st.sort_by = None;
-                st.sort_direction = None;
-            } else {
-                st.sort_by = col;
-                st.sort_direction = Some(dir.unwrap_or(SortDirection::Asc));
+            let (next_col, next_dir) = {
+                let mut st = sort_state.lock().unwrap_or_else(|e| e.into_inner());
+                if col.is_none() {
+                    st.sort_by = None;
+                    st.sort_direction = None;
+                } else {
+                    st.sort_by = col;
+                    st.sort_direction = Some(dir.unwrap_or(SortDirection::Asc));
+                }
+                (st.sort_by.clone(), st.sort_direction)
+            };
+            if let Some(ref cb) = sort_cb {
+                cb(next_col.as_deref(), next_dir);
             }
             ActionOutcome::Ok
         })
@@ -434,8 +493,14 @@ pub fn use_table_parts(config: TablePartsConfig) -> TableParts {
             if row.disabled {
                 return ActionOutcome::Error(format!("disabled-option:{key}"));
             }
-            let mut st = sel_state.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = st.selection.replace(key.to_string());
+            let selected = {
+                let mut st = sel_state.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = st.selection.replace(key.to_string());
+                st.selection.selected().to_vec()
+            };
+            if let Some(ref cb) = sel_cb {
+                cb(&selected);
+            }
             ActionOutcome::Ok
         })
         .action("toggleRow", move |args| {
@@ -452,19 +517,28 @@ pub fn use_table_parts(config: TablePartsConfig) -> TableParts {
             if row.disabled {
                 return ActionOutcome::Error(format!("disabled-option:{key}"));
             }
-            let mut st = tog_state.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = st.selection.toggle(key.to_string());
+            let selected = {
+                let mut st = tog_state.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = st.selection.toggle(key.to_string());
+                st.selection.selected().to_vec()
+            };
+            if let Some(ref cb) = tog_cb {
+                cb(&selected);
+            }
             ActionOutcome::Ok
         })
         .action("clearSelection", move |_| {
             if clr_dis.as_ref().is_some_and(|f| f()) {
                 return ActionOutcome::Error("disabled".to_string());
             }
-            let _ = clr_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .selection
-                .clear();
+            let selected = {
+                let mut st = clr_state.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = st.selection.clear();
+                st.selection.selected().to_vec()
+            };
+            if let Some(ref cb) = clr_cb {
+                cb(&selected);
+            }
             ActionOutcome::Ok
         });
 
@@ -478,6 +552,8 @@ pub fn use_table_parts(config: TablePartsConfig) -> TableParts {
         selection_mode,
         rows,
         state,
+        on_sort,
+        on_select,
         disabled_fn,
         handle,
     };

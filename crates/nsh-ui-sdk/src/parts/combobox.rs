@@ -214,6 +214,8 @@ pub struct ComboboxParts {
     on_select: StringSetter,
     open_fn: Option<BoolGetter>,
     on_open_change: Option<BoolSetter>,
+    query_fn: Option<StringGetter>,
+    on_query_change: Option<StringSetter>,
     trigger_ref: Arc<Mutex<Option<ElementRef>>>,
     list_ref: Arc<Mutex<Option<ElementRef>>>,
     test_id_bindings: TestIdBindingSlot,
@@ -274,6 +276,104 @@ impl ComboboxParts {
 
     pub fn toggle_open(&self) -> Result<(), String> {
         self.set_open(!self.is_open())
+    }
+
+    pub fn query(&self) -> String {
+        self.query_fn.as_ref().map_or_else(String::new, |f| f())
+    }
+
+    /// Updates the combobox search query from UI interaction under `ChangeSource::Pointer`.
+    pub fn set_query(&self, query: &str) -> Result<(), String> {
+        let Some(ref on_query) = self.on_query_change else {
+            return Ok(());
+        };
+        let prev = untracked(|| self.query());
+        with_agent_source(AgentChangeSource::Pointer, || on_query(query))?;
+        let next = untracked(|| self.query());
+        emit_user_diff(
+            &self.handle,
+            "query",
+            Value::String(prev),
+            Value::String(next),
+        );
+        Ok(())
+    }
+
+    /// Returns the currently highlighted option key in the combobox listbox.
+    pub fn highlighted(&self) -> Option<String> {
+        untracked(|| {
+            self.roving
+                .focused_key()
+                .or_else(|| self.roving.active_stop())
+        })
+    }
+
+    /// Handles keyboard input on the combobox search input:
+    /// `ArrowDown`/`ArrowUp`/`Home`/`End` navigate options (opening the popup if closed),
+    /// `Enter` selects the highlighted option, and `Escape` closes the popup.
+    pub fn handle_input_key(&self, key: &str) -> bool {
+        match key {
+            "ArrowDown" | "down" => {
+                if !self.is_open() {
+                    let _ = self.set_open(true);
+                }
+                self.roving.move_focus(crate::roving::RovingStep::Next);
+                true
+            }
+            "ArrowUp" | "up" => {
+                if !self.is_open() {
+                    let _ = self.set_open(true);
+                }
+                self.roving.move_focus(crate::roving::RovingStep::Previous);
+                true
+            }
+            "Home" | "home" => {
+                self.roving.move_focus(crate::roving::RovingStep::First);
+                true
+            }
+            "End" | "end" => {
+                self.roving.move_focus(crate::roving::RovingStep::Last);
+                true
+            }
+            "Enter" | "Return" | "enter" => {
+                if let Some(key) = self.highlighted() {
+                    let _ = self.select(&key);
+                }
+                true
+            }
+            "Escape" | "escape" => {
+                let _ = self.set_open(false);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Binds an [`nsh_core::element::Input`] to combobox query updates and keyboard navigation
+    /// (`ArrowDown`/`ArrowUp` highlight movement, `Enter` select highlighted, `Escape` close).
+    pub fn bind_input(&self, input: nsh_core::element::Input) -> nsh_core::element::Input {
+        let open_fn = self.open_fn.clone();
+        let trigger_ref = self.trigger_ref();
+        let list_ref = self.list_ref();
+        let on_change_this = self.clone();
+        let on_key_this = self.clone();
+        input
+            .accessible(true)
+            .role(AccessibilityRole::Combobox)
+            .label(SharedString::from(self.label.clone()))
+            .element_ref(&trigger_ref)
+            .accessibility_controls(Some(list_ref))
+            .accessibility_state(move || AccessibilityState {
+                has_popup: true,
+                expanded: open_fn.as_ref().map(|f| f()),
+                ..Default::default()
+            })
+            .on_change(move |val: &str| {
+                let _ = on_change_this.set_query(val);
+            })
+            .on_key_press(move |key: &str| {
+                let _ = on_key_this.handle_input_key(key);
+            })
     }
 
     pub fn trigger_ref(&self) -> ElementRef {
@@ -405,7 +505,9 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
     let open_cb_act = config.on_open_change.clone();
     let open_cb_ui = config.on_open_change.clone();
     let query_state = config.query_fn.clone();
+    let query_ui = config.query_fn.clone();
     let query_act = config.on_query_change.clone();
+    let query_cb_ui = config.on_query_change.clone();
     let extra_state = config.extra_state_fn.clone();
     let closed = config.closed;
     let label = config.label.clone();
@@ -529,6 +631,8 @@ pub fn use_combobox_parts(config: ComboboxPartsConfig) -> ComboboxParts {
         on_select: select_ui,
         open_fn: open_ui,
         on_open_change: open_cb_ui,
+        query_fn: query_ui,
+        on_query_change: query_cb_ui,
         trigger_ref: Arc::new(Mutex::new(None)),
         list_ref: Arc::new(Mutex::new(None)),
         test_id_bindings,
