@@ -311,11 +311,21 @@ impl ComboboxParts {
     }
 
     fn candidate_keys(&self) -> Vec<String> {
+        let live_items = untracked(|| (self.items)());
+        let is_disabled = |key: &str| {
+            live_items
+                .iter()
+                .find(|i| i.value == key)
+                .is_some_and(AgentItem::is_disabled)
+        };
         let roving_keys = untracked(|| self.roving.ordered_keys());
         if !roving_keys.is_empty() {
-            return roving_keys;
+            return roving_keys
+                .into_iter()
+                .filter(|k| !is_disabled(k))
+                .collect();
         }
-        untracked(|| (self.items)())
+        live_items
             .into_iter()
             .filter(|i| !i.is_disabled())
             .map(|i| i.value)

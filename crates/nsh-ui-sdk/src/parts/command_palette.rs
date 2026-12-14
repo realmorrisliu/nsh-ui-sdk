@@ -500,6 +500,10 @@ pub fn use_command_palette_parts(config: CommandPalettePartsConfig) -> CommandPa
         ListboxConfig::default(),
     )));
     let revision = nsh_core::prelude::signal(0u64);
+    let bump_rev = move || {
+        let next = untracked(|| revision.try_get()).unwrap_or(0) + 1;
+        let _ = revision.try_set(next);
+    };
     let last_invoked: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let close_on_select = config.close_on_select;
     let close_on_escape = config.close_on_escape;
@@ -590,6 +594,7 @@ pub fn use_command_palette_parts(config: CommandPalettePartsConfig) -> CommandPa
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .set_query("");
+            bump_rev();
             let res = outcome_from_result((close_set)(false));
             if derived_signal {
                 let _ = open_signal.try_set(untracked(|| (close_get)()));
@@ -605,6 +610,7 @@ pub fn use_command_palette_parts(config: CommandPalettePartsConfig) -> CommandPa
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .set_query(q);
+            bump_rev();
             ActionOutcome::Ok
         })
         .action("select", move |args| {
@@ -632,6 +638,7 @@ pub fn use_command_palette_parts(config: CommandPalettePartsConfig) -> CommandPa
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .set_query("");
+                bump_rev();
                 let _ = (sel_close)(false);
                 if derived_signal {
                     let _ = open_signal.try_set(untracked(|| (sel_get)()));
@@ -663,6 +670,7 @@ pub fn use_command_palette_parts(config: CommandPalettePartsConfig) -> CommandPa
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .set_query("");
+                    bump_rev();
                     let _ = dismiss_set(false);
                     if derived_signal {
                         let _ = open_signal.try_set(untracked(|| (dismiss_get)()));
