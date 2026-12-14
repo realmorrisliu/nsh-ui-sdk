@@ -571,9 +571,15 @@ impl McpBridge {
         if let Some(supported) = self.command_catalog_supported {
             return supported;
         }
-        // Only probe if already connected or socket path exists so offline `tools/list`
-        // calls never stall waiting for a non-existent socket.
-        if self.client.is_none() && !self.config.socket_path.exists() {
+        // Only skip probing when we have an explicit non-existent socket path and no
+        // deferred discovery/app-selector configured, so offline `tools/list` never stalls
+        // while late-started apps discovered via `--app` / `discovery_dir` still advertise
+        // `commandCatalog`.
+        if self.client.is_none()
+            && !self.config.socket_path.exists()
+            && self.config.app_selector.is_none()
+            && self.config.discovery_dir.is_none()
+        {
             return false;
         }
         if let Ok(val) = self.call_ipc("ping", json!({}))
