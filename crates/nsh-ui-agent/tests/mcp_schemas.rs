@@ -1,6 +1,6 @@
 #![cfg(feature = "mcp")]
 
-use nsh_ui_agent::mcp_tool_definitions;
+use nsh_ui_agent::{command_catalog_mcp_tools, mcp_tool_definitions};
 
 #[test]
 fn mcp_tool_definitions_expose_snapshot_query_act() {
@@ -53,4 +53,36 @@ fn mcp_tool_definitions_expose_snapshot_query_act() {
     assert!(wait_props["ref"].is_object());
     assert!(wait_props["expect"].is_object());
     assert!(wait_props["timeoutMs"].is_object());
+}
+
+#[test]
+fn command_catalog_mcp_tools_expose_compact_annotated_schemas() {
+    let defs = command_catalog_mcp_tools();
+    let tools = defs
+        .as_array()
+        .expect("command catalog tool definitions should be an array");
+    assert_eq!(tools.len(), 2);
+
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["cmd_catalog", "cmd_exec"]);
+
+    for tool in tools {
+        assert_eq!(tool["inputSchema"]["type"], "object");
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        assert!(tool["annotations"].is_object());
+    }
+
+    assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+    assert_eq!(tools[0]["annotations"]["destructiveHint"], false);
+    assert_eq!(tools[0]["annotations"]["idempotentHint"], true);
+    assert_eq!(tools[1]["annotations"]["readOnlyHint"], false);
+    assert_eq!(tools[1]["annotations"]["destructiveHint"], true);
+    assert_eq!(tools[1]["annotations"]["idempotentHint"], false);
+
+    let serialized = serde_json::to_string(&serde_json::json!({ "tools": defs })).unwrap();
+    assert!(
+        serialized.len() <= 6_000,
+        "core facade tools/list exceeded 6,000-byte O(1) budget: {} bytes",
+        serialized.len()
+    );
 }

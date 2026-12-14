@@ -135,6 +135,12 @@ pub struct PingResult {
     pub app: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<String>,
+    #[serde(
+        default,
+        rename = "commandCatalog",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub command_catalog: Option<bool>,
     pub capabilities: Vec<String>,
 }
 
@@ -147,6 +153,7 @@ impl PingResult {
             instance_id: None,
             app: None,
             windows: Vec::new(),
+            command_catalog: None,
             capabilities: vec![
                 "snapshot".to_string(),
                 "query".to_string(),
@@ -176,6 +183,26 @@ impl PingResult {
     pub fn with_windows(mut self, windows: Vec<String>) -> Self {
         self.windows = windows;
         self
+    }
+
+    /// Advertises the optional `nsh-agent/0.3` `commandCatalog` capability on `ping`.
+    pub fn with_command_catalog(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.command_catalog = Some(true);
+            if !self.capabilities.iter().any(|c| c == "commandCatalog") {
+                self.capabilities.push("commandCatalog".to_string());
+            }
+        } else {
+            self.command_catalog = None;
+            self.capabilities.retain(|c| c != "commandCatalog");
+        }
+        self
+    }
+
+    /// Returns `true` when the server advertises the optional `commandCatalog` capability.
+    pub fn has_command_catalog(&self) -> bool {
+        self.command_catalog == Some(true)
+            || self.capabilities.iter().any(|c| c == "commandCatalog")
     }
 }
 

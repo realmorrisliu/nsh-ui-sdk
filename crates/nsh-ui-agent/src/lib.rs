@@ -10,6 +10,7 @@
 //! - Optional `ipc-unix` NDJSON transport over `0o600` Unix domain sockets
 //! - Optional `mcp` tool schema helper (`mcp_tool_definitions`)
 
+pub mod catalog;
 pub mod choice;
 pub mod guard;
 #[cfg(all(feature = "ipc-unix", unix))]
@@ -20,6 +21,12 @@ pub mod registry;
 pub mod types;
 pub mod wire;
 
+pub use catalog::{
+    CatalogCommandSummary, CatalogDomainSummary, CatalogQuery, CatalogResponse, CommandCatalog,
+    CommandDescriptor, CommandExecutor, DEFAULT_CATALOG_SEARCH_LIMIT, DEFAULT_DOMAIN_SAMPLE_IDS,
+    ExecRefusal, ExecRequest, ExecResponse, ExecStep, ExecStepOutcome, ObserveMode,
+    execute_catalog_query,
+};
 pub use choice::AgentChoice;
 pub use guard::{
     AgentActionRequest, AllowDecision, ConfirmTokenError, DEFAULT_CONFIRM_TOKEN_TTL,
@@ -30,7 +37,7 @@ pub use guard::{
     verify_confirm_token_claims,
 };
 #[cfg(feature = "mcp")]
-pub use mcp::mcp_tool_definitions;
+pub use mcp::{command_catalog_mcp_tools, mcp_tool_definitions};
 pub use registry::{
     ActOptions, ActionContext, ActionHandler, ActionOutcome, AgentRegistry, ApprovalStatus,
     ClosedProbeHook, ComponentDescriptor, ConfirmRequestHook, ContextActionHandler,
