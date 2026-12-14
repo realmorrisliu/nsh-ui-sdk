@@ -432,6 +432,24 @@ Protocol-level error codes: `"invalid-json"`, `"invalid-request"`, `"unknown-met
 
 ---
 
+### 3.4 Optional `commandCatalog` Capability
+
+Host applications that expose a typed domain command registry alongside their semantic UI `AgentRegistry` MAY advertise `"commandCatalog": true` in `ping` (and include `"commandCatalog"` in `ping.capabilities`). When advertised, the same `0o600` Unix domain socket also serves two optional domain-command RPC methods so `nsh-agent-mcp` can bridge both UI controls (`nsh_*`) and domain commands (`cmd_*`) over a single connection with O(1) progressive disclosure (`<= 6,000` serialized JSON bytes for the core `cmd_catalog` + `cmd_exec` MCP facade):
+
+#### `command.catalog`
+- **Params:** `CatalogQuery` (`{ domain?: string, query?: string, ids?: string[], limit?: number }`)
+  - Empty `{}` returns domain counts and sample IDs (`{ total, domains: [{ name, count, sample_ids }] }`).
+  - `domain` and/or `query` returns ranked compact summaries (`{ total, commands: [{ id, domain, label, summary, mutating }], truncated? }`).
+  - `ids` returns exact authoritative descriptors (`{ total, descriptors: CommandDescriptor[], unknown_ids? }`) with zero wrapper aliases.
+
+#### `command.exec`
+- **Params:** `ExecRequest` (`{ id?: string, params?: object, steps?: [{ id, params }], if_revision?: number, strict?: boolean, observe_mode?: "delta" | "full" | "none" }`)
+- **Result:** `ExecResponse` (`{ ok, revision, results?, failed_step?, refusal?: { kind, message, suggestion? }, observation?, sync? }`)
+  - When `strict` is `true` (default), any parameter error, unknown command ID, `stale_revision` mismatch, or mid-batch refusal rolls back all prior steps in the batch and returns a structured refusal (`ok: false`, `failed_step`, `refusal`) inside a normal `ok: true` IPC response (and `isError: false` MCP tool result).
+  - Bridges MUST NOT blindly replay an in-flight `command.exec` mutation after writing bytes to a dropped socket.
+
+---
+
 ## 4. Conformance Fixtures
 
 Machine-readable golden test vectors live under `spec/fixtures/`:

@@ -2,6 +2,13 @@
 //! forwarding tool calls (`nsh_ping`, `nsh_snapshot`, `nsh_query`, `nsh_act`, `nsh_wait`)
 //! onto any live `nsh-agent/0.3` `0o600` Unix domain socket.
 
+pub mod catalog_server;
+
+pub use catalog_server::{
+    CatalogMcpServer, CatalogServerConfig, CatalogToolMode, CustomToolDefinition,
+    CustomToolHandler, McpContentBlock, McpToolResult, encode_base64,
+};
+
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -11,7 +18,9 @@ use nsh_ui_agent::ipc::{
     default_socket_dir, default_socket_path, discover_sockets_in_checked,
     discover_sockets_in_until_checked,
 };
-use nsh_ui_agent::{IpcId, IpcRequest, PROTOCOL_VERSION, mcp_tool_definitions};
+use nsh_ui_agent::{
+    IpcId, IpcRequest, PROTOCOL_VERSION, command_catalog_mcp_tools, mcp_tool_definitions,
+};
 use serde_json::{Value, json};
 
 /// Environment variable specifying the default Unix domain socket path when `--socket` is omitted.
@@ -542,6 +551,8 @@ pub struct McpBridge {
     /// zero-byte `act` reconnects ONLY retry against the exact same live `AgentRegistry`
     /// instance (eliminating pathname/symlink/inode TOCTOU races).
     connected_instance: Option<(u32, String)>,
+    /// Cached `commandCatalog` capability advertised by the connected server's `ping`.
+    command_catalog_supported: Option<bool>,
     next_ipc_id: i64,
 }
 
@@ -551,8 +562,28 @@ impl McpBridge {
             config,
             client: None,
             connected_instance: None,
+            command_catalog_supported: None,
             next_ipc_id: 1,
         }
+    }
+
+    fn probe_command_catalog_capability(&mut self) -> bool {
+        if let Some(supported) = self.command_catalog_supported {
+            return supported;
+        }
+        // Only probe if already connected or socket path exists so offline `tools/list`
+        // calls never stall waiting for a non-existent socket.
+        if self.client.is_none() && !self.config.socket_path.exists() {
+            return false;
+        }
+        if let Ok(val) = self.call_ipc("ping", json!({}))
+            && let Ok(ping) = serde_json::from_value::<PingResult>(val)
+        {
+            let supported = ping.has_command_catalog();
+            self.command_catalog_supported = Some(supported);
+            return supported;
+        }
+        false
     }
 
     fn probe_server_instance(
@@ -980,13 +1011,14 @@ impl McpBridge {
                 // Drop stale socket handle and capture its verified identity (if any).
                 self.client = None;
                 let prev_instance = self.connected_instance.take();
-                // Never replay an `act` mutation when any bytes were already written (the
-                // server may have executed it); only reconnect & send when 0 bytes left the
-                // client (e.g. idle server closed socket) AND the reconnected server reports
-                // the exact same `(pid, instanceId)` over the connected IPC stream.
-                if method == "act" && !wrote_zero_bytes {
+                // Never replay an `act` or `command.exec` mutation when any bytes were already
+                // written (the server may have executed it); only reconnect & send when 0 bytes
+                // left the client (e.g. idle server closed socket) AND the reconnected server
+                // reports the exact same `(pid, instanceId)` over the connected IPC stream.
+                let is_mutating_rpc = matches!(method, "act" | "command.exec");
+                if is_mutating_rpc && !wrote_zero_bytes {
                     return Err(format!(
-                        "Lost IPC connection during in-flight `act` ({first_err}); refusing to replay mutation automatically — inspect state via `nsh_snapshot` before retrying"
+                        "Lost IPC connection during in-flight `{method}` ({first_err}); refusing to replay mutation automatically — inspect state before retrying"
                     ));
                 }
                 let (mut fresh, pre_probed) =
@@ -996,19 +1028,19 @@ impl McpBridge {
                             self.config.socket_path.display()
                         )
                     })?;
-                if method == "act" {
+                if is_mutating_rpc {
                     let fresh_instance = match pre_probed {
                         Some(Some(inst)) => inst,
                         Some(None) => {
                             self.connected_instance = None;
                             self.client = Some(fresh);
                             return Err(format!(
-                                "Lost IPC connection before sending `act` ({first_err}) and reconnected server omitted `instanceId`; refusing unverified `act` retry"
+                                "Lost IPC connection before sending `{method}` ({first_err}) and reconnected server omitted `instanceId`; refusing unverified retry"
                             ));
                         }
                         None => Self::probe_server_instance(&mut fresh, deadline).map_err(|err| {
                             format!(
-                                "Lost IPC connection before sending `act` ({first_err}) and failed to verify reconnected server instance: {err}"
+                                "Lost IPC connection before sending `{method}` ({first_err}) and failed to verify reconnected server instance: {err}"
                             )
                         })?,
                     };
@@ -1017,7 +1049,7 @@ impl McpBridge {
                         self.connected_instance = Some(fresh_instance);
                         self.client = Some(fresh);
                         return Err(format!(
-                            "App or registry instance changed (pid={pid}) before `act` was sent; refusing to send stale refs — inspect state via `nsh_snapshot` first"
+                            "App or registry instance changed (pid={pid}) before `{method}` was sent; refusing to send stale refs — inspect state first"
                         ));
                     }
                     self.connected_instance = Some(fresh_instance);
@@ -1116,7 +1148,18 @@ impl McpBridge {
                 )
             }
             "ping" => jsonrpc_ok(req_id, json!({})),
-            "tools/list" => jsonrpc_ok(req_id, json!({ "tools": mcp_tool_definitions() })),
+            "tools/list" => {
+                let mut tools = mcp_tool_definitions()
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                if self.probe_command_catalog_capability()
+                    && let Some(cat_tools) = command_catalog_mcp_tools().as_array()
+                {
+                    tools.extend(cat_tools.iter().cloned());
+                }
+                jsonrpc_ok(req_id, json!({ "tools": tools }))
+            }
             "tools/call" => self.handle_tool_call(req_id, &params),
             other => jsonrpc_error(req_id, -32601, &format!("Method not found: {other}")),
         };
@@ -1669,11 +1712,20 @@ impl McpBridge {
                 "nsh_snapshot" => "snapshot",
                 "nsh_query" => "query",
                 "nsh_act" => "act",
+                "cmd_catalog" => "command.catalog",
+                "cmd_exec" => "command.exec",
                 unknown => {
                     return jsonrpc_error(req_id, -32602, &format!("Unknown MCP tool `{unknown}`"));
                 }
             };
-            self.call_ipc(ipc_method, arguments)
+            let res = self.call_ipc(ipc_method, arguments);
+            if ipc_method == "ping"
+                && let Ok(ref val) = res
+                && let Ok(ping) = serde_json::from_value::<PingResult>(val.clone())
+            {
+                self.command_catalog_supported = Some(ping.has_command_catalog());
+            }
+            res
         };
 
         match outcome {

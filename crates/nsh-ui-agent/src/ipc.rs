@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::catalog::{CatalogQuery, CommandCatalog, CommandExecutor, ExecRequest};
 use crate::guard::AgentActionRequest;
 use crate::registry::{ActOptions, AgentRegistry, ObserveGuard};
 use crate::types::{AgentQueryOptions, AgentSnapshotOptions, ObserveOptions, PROTOCOL_VERSION};
@@ -1168,6 +1169,19 @@ pub fn fit_act_result_to_ipc_frame(act_result: ActResult) -> ActResult {
     fit_act_result_to_ipc_frame_for_id(&IpcId::Number(0), act_result)
 }
 
+/// Optional domain command catalog + executor attached to an [`IpcServer`] / [`IpcSession`].
+#[derive(Clone)]
+pub struct CommandCatalogBackend {
+    pub catalog: Arc<dyn CommandCatalog>,
+    pub executor: Arc<dyn CommandExecutor>,
+}
+
+impl CommandCatalogBackend {
+    pub fn new(catalog: Arc<dyn CommandCatalog>, executor: Arc<dyn CommandExecutor>) -> Self {
+        Self { catalog, executor }
+    }
+}
+
 /// Dispatches a non-streaming `nsh-agent/0.3` [`IpcRequest`] (`ping`, `snapshot`, `query`, `act`)
 /// against `registry`.
 ///
@@ -1177,13 +1191,76 @@ pub fn dispatch_request(
     req: &IpcRequest,
     allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
 ) -> IpcResponse {
+    dispatch_request_with_catalog(registry, None, req, allow)
+}
+
+/// Dispatches a non-streaming `nsh-agent/0.3` [`IpcRequest`] (`ping`, `snapshot`, `query`, `act`,
+/// plus optional `command.catalog` and `command.exec`) against `registry` and an optional
+/// [`CommandCatalogBackend`].
+pub fn dispatch_request_with_catalog(
+    registry: &AgentRegistry,
+    command_catalog: Option<&CommandCatalogBackend>,
+    req: &IpcRequest,
+    allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
+) -> IpcResponse {
     match req.method.as_str() {
         "ping" => {
-            let ping = PingResult::current_rust()
+            let mut ping = PingResult::current_rust()
                 .with_instance_id(registry.wire_instance_id())
                 .with_app(registry.app_name())
                 .with_windows(registry.windows());
+            if command_catalog.is_some() {
+                ping = ping.with_command_catalog(true);
+            }
             match serde_json::to_value(ping) {
+                Ok(val) => IpcResponse::ok(req.id.clone(), val),
+                Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),
+            }
+        }
+        "command.catalog" => {
+            let Some(backend) = command_catalog else {
+                return IpcResponse::err(
+                    req.id.clone(),
+                    "unknown-method",
+                    "Unknown method: command.catalog (commandCatalog capability not enabled)",
+                );
+            };
+            let query: CatalogQuery = match serde_json::from_value(req.params.clone()) {
+                Ok(q) => q,
+                Err(err) => {
+                    return IpcResponse::err(
+                        req.id.clone(),
+                        "invalid-request",
+                        format!("Invalid command.catalog params: {err}"),
+                    );
+                }
+            };
+            let result = backend.catalog.query_catalog(&query);
+            match serde_json::to_value(result) {
+                Ok(val) => IpcResponse::ok(req.id.clone(), val),
+                Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),
+            }
+        }
+        "command.exec" => {
+            let Some(backend) = command_catalog else {
+                return IpcResponse::err(
+                    req.id.clone(),
+                    "unknown-method",
+                    "Unknown method: command.exec (commandCatalog capability not enabled)",
+                );
+            };
+            let exec_req: ExecRequest = match serde_json::from_value(req.params.clone()) {
+                Ok(r) => r,
+                Err(err) => {
+                    return IpcResponse::err(
+                        req.id.clone(),
+                        "invalid-request",
+                        format!("Invalid command.exec params: {err}"),
+                    );
+                }
+            };
+            let result = backend.executor.execute(&exec_req);
+            match serde_json::to_value(result) {
                 Ok(val) => IpcResponse::ok(req.id.clone(), val),
                 Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),
             }
@@ -1264,6 +1341,7 @@ enum ServerBackend {
     Direct {
         registry: AgentRegistry,
         allow: Option<AllowPolicy>,
+        command_catalog: Option<CommandCatalogBackend>,
     },
     Dispatched {
         registry: Option<AgentRegistry>,
@@ -1414,6 +1492,7 @@ impl IpcServer {
             Arc::new(ServerBackend::Direct {
                 registry,
                 allow: None,
+                command_catalog: None,
             }),
         )
     }
@@ -1429,6 +1508,45 @@ impl IpcServer {
             Arc::new(ServerBackend::Direct {
                 registry,
                 allow: Some(allow),
+                command_catalog: None,
+            }),
+        )
+    }
+
+    /// Binds a Unix socket server backed by `registry` and an optional domain [`CommandCatalog`]
+    /// and [`CommandExecutor`], advertising `"commandCatalog": true` on `ping` and serving
+    /// `command.catalog` and `command.exec` alongside UI controls.
+    pub fn bind_with_command_catalog(
+        path: impl Into<PathBuf>,
+        registry: AgentRegistry,
+        catalog: Arc<dyn CommandCatalog>,
+        executor: Arc<dyn CommandExecutor>,
+    ) -> io::Result<Self> {
+        Self::bind_backend(
+            path.into(),
+            Arc::new(ServerBackend::Direct {
+                registry,
+                allow: None,
+                command_catalog: Some(CommandCatalogBackend::new(catalog, executor)),
+            }),
+        )
+    }
+
+    /// Binds a Unix socket server backed by `registry`, a host-side `allow` policy, and a
+    /// domain [`CommandCatalog`] + [`CommandExecutor`].
+    pub fn bind_with_allow_and_command_catalog(
+        path: impl Into<PathBuf>,
+        registry: AgentRegistry,
+        allow: AllowPolicy,
+        catalog: Arc<dyn CommandCatalog>,
+        executor: Arc<dyn CommandExecutor>,
+    ) -> io::Result<Self> {
+        Self::bind_backend(
+            path.into(),
+            Arc::new(ServerBackend::Direct {
+                registry,
+                allow: Some(allow),
+                command_catalog: Some(CommandCatalogBackend::new(catalog, executor)),
             }),
         )
     }
@@ -1710,6 +1828,7 @@ impl<W: Write + Send + 'static> IpcSession<W> {
             Arc::new(ServerBackend::Direct {
                 registry,
                 allow: None,
+                command_catalog: None,
             }),
         )
     }
@@ -1721,6 +1840,24 @@ impl<W: Write + Send + 'static> IpcSession<W> {
             Arc::new(ServerBackend::Direct {
                 registry,
                 allow: Some(allow),
+                command_catalog: None,
+            }),
+        )
+    }
+
+    /// Creates a session backed by `registry` and a domain [`CommandCatalog`] + [`CommandExecutor`].
+    pub fn with_command_catalog(
+        writer: Arc<Mutex<W>>,
+        registry: AgentRegistry,
+        catalog: Arc<dyn CommandCatalog>,
+        executor: Arc<dyn CommandExecutor>,
+    ) -> Self {
+        Self::from_backend(
+            writer,
+            Arc::new(ServerBackend::Direct {
+                registry,
+                allow: None,
+                command_catalog: Some(CommandCatalogBackend::new(catalog, executor)),
             }),
         )
     }
@@ -2028,11 +2165,20 @@ impl<W: Write + Send + 'static> IpcSession<W> {
                 ),
             },
             _ => match self.backend.as_ref() {
-                ServerBackend::Direct { registry, allow } => {
+                ServerBackend::Direct {
+                    registry,
+                    allow,
+                    command_catalog,
+                } => {
                     let allow_ref = allow
                         .as_ref()
                         .map(|f| f.as_ref() as &dyn Fn(&AgentActionRequest) -> bool);
-                    dispatch_request(registry, &req, allow_ref)
+                    dispatch_request_with_catalog(
+                        registry,
+                        command_catalog.as_ref(),
+                        &req,
+                        allow_ref,
+                    )
                 }
                 ServerBackend::Dispatched { dispatcher, .. } => dispatcher(req),
             },
