@@ -434,6 +434,16 @@ impl BannerParts {
         self.toasts.dismiss_all();
     }
 
+    /// Expires a timed banner whose deadline `<= now_ms`, returning any expired items.
+    pub fn tick(&self, now_ms: u64) -> Vec<ToastItem> {
+        self.toasts.tick(now_ms)
+    }
+
+    /// Returns the next expiry timestamp in milliseconds, if the active banner is timed.
+    pub fn next_expiry_ms(&self) -> Option<u64> {
+        self.toasts.next_expiry_ms()
+    }
+
     pub fn trigger_action(&self) -> bool {
         let Some(cur) = self.current() else {
             return false;

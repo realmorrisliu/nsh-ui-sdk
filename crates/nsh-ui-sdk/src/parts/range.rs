@@ -490,6 +490,15 @@ impl NumberFieldParts {
         origin
     }
 
+    /// Handles keyboard input during a scrub gesture (`Escape` cancels the active scrub).
+    pub fn handle_scrub_key(&self, key: &str) -> bool {
+        if matches!(key, "Escape" | "escape") && untracked(|| self.is_scrubbing()) {
+            let _ = self.cancel_scrub();
+            return true;
+        }
+        false
+    }
+
     /// Binds a scrubbable label/drag surface with `Adjustable` role, label, disabled state,
     /// and Escape cancel support while scrubbing.
     pub fn bind_scrub_area<V>(&self, view: V) -> V
@@ -499,6 +508,23 @@ impl NumberFieldParts {
         let label: SharedString = self.core.label.clone().into();
         let disabled_fn = self.core.disabled_fn.clone();
         let focus_disabled = disabled_fn.clone();
+        let this_esc = self.clone();
+        nsh_core::element::effect(move || {
+            if !this_esc.is_scrubbing() || nsh_core::element::try_os().is_none() {
+                return;
+            }
+            let cancel_this = this_esc.clone();
+            nsh_core::element::on_key_with(
+                "escape",
+                nsh_core::element::KeyOptions {
+                    repeat: false,
+                    ..Default::default()
+                },
+                move |_| {
+                    let _ = cancel_this.cancel_scrub();
+                },
+            );
+        });
         view.accessible(true)
             .role(AccessibilityRole::Adjustable)
             .label(label)
