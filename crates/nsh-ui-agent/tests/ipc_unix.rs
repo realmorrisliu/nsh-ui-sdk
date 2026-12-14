@@ -1061,3 +1061,67 @@ fn ipc_unix_channel_policy_supports_dual_tier_allowlist_and_custom_predicates() 
     viewport_server.shutdown();
     drop((g_focus, g_tab, g_submit));
 }
+
+#[test]
+fn channel_policy_strips_unreadable_step_state_and_preserves_absent_expect_on_named_allow_all() {
+    use nsh_ui_agent::ipc::{ChannelPolicy, IpcRequest, dispatch_request_with_policy};
+
+    let reg = AgentRegistry::new();
+    let val = Arc::new(Mutex::new("secret".to_string()));
+    let val_r = Arc::clone(&val);
+    let val_w = Arc::clone(&val);
+    let _guard = reg.register(
+        ComponentDescriptor::new("input")
+            .id("write.only")
+            .label("Write Only")
+            .state_fn(move || {
+                BTreeMap::from([(
+                    "value".to_string(),
+                    Value::String(val_r.lock().unwrap().clone()),
+                )])
+            })
+            .action("setValue", move |args| {
+                if let Some(s) = args.first().and_then(Value::as_str) {
+                    *val_w.lock().unwrap() = s.to_string();
+                }
+                ActionOutcome::Ok
+            }),
+    );
+
+    // 1. Write-only policy (can_read = false, can_act = true) must strip `results[0].state`.
+    let write_only = ChannelPolicy::custom(|_| false, |id, _| id == "write.only");
+    let act_req = IpcRequest {
+        id: 1.into(),
+        method: "act".to_string(),
+        params: json!({
+            "steps": [{ "ref": "write.only", "action": "setValue", "args": ["updated"] }]
+        }),
+    };
+    let resp = dispatch_request_with_policy(&reg, &act_req, None, &write_only);
+    assert!(resp.error.is_none());
+    let result = resp.result.expect("act result");
+    assert_eq!(result["ok"], json!(true));
+    assert!(
+        result["results"][0].get("state").is_none() || result["results"][0]["state"].is_null(),
+        "unreadable control state must not leak in step result: {result}"
+    );
+    assert_eq!(val.lock().unwrap().as_str(), "updated");
+
+    // 2. Named AllowAll channel must preserve `expect {"visible": false}` on absent controls.
+    let named_all = ChannelPolicy::AllowAll.with_channel_name("control");
+    let expect_req = IpcRequest {
+        id: 2.into(),
+        method: "act".to_string(),
+        params: json!({
+            "steps": [{ "ref": "unmounted.dialog", "action": "expect", "args": [{ "visible": false }] }]
+        }),
+    };
+    let expect_resp = dispatch_request_with_policy(&reg, &expect_req, None, &named_all);
+    assert!(expect_resp.error.is_none());
+    let expect_res = expect_resp.result.expect("expect result");
+    assert_eq!(
+        expect_res["ok"],
+        json!(true),
+        "named AllowAll should preserve absent-target visible=false expect: {expect_res}"
+    );
+}

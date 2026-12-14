@@ -303,6 +303,7 @@ impl ScrubController {
         if !active.engaged {
             let travel = (pointer_pos - active.start_pos).abs();
             if travel < self.config.drag_threshold {
+                active.last_pos = pointer_pos;
                 active.precise = precise;
                 return Some(active.draft_value);
             }
@@ -468,5 +469,23 @@ mod tests {
         assert_eq!(ctrl.update(f64::NAN, false), Some(10.0));
         assert_eq!(ctrl.update_delta(50.0, false), Some(60.0));
         assert_eq!(ctrl.update_delta(100.0, false), Some(100.0));
+    }
+
+    #[test]
+    fn relative_deltas_accumulate_across_drag_threshold() {
+        let mut scrub = ScrubController::new(ScrubConfig::new().drag_threshold(4.0));
+        scrub.begin(10.0, 0.0);
+        for _ in 0..3 {
+            assert_eq!(scrub.update_delta(1.0, false), Some(10.0));
+            assert!(matches!(
+                scrub.state(),
+                ScrubState::Scrubbing { engaged: false, .. }
+            ));
+        }
+        assert_eq!(scrub.update_delta(1.0, false), Some(14.0));
+        assert!(matches!(
+            scrub.state(),
+            ScrubState::Scrubbing { engaged: true, .. }
+        ));
     }
 }

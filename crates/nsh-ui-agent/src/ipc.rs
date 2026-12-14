@@ -1716,9 +1716,11 @@ fn execute_act_with_policy(
                 break;
             }
             let step_res = if step.action == "expect" {
-                let readable = registry
-                    .resolve_target_control_id(&step.r#ref, step.row.as_deref())
-                    .is_some_and(|id| policy.allows_read(&id));
+                let readable =
+                    match registry.resolve_target_control_id(&step.r#ref, step.row.as_deref()) {
+                        Some(id) => policy.allows_read(&id),
+                        None => policy.allows_read(&step.r#ref),
+                    };
                 if !readable {
                     AgentStepResult::failure(&step.r#ref, &step.action, AgentErrorCode::Denied)
                 } else {
@@ -1774,7 +1776,24 @@ fn execute_act_with_policy(
         }
     };
 
-    // Never leak non-readable controls in `appeared` or `changes`.
+    // Never leak non-readable controls in `results[i].state`, `appeared`, or `changes`.
+    for (idx, res) in act_result.results.iter_mut().enumerate() {
+        if res.state.is_some() {
+            let row = params.steps.get(idx).and_then(|s| s.row.as_deref());
+            let readable = registry
+                .resolve_target_control_id(&res.r#ref, row)
+                .or_else(|| {
+                    params
+                        .steps
+                        .get(idx)
+                        .and_then(|s| registry.resolve_target_control_id(&s.r#ref, row))
+                })
+                .is_some_and(|id| policy.allows_read(&id));
+            if !readable {
+                res.state = None;
+            }
+        }
+    }
     act_result.appeared.retain(|r| {
         registry
             .control_id_by_ref(r)
