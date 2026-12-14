@@ -982,4 +982,83 @@ fn sortable_set_order_permutation_and_scrub_bounds_reactivity() {
         assert_eq!(nf.cancel_scrub(), Some(500.0));
     });
     assert_eq!(*drafts.lock().unwrap().last().unwrap(), (false, None));
+
+    // 3. SortableList rejects stale drag commit if backing list membership changed mid-drag.
+    let stale_slot: Slot<(SortableListParts, Signal<Vec<String>>)> = Rc::new(RefCell::new(None));
+    let stale_slot_w = Rc::clone(&stale_slot);
+    let mut stale_harness = AgentCoreHarness::mount(move || {
+        let order = signal(vec!["a".to_string(), "b".to_string()]);
+        let list = use_sortable_list_parts(
+            SortableListPartsConfig::from_signal("sort.stale", "Stale", order).item_extent(40.0),
+        );
+        let node = list.bind_list(view());
+        *stale_slot_w.borrow_mut() = Some((list, order));
+        node
+    });
+    stale_harness.with_agent(move |_reg| {
+        let (list, order) = stale_slot.borrow().clone().unwrap();
+        list.start_drag("a");
+        list.update_drag(0.0, 40.0);
+        // External mutation adds "c" before drop.
+        order.set(vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+        assert_eq!(
+            list.display_order(),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+        assert!(
+            list.commit_drag(ReorderReason::Imperative)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            order.get(),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+    });
+
+    // 4. Disabled parent Menu propagates disabled state to confirmed child menu-item controls.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_cb = Arc::clone(&hits);
+    let menu_dis_slot: Slot<Signal<bool>> = Rc::new(RefCell::new(None));
+    let menu_dis_slot_w = Rc::clone(&menu_dis_slot);
+    let mut menu_harness = AgentCoreHarness::mount(move || {
+        let open = signal(true);
+        let disabled = signal(true);
+        let h = Arc::clone(&hits_cb);
+        let menu = use_menu_parts(
+            MenuPartsConfig::from_signal("menu.dis_parent", "Actions", open)
+                .disabled_fn(move || disabled.get())
+                .items(vec![
+                    MenuItem::new("delete", "Delete")
+                        .confirm("Delete?")
+                        .on_select(move || {
+                            h.fetch_add(1, Ordering::Relaxed);
+                            Ok(())
+                        }),
+                ]),
+        );
+        *menu_dis_slot_w.borrow_mut() = Some(disabled);
+        menu.bind_menu(view().child(menu.bind_item(view(), "delete", "Delete")))
+    });
+    menu_harness.with_agent(move |reg| {
+        let _dis = menu_dis_slot.borrow().unwrap();
+        let snap = reg.snapshot(&nsh_ui_agent::AgentSnapshotOptions::default());
+        let item_node = snap
+            .iter()
+            .find(|c| c.component == "menu-item" && c.label.as_deref() == Some("Delete"))
+            .expect("menu-item registered");
+        assert_eq!(
+            item_node.state.get("disabled"),
+            Some(&json!(true)),
+            "child menu-item must inherit parent disabled"
+        );
+
+        let step = AgentStep::new("menu.dis_parent.item.delete", "press");
+        let res = reg.act(&[step], None);
+        assert!(
+            !res[0].ok,
+            "disabled parent menu must block child menu-item"
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+    });
 }

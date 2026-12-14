@@ -555,9 +555,11 @@ impl MenuParts {
         if let Some(prompt) = item_confirm {
             let item_id = format!("{}.item.{key}", self.id);
             let items_dis_agent = Arc::clone(&self.items);
+            let menu_dis_agent = self.disabled_fn.clone();
             let key_dis_agent = key.clone();
             let make_runner = |key_run: String| {
                 let items_run = Arc::clone(&self.items);
+                let menu_dis_run = self.disabled_fn.clone();
                 let on_select_run = self.on_select.clone();
                 let on_set_open_run = Arc::clone(&self.on_set_open);
                 let get_open_run = Arc::clone(&self.get_open);
@@ -565,6 +567,9 @@ impl MenuParts {
                 let derived = self.derived_signal;
                 let close_on_select = self.close_on_select;
                 move |_: &[Value]| {
+                    if menu_dis_run.as_ref().is_some_and(|f| f()) {
+                        return ActionOutcome::Error("disabled".to_string());
+                    }
                     let items = untracked(|| (items_run)());
                     let Some(matched) = items.iter().find(|i| i.key == key_run) else {
                         return ActionOutcome::Error(format!("invalid-option:{key_run}"));
@@ -596,6 +601,9 @@ impl MenuParts {
                 .label(label.to_string())
                 .confirm(prompt)
                 .disabled_fn(move || {
+                    if menu_dis_agent.as_ref().is_some_and(|f| f()) {
+                        return true;
+                    }
                     untracked(|| (items_dis_agent)())
                         .iter()
                         .find(|i| i.key == key_dis_agent)

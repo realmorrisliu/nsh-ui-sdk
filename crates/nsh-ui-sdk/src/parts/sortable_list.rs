@@ -164,10 +164,13 @@ impl SortableListParts {
     /// cancellations, commits, and the underlying order getter).
     pub fn display_order(&self) -> Vec<String> {
         let _ = self.revision.try_get();
-        if let Some(draft) = self.draft() {
+        let live = (self.get_order)();
+        if let Some(draft) = self.draft()
+            && is_order_permutation(&live, &draft.order)
+        {
             return draft.order;
         }
-        (self.get_order)()
+        live
     }
 
     /// Returns the active reorder draft, if a drag/grab is in progress (reactive read).
@@ -263,6 +266,10 @@ impl SortableListParts {
             return Ok(None);
         };
         let prev = self.order();
+        if !is_order_permutation(&prev, &commit.order) {
+            self.bump();
+            return Ok(None);
+        }
         let res = with_agent_source(AgentChangeSource::Pointer, || {
             (self.on_reorder)(commit.order.clone())
         });
