@@ -361,6 +361,7 @@ impl MenuPartsConfig {
 pub struct MenuParts {
     id: String,
     label: String,
+    section: Option<String>,
     handle: Option<AgentControlHandle>,
     roving: RovingFocus,
     open_signal: Signal<bool>,
@@ -435,6 +436,9 @@ impl MenuParts {
 
     /// Selects a menu item by key from UI interaction under `ChangeSource::Pointer`.
     pub fn select(&self, key: &str) -> Result<(), String> {
+        if self.disabled_fn.as_ref().is_some_and(|f| f()) {
+            return Err("disabled".to_string());
+        }
         let items = untracked(|| self.items());
         let Some(matched) = items.iter().find(|item| item.key.eq_ignore_ascii_case(key)) else {
             return Err(format!("invalid-option:{key}"));
@@ -611,16 +615,23 @@ impl MenuParts {
                 })
                 .action("press", make_runner(key.clone()))
                 .action("select", make_runner(key.clone()));
-            let _ = with_agent_scope(AgentScope::new().reveal_by(self.id.clone(), true), || {
-                register_control(desc)
-            });
+            let item_scope = scope_for(
+                self.section.as_deref(),
+                Some(&(self.id.clone(), Value::Bool(true))),
+            );
+            let _ = with_agent_scope(item_scope, || register_control(desc));
         }
 
+        let menu_dis_roving = self.disabled_fn.clone();
+        let menu_dis_state = self.disabled_fn.clone();
         let member = self.roving.register(
             key,
             node,
             RovingItemOptions::new()
                 .disabled(move || {
+                    if menu_dis_roving.as_ref().is_some_and(|f| f()) {
+                        return true;
+                    }
                     items_disabled()
                         .iter()
                         .find(|i| i.key == key_disabled)
@@ -636,10 +647,11 @@ impl MenuParts {
             .role(AccessibilityRole::Menuitem)
             .label(label)
             .accessibility_state(move || {
-                let disabled = items_state()
-                    .iter()
-                    .find(|i| i.key == key_state)
-                    .is_some_and(|i| i.disabled);
+                let disabled = menu_dis_state.as_ref().is_some_and(|f| f())
+                    || items_state()
+                        .iter()
+                        .find(|i| i.key == key_state)
+                        .is_some_and(|i| i.disabled);
                 AccessibilityState {
                     disabled,
                     ..Default::default()
@@ -802,7 +814,11 @@ pub fn use_menu_parts(config: MenuPartsConfig) -> MenuParts {
 
     let initial_items = untracked(|| (items_provider)());
     if initial_items.iter().any(|i| i.confirm.is_some()) {
-        with_agent_scope(AgentScope::new().reveal_by(config.id.clone(), true), || {
+        let item_scope = scope_for(
+            config.section.as_deref(),
+            Some(&(config.id.clone(), Value::Bool(true))),
+        );
+        with_agent_scope(item_scope, || {
             for item in &initial_items {
                 if let Some(ref prompt) = item.confirm {
                     let stub = OffPageDescriptor::new("menu-item")
@@ -850,6 +866,7 @@ pub fn use_menu_parts(config: MenuPartsConfig) -> MenuParts {
     let parts = MenuParts {
         id: config.id.clone(),
         label: config.label,
+        section: config.section,
         handle,
         roving,
         open_signal,
