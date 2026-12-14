@@ -1010,6 +1010,7 @@ impl McpBridge {
             Err(first_err) if had_existing => {
                 // Drop stale socket handle and capture its verified identity (if any).
                 self.client = None;
+                self.command_catalog_supported = None;
                 let prev_instance = self.connected_instance.take();
                 // Never replay an `act` or `command.exec` mutation when any bytes were already
                 // written (the server may have executed it); only reconnect & send when 0 bytes
@@ -1085,6 +1086,7 @@ impl McpBridge {
             }
             Err(err) => {
                 self.client = None;
+                self.command_catalog_supported = None;
                 return Err(format!("IPC `{method}` failed: {err}"));
             }
         };
@@ -1270,6 +1272,7 @@ impl McpBridge {
             && (wait_instance.is_none() || self.connected_instance != wait_instance)
         {
             self.client = None;
+            self.command_catalog_supported = None;
         }
 
         let mut next_id = 1i64;

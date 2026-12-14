@@ -251,6 +251,13 @@ impl CatalogMcpServer {
         if self.extensions.iter().any(|h| h.definition().name == name) {
             return Err(format!("Duplicate extension tool `{name}`"));
         }
+        if self.config.mode == CatalogToolMode::RawTools
+            && self.catalog.descriptors().iter().any(|d| d.id == name)
+        {
+            return Err(format!(
+                "Extension tool `{name}` collides with registered command ID in raw-tools mode"
+            ));
+        }
         self.extensions.push(handler);
         Ok(())
     }

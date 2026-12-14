@@ -575,6 +575,19 @@ fn host_extension_rejects_reserved_collisions_and_returns_inline_png() {
             .is_err()
     );
 
+    // In RawTools mode, registering an extension whose name collides with a command ID must fail.
+    let raw_registry = SyntheticRegistry::with_command_count(5);
+    let mut raw_server = CatalogMcpServer::with_config(
+        raw_registry.clone(),
+        raw_registry,
+        CatalogServerConfig::default().with_raw_tools(true),
+    );
+    assert!(
+        raw_server
+            .register_extension(Arc::new(CollidingExtension("sketch.op_000")))
+            .is_err()
+    );
+
     let replies = run_stdio_exchange(
         &mut server,
         &[
@@ -712,4 +725,36 @@ fn ipc_unix_bridge_advertises_command_catalog_and_forwards_ui_and_domain_tools()
     assert_eq!(exec_json["observation"]["radius"], 7);
 
     server.shutdown();
+
+    // Restart on the same socket path WITHOUT command catalog -> bridge must invalidate its
+    // capability cache on reconnect so `cmd_catalog`/`cmd_exec` are no longer advertised.
+    let ui_only = AgentRegistry::new();
+    ui_only.set_app_name("cadio");
+    let server2 = IpcServer::bind(&sock_path, ui_only).unwrap();
+
+    // Trigger reconnect via a read-only UI call (`nsh_snapshot`).
+    let snap2 = bridge
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "nsh_snapshot", "arguments": {} }
+        }))
+        .unwrap();
+    assert_eq!(snap2["result"]["isError"], false);
+
+    let list2 = bridge
+        .handle_message(json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {} }))
+        .unwrap();
+    let listed2: Vec<&str> = list2["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(listed2.contains(&"nsh_snapshot"));
+    assert!(!listed2.contains(&"cmd_catalog"));
+    assert!(!listed2.contains(&"cmd_exec"));
+
+    server2.shutdown();
 }
