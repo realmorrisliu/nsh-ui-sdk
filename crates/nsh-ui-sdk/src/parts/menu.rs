@@ -400,20 +400,20 @@ impl MenuParts {
     }
 
     pub fn items(&self) -> Vec<MenuItem> {
-        untracked(|| (self.items)())
+        (self.items)()
     }
 
     pub fn is_open(&self) -> bool {
-        untracked(|| (self.get_open)())
+        (self.get_open)()
     }
 
     pub fn set_open(&self, next: bool) -> Result<(), String> {
         if next && self.disabled_fn.as_ref().is_some_and(|f| f()) {
             return Err("disabled".to_string());
         }
-        let prev = self.is_open();
+        let prev = untracked(|| self.is_open());
         with_agent_source(AgentChangeSource::Pointer, || (self.on_set_open)(next))?;
-        let after = self.is_open();
+        let after = untracked(|| self.is_open());
         if self.derived_signal {
             let _ = self.open_signal.try_set(after);
         }
@@ -430,12 +430,12 @@ impl MenuParts {
     }
 
     pub fn toggle(&self) -> Result<(), String> {
-        self.set_open(!self.is_open())
+        self.set_open(!untracked(|| self.is_open()))
     }
 
     /// Selects a menu item by key from UI interaction under `ChangeSource::Pointer`.
     pub fn select(&self, key: &str) -> Result<(), String> {
-        let items = self.items();
+        let items = untracked(|| self.items());
         let Some(matched) = items.iter().find(|item| item.key.eq_ignore_ascii_case(key)) else {
             return Err(format!("invalid-option:{key}"));
         };
@@ -548,8 +548,7 @@ impl MenuParts {
         let items_state = Arc::clone(&self.items);
         let key_state = key.clone();
 
-        let item_confirm = self
-            .items()
+        let item_confirm = untracked(|| self.items())
             .into_iter()
             .find(|i| i.key == key)
             .and_then(|i| i.confirm);

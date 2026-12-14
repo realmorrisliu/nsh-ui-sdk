@@ -270,13 +270,13 @@ impl CommandPaletteParts {
     }
 
     pub fn is_open(&self) -> bool {
-        untracked(|| (self.get_open)())
+        (self.get_open)()
     }
 
     pub fn open(&self) -> Result<(), String> {
-        let prev = self.is_open();
+        let prev = untracked(|| self.is_open());
         with_agent_source(AgentChangeSource::Pointer, || (self.on_set_open)(true))?;
-        let after = self.is_open();
+        let after = untracked(|| self.is_open());
         if self.derived_signal {
             let _ = self.open_signal.try_set(after);
         }
@@ -285,9 +285,9 @@ impl CommandPaletteParts {
     }
 
     pub fn close(&self) -> Result<(), String> {
-        let prev = self.is_open();
+        let prev = untracked(|| self.is_open());
         with_agent_source(AgentChangeSource::Pointer, || (self.on_set_open)(false))?;
-        let after = self.is_open();
+        let after = untracked(|| self.is_open());
         if self.derived_signal {
             let _ = self.open_signal.try_set(after);
         }

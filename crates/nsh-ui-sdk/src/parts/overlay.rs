@@ -123,16 +123,16 @@ impl PopoverParts {
     }
 
     pub fn is_open(&self) -> bool {
-        untracked(|| (self.get_open)())
+        (self.get_open)()
     }
 
     pub fn set_open(&self, next: bool) -> Result<(), String> {
         if next && self.disabled_fn.as_ref().is_some_and(|f| f()) {
             return Err("disabled".to_string());
         }
-        let prev = self.is_open();
+        let prev = untracked(|| self.is_open());
         with_agent_source(AgentChangeSource::Pointer, || (self.on_set_open)(next))?;
-        let after = self.is_open();
+        let after = untracked(|| self.is_open());
         if self.derived_signal {
             let _ = self.open_signal.try_set(after);
         }
@@ -149,7 +149,7 @@ impl PopoverParts {
     }
 
     pub fn toggle(&self) -> Result<(), String> {
-        self.set_open(!self.is_open())
+        self.set_open(!untracked(|| self.is_open()))
     }
 
     pub fn with_test_id(&self, test_id: impl Into<String>) -> Self {

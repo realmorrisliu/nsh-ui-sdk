@@ -150,13 +150,13 @@ impl DialogParts {
     }
 
     pub fn is_open(&self) -> bool {
-        untracked(|| (self.get_open)())
+        (self.get_open)()
     }
 
     pub fn set_open(&self, next: bool) {
-        let prev = self.is_open();
+        let prev = untracked(|| self.is_open());
         let _ = with_agent_source(AgentChangeSource::Pointer, || (self.on_set_open)(next));
-        let after = self.is_open();
+        let after = untracked(|| self.is_open());
         if self.derived_signal {
             let _ = self.open_signal.try_set(after);
         }
@@ -172,7 +172,7 @@ impl DialogParts {
     }
 
     pub fn toggle(&self) {
-        self.set_open(!self.is_open());
+        self.set_open(!untracked(|| self.is_open()));
     }
 
     /// Returns the attached `ElementRef` for the dialog trigger (for focus restore).
