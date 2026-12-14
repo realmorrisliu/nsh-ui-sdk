@@ -263,10 +263,11 @@ impl SortableListParts {
             return Ok(None);
         };
         let prev = self.order();
-        with_agent_source(AgentChangeSource::Pointer, || {
+        let res = with_agent_source(AgentChangeSource::Pointer, || {
             (self.on_reorder)(commit.order.clone())
-        })?;
+        });
         self.bump();
+        res?;
         let next = self.order();
         emit_user_diff(
             &self.handle,

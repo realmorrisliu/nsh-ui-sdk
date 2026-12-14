@@ -217,11 +217,16 @@ fn sync_palette_engine(
     items_fn: &Option<CommandItemsProvider>,
     rich_items: &Arc<Mutex<Vec<CommandPaletteItem>>>,
     engine: &Arc<Mutex<ListboxEngine<String>>>,
+    track_dependencies: bool,
 ) {
     let Some(provider) = items_fn else {
         return;
     };
-    let next_rich = untracked(|| provider());
+    let next_rich = if track_dependencies {
+        provider()
+    } else {
+        untracked(|| provider())
+    };
     let next_listbox: Vec<ListboxItem<String>> = next_rich
         .iter()
         .map(CommandPaletteItem::to_listbox_item)
@@ -249,6 +254,7 @@ pub struct CommandPaletteParts {
     items_fn: Option<CommandItemsProvider>,
     rich_items: Arc<Mutex<Vec<CommandPaletteItem>>>,
     engine: Arc<Mutex<ListboxEngine<String>>>,
+    revision: Signal<u64>,
     last_invoked: Arc<Mutex<Option<String>>>,
     input_ref: Arc<Mutex<Option<ElementRef>>>,
     handle: Option<AgentControlHandle>,
@@ -289,6 +295,7 @@ impl CommandPaletteParts {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .set_query("");
+        self.bump();
         emit_user_diff(&self.handle, "open", Value::Bool(prev), Value::Bool(after));
         Ok(())
     }
@@ -301,11 +308,21 @@ impl CommandPaletteParts {
         self.input_ref().focus();
     }
 
+    fn bump(&self) {
+        let next = untracked(|| self.revision.try_get()).unwrap_or(0) + 1;
+        let _ = self.revision.try_set(next);
+    }
+
     fn sync_items(&self) {
-        sync_palette_engine(&self.items_fn, &self.rich_items, &self.engine);
+        sync_palette_engine(&self.items_fn, &self.rich_items, &self.engine, false);
+    }
+
+    fn sync_items_tracked(&self) {
+        sync_palette_engine(&self.items_fn, &self.rich_items, &self.engine, true);
     }
 
     pub fn query(&self) -> String {
+        let _ = self.revision.try_get();
         self.engine
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -319,10 +336,12 @@ impl CommandPaletteParts {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .set_query(query);
+        self.bump();
     }
 
     pub fn highlighted(&self) -> Option<String> {
-        self.sync_items();
+        let _ = self.revision.try_get();
+        self.sync_items_tracked();
         self.engine
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -331,7 +350,8 @@ impl CommandPaletteParts {
     }
 
     pub fn filtered_keys(&self) -> Vec<String> {
-        self.sync_items();
+        let _ = self.revision.try_get();
+        self.sync_items_tracked();
         self.engine
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -343,8 +363,16 @@ impl CommandPaletteParts {
 
     /// Returns filtered [`CommandPaletteItem`] entries preserving metadata (`group`, `shortcut`, `disabled_reason`).
     pub fn filtered_items(&self) -> Vec<CommandPaletteItem> {
-        self.sync_items();
-        let keys = self.filtered_keys();
+        let _ = self.revision.try_get();
+        self.sync_items_tracked();
+        let keys: Vec<String> = self
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .filtered_items()
+            .into_iter()
+            .map(|item| item.key.clone())
+            .collect();
         let rich = self.rich_items.lock().unwrap_or_else(|e| e.into_inner());
         keys.into_iter()
             .filter_map(|key| rich.iter().find(|item| item.key == key).cloned())
@@ -353,11 +381,14 @@ impl CommandPaletteParts {
 
     pub fn move_highlight(&self, cmd: ListboxMove) -> Option<String> {
         self.sync_items();
-        self.engine
+        let hi = self
+            .engine
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .navigate(cmd)
-            .cloned()
+            .cloned();
+        self.bump();
+        hi
     }
 
     pub fn select(&self, key: &str) -> Result<(), String> {
@@ -468,6 +499,7 @@ pub fn use_command_palette_parts(config: CommandPalettePartsConfig) -> CommandPa
         initial_listbox,
         ListboxConfig::default(),
     )));
+    let revision = nsh_core::prelude::signal(0u64);
     let last_invoked: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let close_on_select = config.close_on_select;
     let close_on_escape = config.close_on_escape;
@@ -509,7 +541,7 @@ pub fn use_command_palette_parts(config: CommandPalettePartsConfig) -> CommandPa
         .closed(true)
         .reveals(true)
         .items_fn(move || {
-            sync_palette_engine(&items_fn_desc, &items_rich, &items_engine);
+            sync_palette_engine(&items_fn_desc, &items_rich, &items_engine, false);
             items_engine
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -525,7 +557,7 @@ pub fn use_command_palette_parts(config: CommandPalettePartsConfig) -> CommandPa
                 .collect()
         })
         .state_fn(move || {
-            sync_palette_engine(&state_items_fn, &state_rich, &state_engine);
+            sync_palette_engine(&state_items_fn, &state_rich, &state_engine, false);
             let mut map = BTreeMap::new();
             let guard = state_engine.lock().unwrap_or_else(|e| e.into_inner());
             map.insert(
@@ -568,7 +600,7 @@ pub fn use_command_palette_parts(config: CommandPalettePartsConfig) -> CommandPa
             let Some(q) = args.first().and_then(|v| v.as_str()) else {
                 return ActionOutcome::Error("invalid-args: expected string query".to_string());
             };
-            sync_palette_engine(&query_items_fn, &query_rich, &query_engine);
+            sync_palette_engine(&query_items_fn, &query_rich, &query_engine, false);
             query_engine
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -581,7 +613,7 @@ pub fn use_command_palette_parts(config: CommandPalettePartsConfig) -> CommandPa
                     "invalid-args: expected string command key".to_string(),
                 );
             };
-            sync_palette_engine(&sel_items_fn, &sel_rich, &sel_engine);
+            sync_palette_engine(&sel_items_fn, &sel_rich, &sel_engine, false);
             let matched = {
                 let guard = sel_engine.lock().unwrap_or_else(|e| e.into_inner());
                 guard
@@ -654,6 +686,7 @@ pub fn use_command_palette_parts(config: CommandPalettePartsConfig) -> CommandPa
         items_fn: config.items_fn,
         rich_items,
         engine,
+        revision,
         last_invoked,
         input_ref: Arc::new(Mutex::new(None)),
         handle,
