@@ -257,6 +257,12 @@ impl ComboboxParts {
 
     /// Selects a combobox item from UI interaction under `ChangeSource::Pointer`.
     pub fn select(&self, key: &str) -> Result<(), String> {
+        if untracked(|| (self.items)())
+            .iter()
+            .any(|i| i.value == key && i.is_disabled())
+        {
+            return Err(format!("disabled-option:{key}"));
+        }
         let prev = untracked(|| (self.get)()).map_or(Value::Null, Value::String);
         with_agent_source(AgentChangeSource::Pointer, || (self.on_select)(key))?;
         let next = untracked(|| (self.get)()).map_or(Value::Null, Value::String);
@@ -524,6 +530,10 @@ impl ComboboxParts {
         let node = element_ref();
         let get_state = Arc::clone(&self.get);
         let key_state = key.clone();
+        let items_state = Arc::clone(&self.items);
+        let key_items_state = key.clone();
+        let items_disabled = Arc::clone(&self.items);
+        let key_disabled = key.clone();
         let get_current = Arc::clone(&self.get);
         let key_current = key.clone();
         let this_press = self.clone();
@@ -535,6 +545,11 @@ impl ComboboxParts {
             key,
             node,
             RovingItemOptions::new()
+                .disabled(move || {
+                    items_disabled()
+                        .iter()
+                        .any(|i| i.value == key_disabled && i.is_disabled())
+                })
                 .current(move || get_current().as_deref() == Some(&key_current))
                 .on_activate(move || {
                     let _ = this_act.select(&key_act);
@@ -547,6 +562,9 @@ impl ComboboxParts {
             .label(label)
             .accessibility_state(move || AccessibilityState {
                 selected: get_state().as_deref() == Some(&key_state),
+                disabled: items_state()
+                    .iter()
+                    .any(|i| i.value == key_items_state && i.is_disabled()),
                 ..Default::default()
             })
             .on_press(move || {
