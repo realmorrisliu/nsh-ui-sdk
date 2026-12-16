@@ -120,6 +120,20 @@ impl AgentCoreHarness {
         F: FnOnce() -> (E, T) + 'static,
         E: IntoElement + 'static,
     {
+        Self::mount_with_tokens(None, build)
+    }
+
+    /// Mounts a component builder inside `Core<ApproxTextEngine>` with optional
+    /// initial [`nsh_core::element::Tokens`] applied to the root before the
+    /// first layout/render pass.
+    pub fn mount_with_tokens<T: 'static, F, E>(
+        tokens: Option<nsh_core::element::Tokens>,
+        build: F,
+    ) -> (Self, T)
+    where
+        F: FnOnce() -> (E, T) + 'static,
+        E: IntoElement + 'static,
+    {
         let registry = AgentRegistry::new();
         let state_slot: Rc<RefCell<Option<T>>> = Rc::new(RefCell::new(None));
         let state_capture = Rc::clone(&state_slot);
@@ -137,7 +151,12 @@ impl AgentCoreHarness {
         });
 
         let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
-        core.mount_root(&Root::new::<core_harness::CoreHarnessRoot>(|| ()));
+        let mut root = Root::new::<core_harness::CoreHarnessRoot>(|| ());
+        if let Some(tokens) = tokens {
+            core.set_tokens(tokens.clone());
+            root = root.tokens(tokens);
+        }
+        core.mount_root(&root);
         core.commit();
 
         let state = state_slot

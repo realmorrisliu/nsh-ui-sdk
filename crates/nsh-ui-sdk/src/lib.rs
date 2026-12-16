@@ -21,6 +21,8 @@ pub mod agent;
 #[cfg(feature = "base")]
 pub mod base;
 pub mod behaviors;
+#[cfg(feature = "ely")]
+pub mod ely;
 pub mod focus;
 #[cfg(all(feature = "ipc-unix", unix))]
 pub mod ipc;
@@ -50,6 +52,11 @@ pub use base::{
 pub use behaviors::{
     AgentLayerStack, SelectionHandle, TypeaheadHandle, provide_layer_stack, use_layer_stack,
     use_selection, use_typeahead,
+};
+#[cfg(feature = "ely")]
+pub use ely::{
+    ely_button, ely_dialog, ely_inspector, ely_number_field, ely_select, ely_slider, ely_switch,
+    ely_tabs, ely_text_field,
 };
 pub use focus::{
     FocusDismissSource, FocusRestorePolicy, FocusScopeHandle, FocusScopeOptions,
