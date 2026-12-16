@@ -44,61 +44,68 @@ impl AgentChoice for UnitSystem {
 #[test]
 fn ely_workbench_adapters_register_and_roundtrip_via_agent_bridge() {
     let tokens = ely_nsh_base::theme::tokens("orthographic").expect("orthographic theme");
-    let (mut harness, clicks) = AgentCoreHarness::mount_with_tokens(Some(tokens), || {
-        let clicks = signal(0u32);
-        let grid = signal(true);
-        let name = signal("Motor Plate".to_string());
-        let width = signal(46.0_f64);
-        let opacity = signal(50.0_f64);
-        let unit = signal(UnitSystem::Mm);
-        let tab = signal(0u32);
-        let confirm_open = signal(false);
-        let inspector_values = signal(vec!["46.0".to_string(), "6.0".to_string()]);
+    let (mut harness, (clicks, deleted)) =
+        AgentCoreHarness::mount_with_tokens(Some(tokens), || {
+            let clicks = signal(0u32);
+            let deleted = signal(0u32);
+            let grid = signal(true);
+            let name = signal("Motor Plate".to_string());
+            let width = signal(46.0_f64);
+            let opacity = signal(50.0_f64);
+            let unit = signal(UnitSystem::Mm);
+            let tab = signal(0u32);
+            let confirm_open = signal(false);
+            let inspector_values = signal(vec!["46.0".to_string(), "6.0".to_string()]);
 
-        let root = view()
-            .child(
-                ely_button("Rebuild", move || clicks.update(|n| *n += 1))
-                    .variant(ButtonVariant::Primary)
-                    .size(Size::Small),
-            )
-            .child(ely_switch("Show Grid", grid).size(Size::Small))
-            .child(ely_text_field("Part Name", name).size(Size::Small))
-            .child(
-                ely_number_field("Width", width, NumberRange::new(1.0, 200.0, 0.5))
-                    .variant(NumberFieldVariant::Unit)
-                    .units(vec!["mm".into(), "in".into()])
-                    .size(Size::Small),
-            )
-            .child(ely_slider(
-                "Opacity",
-                opacity,
-                NumberRange::new(0.0, 100.0, 5.0),
-            ))
-            .child(ely_select("Units", unit).size(Size::Small))
-            .child(ely_tabs(
-                "Workspace",
-                vec!["Model".into(), "Code".into(), "Review".into()],
-                tab,
-            ))
-            .child(ely_dialog(
-                "Confirm Reset",
-                confirm_open,
-                text("Reset all parameters?"),
-            ))
-            .child(ely_inspector(
-                "Parameters",
-                vec!["Dimensions".into()],
-                vec![2],
-                vec!["Width".into(), "Thickness".into()],
-                inspector_values,
-            ));
-        (root, clicks)
-    });
+            let root = view()
+                .child(
+                    ely_button("Rebuild", move || clicks.update(|n| *n += 1))
+                        .map(|b| b.variant(ButtonVariant::Primary).size(Size::Small)),
+                )
+                .child(
+                    ely_button("Delete", move || deleted.update(|n| *n += 1))
+                        .disabled(true)
+                        .map(|b| b.size(Size::Small)),
+                )
+                .child(ely_switch("Show Grid", grid).map(|s| s.size(Size::Small)))
+                .child(ely_text_field("Part Name", name).map(|f| f.size(Size::Small)))
+                .child(
+                    ely_number_field("Width", width, NumberRange::new(1.0, 200.0, 0.5)).map(|n| {
+                        n.variant(NumberFieldVariant::Unit)
+                            .units(vec!["mm".into(), "in".into()])
+                            .size(Size::Small)
+                    }),
+                )
+                .child(ely_slider(
+                    "Opacity",
+                    opacity,
+                    NumberRange::new(0.0, 100.0, 5.0),
+                ))
+                .child(ely_select("Units", unit).map(|s| s.size(Size::Small)))
+                .child(ely_tabs(
+                    "Workspace",
+                    vec!["Model".into(), "Code".into(), "Review".into()],
+                    tab,
+                ))
+                .child(ely_dialog(
+                    "Confirm Reset",
+                    confirm_open,
+                    text("Reset all parameters?"),
+                ))
+                .child(ely_inspector(
+                    "Parameters",
+                    vec!["Dimensions".into()],
+                    vec![2],
+                    vec!["Width".into(), "Thickness".into()],
+                    inspector_values,
+                ));
+            (root, (clicks, deleted))
+        });
 
     let snap = harness.snapshot(AgentSnapshotOptions::default());
     assert!(
-        snap.len() >= 9,
-        "expected all 9 ely adapters registered, got {}",
+        snap.len() >= 10,
+        "expected all 10 ely adapters registered, got {}",
         snap.len()
     );
 
@@ -111,6 +118,7 @@ fn ely_workbench_adapters_register_and_roundtrip_via_agent_bridge() {
     };
 
     let btn_id = find("button", "Rebuild");
+    let del_id = find("button", "Delete");
     let switch_id = find("switch", "Show Grid");
     let input_id = find("input", "Part Name");
     let num_id = find("number-field", "Width");
@@ -119,6 +127,11 @@ fn ely_workbench_adapters_register_and_roundtrip_via_agent_bridge() {
     let tabs_id = find("tabs", "Workspace");
     let dialog_id = find("dialog", "Confirm Reset");
     let inspector_id = find("inspector", "Parameters");
+
+    // Disabled button must reject agent activation and skip the callback.
+    let disabled_res = harness.act(&[AgentStep::new(&del_id, "press")]);
+    assert!(!disabled_res[0].ok, "disabled button should reject press");
+    assert_eq!(harness.with_agent(move |_| deleted.get_untracked()), 0);
 
     let observed = Arc::new(Mutex::new(Vec::<ObservedChange>::new()));
     let observed_capture = Arc::clone(&observed);

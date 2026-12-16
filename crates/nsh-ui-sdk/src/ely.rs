@@ -2,13 +2,14 @@
 //! built-in Semantic Agent Bridge (`nsh-agent/0.3`) registration
 //! (`feature = "ely"`).
 //!
-//! Each helper returns the native `ely_nsh_base::*Element` builder so callers
-//! retain full access to `.variant(...)`, `.size(...)`, `.disabled(...)`, and
-//! other styled props while exposing structured state and actions to
-//! [`AgentRegistry`](crate::AgentRegistry).
+//! Disableable helpers return [`ElyControl<E>`], which synchronizes
+//! [`.disabled(...)`](ElyControl::disabled) across both the native
+//! `ely_nsh_base` element and [`AgentRegistry`](crate::AgentRegistry), while
+//! exposing [`.map(...)`](ElyControl::map) for `.variant(...)`, `.size(...)`,
+//! `.units(...)`, and other styled props.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use ely_nsh_base::{
     ButtonElement, DialogElement, InspectorElement, InspectorEvent, NumberFieldElement,
@@ -20,51 +21,259 @@ use nsh_core::prelude::*;
 use nsh_ui_agent::{ActionOutcome, AgentChoice, AgentItem, ComponentDescriptor};
 use serde_json::Value;
 
-use crate::{
-    clamp_and_snap, register_control, use_agent_action, use_agent_choice, use_agent_input,
-    use_agent_switch,
-};
+use crate::{IntoBoolGetter, clamp_and_snap, register_control};
 
-/// Renders an [`ely_nsh_base::Button`] paired with ambient [`use_agent_action`]
-/// registration.
-pub fn ely_button<F>(label: impl Into<SharedString>, on_press: F) -> ButtonElement
+type SharedDisabled = Arc<RwLock<Arc<dyn Fn() -> bool + Send + Sync>>>;
+
+fn new_shared_disabled() -> SharedDisabled {
+    Arc::new(RwLock::new(Arc::new(|| false)))
+}
+
+fn eval_disabled(slot: &SharedDisabled) -> bool {
+    let getter = slot
+        .read()
+        .map(|guard| Arc::clone(&*guard))
+        .unwrap_or_else(|poisoned| Arc::clone(&*poisoned.into_inner()));
+    getter()
+}
+
+/// Sealed helper trait for `ely_nsh_base` elements that accept a reactive
+/// `disabled` prop.
+pub trait ElyDisableable: IntoElement + Sized {
+    /// Applies a reactive disabled getter to the underlying element.
+    fn apply_disabled(self, disabled: impl Fn() -> bool + Send + Sync + 'static) -> Self;
+}
+
+impl ElyDisableable for ButtonElement {
+    fn apply_disabled(self, disabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.disabled(disabled)
+    }
+}
+
+impl ElyDisableable for SwitchElement {
+    fn apply_disabled(self, disabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.disabled(disabled)
+    }
+}
+
+impl ElyDisableable for TextFieldElement {
+    fn apply_disabled(self, disabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.disabled(disabled)
+    }
+}
+
+impl ElyDisableable for NumberFieldElement {
+    fn apply_disabled(self, disabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.disabled(disabled)
+    }
+}
+
+impl ElyDisableable for SliderElement {
+    fn apply_disabled(self, disabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.disabled(disabled)
+    }
+}
+
+impl ElyDisableable for SelectElement {
+    fn apply_disabled(self, disabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.disabled(disabled)
+    }
+}
+
+/// Wraps an `ely_nsh_base` element so `.disabled(...)` stays synchronized with
+/// its registered [`AgentRegistry`](crate::AgentRegistry) semantic control.
+pub struct ElyControl<E: ElyDisableable> {
+    element: E,
+    disabled: SharedDisabled,
+}
+
+impl<E: ElyDisableable> ElyControl<E> {
+    fn new(element: E, disabled: SharedDisabled) -> Self {
+        let disabled_for_ui = Arc::clone(&disabled);
+        Self {
+            element: element.apply_disabled(move || eval_disabled(&disabled_for_ui)),
+            disabled,
+        }
+    }
+
+    /// Synchronizes disabled state across both the rendered `ely_nsh_base`
+    /// element and the semantic Agent Bridge control.
+    pub fn disabled(self, disabled: impl IntoBoolGetter) -> Self {
+        let (_sig, getter) = disabled.into_bool_getter();
+        if let Ok(mut guard) = self.disabled.write() {
+            *guard = getter;
+        }
+        self
+    }
+
+    /// Customizes the underlying `ely_nsh_base` element (for example
+    /// `.variant(...)`, `.size(...)`, `.units(...)`, `.placeholder(...)`).
+    pub fn map(mut self, f: impl FnOnce(E) -> E) -> Self {
+        self.element = f(self.element);
+        self
+    }
+}
+
+impl<E: ElyDisableable> IntoElement for ElyControl<E> {
+    fn into_element(self) -> AnyElement {
+        self.element.into_element()
+    }
+}
+
+/// Renders an [`ely_nsh_base::Button`] paired with semantic `"button"`
+/// registration (`press`) and synchronized `.disabled(...)` state.
+pub fn ely_button<F>(label: impl Into<SharedString>, on_press: F) -> ElyControl<ButtonElement>
 where
     F: Fn() + Send + Sync + 'static,
 {
     let label = label.into();
+    let disabled = new_shared_disabled();
+    let disabled_for_agent = Arc::clone(&disabled);
     let on_press_agent = Arc::new(on_press);
     let on_press_ui = Arc::clone(&on_press_agent);
-    use_agent_action(label.to_string(), move || {
-        on_press_agent();
-        ActionOutcome::Ok
-    });
-    button().label(label).on_press(move || on_press_ui())
+    register_control(
+        ComponentDescriptor::new("button")
+            .label(label.to_string())
+            .disabled_fn(move || eval_disabled(&disabled_for_agent))
+            .action("press", move |_| {
+                on_press_agent();
+                ActionOutcome::Ok
+            }),
+    );
+    ElyControl::new(
+        button().label(label).on_press(move || on_press_ui()),
+        disabled,
+    )
 }
 
-/// Renders an [`ely_nsh_base::Switch`] paired with ambient [`use_agent_switch`]
-/// registration.
-pub fn ely_switch(label: impl Into<SharedString>, checked: Signal<bool>) -> SwitchElement {
+/// Renders an [`ely_nsh_base::Switch`] paired with semantic `"switch"`
+/// registration (`toggle`, `setChecked`) and synchronized `.disabled(...)`
+/// state.
+pub fn ely_switch(
+    label: impl Into<SharedString>,
+    checked: Signal<bool>,
+) -> ElyControl<SwitchElement> {
     let label = label.into();
-    use_agent_switch(label.to_string(), checked);
-    switch()
-        .label(label)
-        .checked(move || checked.get())
-        .on_change(move |next: &bool| {
-            checked.set(*next);
-        })
+    let disabled = new_shared_disabled();
+    let disabled_for_agent = Arc::clone(&disabled);
+    let handle = register_control(
+        ComponentDescriptor::new("switch")
+            .label(label.to_string())
+            .controlled_keys(["checked"])
+            .disabled_fn(move || eval_disabled(&disabled_for_agent))
+            .state_fn(move || {
+                let mut map = BTreeMap::new();
+                if let Some(v) = untracked(|| checked.try_get()) {
+                    map.insert("checked".to_string(), Value::Bool(v));
+                }
+                map
+            })
+            .action("toggle", move |_| {
+                let next = !untracked(|| checked.try_get()).unwrap_or(false);
+                checked.set(next);
+                ActionOutcome::Ok
+            })
+            .action("setChecked", move |args| {
+                let Some(next) = args.first().and_then(Value::as_bool) else {
+                    return ActionOutcome::Error("expected boolean".to_string());
+                };
+                checked.set(next);
+                ActionOutcome::Ok
+            }),
+    );
+
+    if let Some(handle) = handle {
+        let prev = stored(untracked(|| checked.try_get()));
+        effect(move || {
+            let next = checked.try_get();
+            if let Some(old) = prev.replace(next)
+                && let Some(curr) = next
+                && old != curr
+            {
+                handle.emit_change_auto(
+                    "checked",
+                    Value::Bool(curr),
+                    Value::Bool(old),
+                    "signal-change",
+                    nsh_ui_agent::ChangeSource::Pointer,
+                );
+            }
+        });
+    }
+
+    ElyControl::new(
+        switch()
+            .label(label)
+            .checked(move || checked.get())
+            .on_change(move |next: &bool| {
+                checked.set(*next);
+            }),
+        disabled,
+    )
 }
 
-/// Renders an [`ely_nsh_base::TextField`] paired with ambient
-/// [`use_agent_input`] registration.
-pub fn ely_text_field(label: impl Into<SharedString>, value: Signal<String>) -> TextFieldElement {
+/// Renders an [`ely_nsh_base::TextField`] paired with semantic `"input"`
+/// registration (`setValue`, `clear`) and synchronized `.disabled(...)` state.
+pub fn ely_text_field(
+    label: impl Into<SharedString>,
+    value: Signal<String>,
+) -> ElyControl<TextFieldElement> {
     let label = label.into();
-    use_agent_input(label.to_string(), value);
-    text_field()
-        .label(label)
-        .value(move || SharedString::from(value.get()))
-        .on_change(move |next: &String| {
-            value.set(next.clone());
-        })
+    let disabled = new_shared_disabled();
+    let disabled_for_agent = Arc::clone(&disabled);
+    let handle = register_control(
+        ComponentDescriptor::new("input")
+            .label(label.to_string())
+            .controlled_keys(["value"])
+            .disabled_fn(move || eval_disabled(&disabled_for_agent))
+            .state_fn(move || {
+                let mut map = BTreeMap::new();
+                if let Some(v) = untracked(|| value.try_get()) {
+                    map.insert("value".to_string(), Value::String(v));
+                }
+                map
+            })
+            .action("setValue", move |args| {
+                let Some(next) = args.first().and_then(Value::as_str) else {
+                    return ActionOutcome::Error("expected string".to_string());
+                };
+                value.set(next.to_string());
+                ActionOutcome::Ok
+            })
+            .action("clear", move |_| {
+                value.set(String::new());
+                ActionOutcome::Ok
+            }),
+    );
+
+    if let Some(handle) = handle {
+        let prev = stored(untracked(|| value.try_get()));
+        effect(move || {
+            let next = value.try_get();
+            if let Some(old) = prev.replace(next.clone())
+                && let Some(curr) = next
+                && old != curr
+            {
+                handle.emit_change_auto(
+                    "value",
+                    Value::String(curr),
+                    Value::String(old),
+                    "signal-change",
+                    nsh_ui_agent::ChangeSource::Pointer,
+                );
+            }
+        });
+    }
+
+    ElyControl::new(
+        text_field()
+            .label(label)
+            .value(move || SharedString::from(value.get()))
+            .on_change(move |next: &String| {
+                value.set(next.clone());
+            }),
+        disabled,
+    )
 }
 
 fn register_numeric_control(
@@ -72,6 +281,7 @@ fn register_numeric_control(
     label: String,
     value: Signal<f64>,
     range: NumberRange,
+    disabled: SharedDisabled,
 ) {
     let step = if range.step > 0.0 { range.step } else { 1.0 };
     let min = range.min;
@@ -80,6 +290,7 @@ fn register_numeric_control(
         ComponentDescriptor::new(kind)
             .label(label)
             .controlled_keys(["value"])
+            .disabled_fn(move || eval_disabled(&disabled))
             .state_fn(move || {
                 let mut map = BTreeMap::new();
                 if let Some(v) = untracked(|| value.try_get()) {
@@ -152,53 +363,123 @@ fn register_numeric_control(
 
 /// Renders an [`ely_nsh_base::NumberField`] synchronized with `value` and
 /// registered as a semantic `"number-field"` control (`setValue`, `increment`,
-/// `decrement`).
+/// `decrement`) with synchronized `.disabled(...)` state.
 pub fn ely_number_field(
     label: impl Into<SharedString>,
     value: Signal<f64>,
     range: NumberRange,
-) -> NumberFieldElement {
+) -> ElyControl<NumberFieldElement> {
     let label = label.into();
-    register_numeric_control("number-field", label.to_string(), value, range.clone());
-    number_field()
-        .label(label)
-        .range(range)
-        .value(move || value.get())
-        .on_change(move |next: &f64| {
-            value.set(*next);
-        })
+    let disabled = new_shared_disabled();
+    register_numeric_control(
+        "number-field",
+        label.to_string(),
+        value,
+        range.clone(),
+        Arc::clone(&disabled),
+    );
+    ElyControl::new(
+        number_field()
+            .label(label)
+            .range(range)
+            .value(move || value.get())
+            .on_change(move |next: &f64| {
+                value.set(*next);
+            }),
+        disabled,
+    )
 }
 
 /// Renders a single-thumb [`ely_nsh_base::Slider`] synchronized with `value`
 /// and registered as a semantic `"slider"` control (`setValue`, `increment`,
-/// `decrement`).
+/// `decrement`) with synchronized `.disabled(...)` state.
 pub fn ely_slider(
     label: impl Into<SharedString>,
     value: Signal<f64>,
     range: NumberRange,
-) -> SliderElement {
+) -> ElyControl<SliderElement> {
     let label = label.into();
-    register_numeric_control("slider", label.to_string(), value, range.clone());
-    slider()
-        .label(label)
-        .range(range)
-        .value(move || vec![value.get()])
-        .on_change(move |vals: &Vec<f64>| {
-            if let Some(&v) = vals.first() {
-                value.set(v);
-            }
-        })
+    let disabled = new_shared_disabled();
+    register_numeric_control(
+        "slider",
+        label.to_string(),
+        value,
+        range.clone(),
+        Arc::clone(&disabled),
+    );
+    ElyControl::new(
+        slider()
+            .label(label)
+            .range(range)
+            .value(move || vec![value.get()])
+            .on_change(move |vals: &Vec<f64>| {
+                if let Some(&v) = vals.first() {
+                    value.set(v);
+                }
+            }),
+        disabled,
+    )
 }
 
 /// Renders an [`ely_nsh_base::Select`] synchronized with any [`AgentChoice`]
-/// enum signal and registered via [`use_agent_choice`].
+/// enum signal and registered as a semantic `"select"` control with
+/// synchronized `.disabled(...)` state.
 pub fn ely_select<T: AgentChoice>(
     label: impl Into<SharedString>,
     value: Signal<T>,
-) -> SelectElement {
+) -> ElyControl<SelectElement> {
     let label = label.into();
-    use_agent_choice("select", label.to_string(), value);
-    let items: Vec<SelectItem> = T::agent_items()
+    let disabled = new_shared_disabled();
+    let disabled_for_agent = Arc::clone(&disabled);
+    let choices = T::agent_items();
+    let handle = register_control(
+        ComponentDescriptor::new("select")
+            .label(label.to_string())
+            .closed(true)
+            .items(choices.clone())
+            .controlled_keys(["value"])
+            .disabled_fn(move || eval_disabled(&disabled_for_agent))
+            .state_fn(move || {
+                let mut map = BTreeMap::new();
+                if let Some(v) = untracked(|| value.try_get()) {
+                    map.insert("value".to_string(), Value::String(v.to_wire().to_string()));
+                }
+                map
+            })
+            .action("select", move |args| {
+                let Some(raw) = args.first().and_then(Value::as_str) else {
+                    return ActionOutcome::Error("expected option string".to_string());
+                };
+                let Some(choice) = T::from_wire(raw) else {
+                    return ActionOutcome::Error(format!("unknown option: {raw}"));
+                };
+                value.set(choice);
+                ActionOutcome::Ok
+            }),
+    );
+
+    if let Some(handle) = handle {
+        let prev = stored(untracked(|| {
+            value.try_get().map(|v| v.to_wire().to_string())
+        }));
+        effect(move || {
+            let next = value.try_get().map(|v| v.to_wire().to_string());
+            if let Some(old) = prev.replace(next.clone())
+                && let Some(curr) = next
+                && old != curr
+            {
+                handle.emit_change_auto(
+                    "value",
+                    Value::String(curr),
+                    Value::String(old),
+                    "signal-change",
+                    nsh_ui_agent::ChangeSource::Pointer,
+                );
+            }
+        });
+    }
+
+    let items: Vec<SelectItem> = choices
         .into_iter()
         .map(|item| {
             SelectItem::new(
@@ -208,15 +489,18 @@ pub fn ely_select<T: AgentChoice>(
             .disabled(item.disabled.unwrap_or(false))
         })
         .collect();
-    select()
-        .label(label)
-        .items(items)
-        .value(move || Some(SharedString::from(value.get().to_wire())))
-        .on_change(move |raw: &String| {
-            if let Some(choice) = T::from_wire(raw) {
-                value.set(choice);
-            }
-        })
+    ElyControl::new(
+        select()
+            .label(label)
+            .items(items)
+            .value(move || Some(SharedString::from(value.get().to_wire())))
+            .on_change(move |raw: &String| {
+                if let Some(choice) = T::from_wire(raw) {
+                    value.set(choice);
+                }
+            }),
+        disabled,
+    )
 }
 
 /// Renders [`ely_nsh_base::Tabs`] synchronized with a zero-based `active` tab

@@ -124,6 +124,12 @@ pub trait IntoBoolGetter {
     fn into_bool_getter(self) -> (Option<Signal<bool>>, BoolGetter);
 }
 
+impl IntoBoolGetter for bool {
+    fn into_bool_getter(self) -> (Option<Signal<bool>>, BoolGetter) {
+        (None, Arc::new(move || self))
+    }
+}
+
 impl IntoBoolGetter for Signal<bool> {
     fn into_bool_getter(self) -> (Option<Signal<bool>>, BoolGetter) {
         (

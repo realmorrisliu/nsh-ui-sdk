@@ -55,8 +55,8 @@ pub use behaviors::{
 };
 #[cfg(feature = "ely")]
 pub use ely::{
-    ely_button, ely_dialog, ely_inspector, ely_number_field, ely_select, ely_slider, ely_switch,
-    ely_tabs, ely_text_field,
+    ElyControl, ely_button, ely_dialog, ely_inspector, ely_number_field, ely_select, ely_slider,
+    ely_switch, ely_tabs, ely_text_field,
 };
 pub use focus::{
     FocusDismissSource, FocusRestorePolicy, FocusScopeHandle, FocusScopeOptions,
