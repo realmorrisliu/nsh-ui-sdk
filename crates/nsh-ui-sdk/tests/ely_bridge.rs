@@ -1,11 +1,13 @@
 #![cfg(feature = "ely")]
 
+use std::sync::{Arc, Mutex};
+
 use ely_nsh_base::{ButtonVariant, NumberFieldVariant, NumberRange, Size};
 use nsh_core::prelude::*;
 use nsh_ui_sdk::{
-    AgentChoice, AgentCoreHarness, AgentItem, AgentSnapshotOptions, AgentStep, ely_button,
-    ely_dialog, ely_inspector, ely_number_field, ely_select, ely_slider, ely_switch, ely_tabs,
-    ely_text_field,
+    AgentChoice, AgentCoreHarness, AgentItem, AgentSnapshotOptions, AgentStep, ObserveOptions,
+    ObservedChange, ely_button, ely_dialog, ely_inspector, ely_number_field, ely_select,
+    ely_slider, ely_switch, ely_tabs, ely_text_field,
 };
 use serde_json::json;
 
@@ -118,6 +120,21 @@ fn ely_workbench_adapters_register_and_roundtrip_via_agent_bridge() {
     let dialog_id = find("dialog", "Confirm Reset");
     let inspector_id = find("inspector", "Parameters");
 
+    let observed = Arc::new(Mutex::new(Vec::<ObservedChange>::new()));
+    let observed_capture = Arc::clone(&observed);
+    let _guard = harness.registry().observe(
+        move |change| {
+            observed_capture
+                .lock()
+                .expect("lock observed")
+                .push(change.clone());
+        },
+        ObserveOptions {
+            r#ref: Some(inspector_id.clone()),
+            ..Default::default()
+        },
+    );
+
     let results = harness.act(&[
         AgentStep::new(&btn_id, "press"),
         AgentStep::new(&switch_id, "setChecked").with_args(vec![json!(false)]),
@@ -155,4 +172,18 @@ fn ely_workbench_adapters_register_and_roundtrip_via_agent_bridge() {
     assert_eq!(state_of(&tabs_id)["value"], json!("1"));
     assert_eq!(state_of(&dialog_id)["open"], json!(true));
     assert_eq!(state_of(&inspector_id)["values"]["Thickness"], json!("8.0"));
+
+    let changes = observed.lock().expect("lock observed");
+    let inspector_change = changes
+        .iter()
+        .find(|c| c.key == "values")
+        .expect("inspector values change observed");
+    assert_eq!(
+        inspector_change.value,
+        json!({"Width": "46.0", "Thickness": "8.0"})
+    );
+    assert_eq!(
+        inspector_change.previous,
+        json!({"Width": "46.0", "Thickness": "6.0"})
+    );
 }

@@ -357,6 +357,16 @@ pub fn ely_dialog(
         .child(content)
 }
 
+fn inspector_values_object(field_names: &[String], vals: &[String]) -> Value {
+    let mut fields_map = serde_json::Map::new();
+    for (idx, name) in field_names.iter().enumerate() {
+        if let Some(v) = vals.get(idx) {
+            fields_map.insert(name.clone(), Value::String(v.clone()));
+        }
+    }
+    Value::Object(fields_map)
+}
+
 /// Renders an [`ely_nsh_base::Inspector`] synchronized with `values` and
 /// registered as a semantic `"inspector"` control (`setField(field_or_index, value)`).
 pub fn ely_inspector(
@@ -369,6 +379,7 @@ pub fn ely_inspector(
     let label = label.into();
     let field_names: Vec<String> = fields.iter().map(ToString::to_string).collect();
     let names_for_state = field_names.clone();
+    let names_for_observe = field_names.clone();
     let items: Vec<AgentItem> = field_names
         .iter()
         .enumerate()
@@ -383,13 +394,10 @@ pub fn ely_inspector(
             .state_fn(move || {
                 let mut map = BTreeMap::new();
                 if let Some(vals) = untracked(|| values.try_get()) {
-                    let mut fields_map = serde_json::Map::new();
-                    for (idx, name) in names_for_state.iter().enumerate() {
-                        if let Some(v) = vals.get(idx) {
-                            fields_map.insert(name.clone(), Value::String(v.clone()));
-                        }
-                    }
-                    map.insert("values".to_string(), Value::Object(fields_map));
+                    map.insert(
+                        "values".to_string(),
+                        inspector_values_object(&names_for_state, &vals),
+                    );
                 }
                 map
             })
@@ -434,8 +442,8 @@ pub fn ely_inspector(
             {
                 handle.emit_change_auto(
                     "values",
-                    Value::from(curr),
-                    Value::from(old),
+                    inspector_values_object(&names_for_observe, &curr),
+                    inspector_values_object(&names_for_observe, &old),
                     "signal-change",
                     nsh_ui_agent::ChangeSource::Pointer,
                 );
