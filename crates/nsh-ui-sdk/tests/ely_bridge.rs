@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 use ely_nsh_base::{ButtonVariant, NumberFieldVariant, NumberRange, Size};
 use nsh_core::prelude::*;
 use nsh_ui_sdk::{
-    AgentChoice, AgentCoreHarness, AgentItem, AgentSnapshotOptions, AgentStep, ObserveOptions,
-    ObservedChange, ely_button, ely_dialog, ely_inspector, ely_number_field, ely_select,
-    ely_slider, ely_switch, ely_tabs, ely_text_field,
+    AgentChoice, AgentCoreHarness, AgentItem, AgentScope, AgentSnapshotOptions, AgentStep,
+    ObserveOptions, ObservedChange, REDACTED, ely_button, ely_dialog, ely_inspector,
+    ely_number_field, ely_select, ely_slider, ely_switch, ely_tabs, ely_text_field,
+    with_agent_scope,
 };
 use serde_json::json;
 
@@ -247,4 +248,23 @@ fn ely_adapters_support_explicit_stable_ids() {
     assert_eq!(harness.with_agent(move |_| width.get_untracked()), 42.0);
     assert_eq!(harness.with_agent(move |_| tab.get_untracked()), 1);
     assert!(harness.with_agent(move |_| confirm_open.get_untracked()));
+}
+
+#[test]
+fn ely_adapters_preserve_construction_time_agent_scope() {
+    let tokens = ely_nsh_base::theme::tokens("orthographic").expect("orthographic theme");
+    let (mut harness, _token) = AgentCoreHarness::mount_with_tokens(Some(tokens), || {
+        let token = signal("sk-live-secret".to_string());
+        let root = view().child(with_agent_scope(AgentScope::new().secret(true), || {
+            ely_text_field("API Token", token).id("cadio.secret_token")
+        }));
+        (root, token)
+    });
+
+    let snap = harness.snapshot(AgentSnapshotOptions::default());
+    let entry = snap
+        .iter()
+        .find(|c| c.label.as_deref() == Some("API Token"))
+        .expect("secret token control registered");
+    assert_eq!(entry.state["value"], json!(REDACTED));
 }

@@ -96,7 +96,13 @@ pub struct ElyControl<E: IntoElement> {
 }
 
 impl<E: IntoElement> ElyControl<E> {
-    fn new(element: E, descriptor: ComponentDescriptor, on_register: Option<OnRegister>) -> Self {
+    fn new(
+        element: E,
+        mut descriptor: ComponentDescriptor,
+        on_register: Option<OnRegister>,
+    ) -> Self {
+        let captured = crate::current_agent_scope();
+        descriptor.scope = captured.merge(&descriptor.scope);
         Self {
             element,
             descriptor,
@@ -123,10 +129,12 @@ impl<E: IntoElement> ElyControl<E> {
 impl<E: ElyDisableable> ElyControl<E> {
     fn disableable(
         element: E,
-        descriptor: ComponentDescriptor,
+        mut descriptor: ComponentDescriptor,
         on_register: Option<OnRegister>,
         disabled: SharedDisabled,
     ) -> Self {
+        let captured = crate::current_agent_scope();
+        descriptor.scope = captured.merge(&descriptor.scope);
         let disabled_for_ui = Arc::clone(&disabled);
         Self {
             element: element.apply_disabled(move || eval_disabled(&disabled_for_ui)),
