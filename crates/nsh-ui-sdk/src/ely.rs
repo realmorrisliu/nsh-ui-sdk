@@ -24,7 +24,7 @@ use nsh_core::prelude::*;
 use nsh_ui_agent::{ActionOutcome, AgentChoice, AgentItem, ComponentDescriptor};
 use serde_json::Value;
 
-use crate::{AgentControlHandle, IntoBoolGetter, clamp_and_snap, register_control};
+use crate::{AgentControlHandle, IntoBoolGetter, agent::register_control_raw, clamp_and_snap};
 
 type SharedDisabled = Arc<RwLock<Arc<dyn Fn() -> bool + Send + Sync>>>;
 type OnRegister = Box<dyn FnOnce(AgentControlHandle)>;
@@ -159,7 +159,7 @@ impl<E: ElyDisableable> ElyControl<E> {
 
 impl<E: IntoElement> IntoElement for ElyControl<E> {
     fn into_element(self) -> AnyElement {
-        if let Some(handle) = register_control(self.descriptor)
+        if let Some(handle) = register_control_raw(self.descriptor)
             && let Some(on_register) = self.on_register
         {
             on_register(handle);

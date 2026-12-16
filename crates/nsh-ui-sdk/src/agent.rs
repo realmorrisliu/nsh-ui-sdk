@@ -258,6 +258,20 @@ pub fn register_control(descriptor: ComponentDescriptor) -> Option<AgentControlH
     Some(register_control_in(&registry, descriptor))
 }
 
+#[cfg(feature = "ely")]
+pub(crate) fn register_control_raw(descriptor: ComponentDescriptor) -> Option<AgentControlHandle> {
+    let registry = use_agent_registry()?;
+    let guard = registry.register(descriptor);
+    let handle = AgentControlHandle {
+        registry,
+        ref_id: guard.ref_id().to_string(),
+        id: guard.id().to_string(),
+        token: guard.registration_token(),
+    };
+    cleanup(move || drop(guard));
+    Some(handle)
+}
+
 /// Registers a [`ComponentDescriptor`] with an explicit `registry`, inheriting
 /// [`current_agent_scope`] and binding its [`nsh_ui_agent::RegistrationGuard`]
 /// to the current owner's `cleanup`.

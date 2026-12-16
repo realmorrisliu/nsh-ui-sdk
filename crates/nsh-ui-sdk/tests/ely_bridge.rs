@@ -255,9 +255,13 @@ fn ely_adapters_preserve_construction_time_agent_scope() {
     let tokens = ely_nsh_base::theme::tokens("orthographic").expect("orthographic theme");
     let (mut harness, _token) = AgentCoreHarness::mount_with_tokens(Some(tokens), || {
         let token = signal("sk-live-secret".to_string());
-        let root = view().child(with_agent_scope(AgentScope::new().secret(true), || {
-            ely_text_field("API Token", token).id("cadio.secret_token")
-        }));
+        let root = view()
+            .child(with_agent_scope(AgentScope::new().secret(true), || {
+                ely_text_field("API Token", token).id("cadio.secret_token")
+            }))
+            .child(with_agent_scope(AgentScope::section("Settings"), || {
+                view().child(ely_button("Save", || {}).id("cadio.settings_save"))
+            }));
         (root, token)
     });
 
@@ -267,4 +271,10 @@ fn ely_adapters_preserve_construction_time_agent_scope() {
         .find(|c| c.label.as_deref() == Some("API Token"))
         .expect("secret token control registered");
     assert_eq!(entry.state["value"], json!(REDACTED));
+
+    let save = snap
+        .iter()
+        .find(|c| c.label.as_deref() == Some("Save"))
+        .expect("sectioned save control registered");
+    assert_eq!(save.section.as_deref(), Some("Settings"));
 }
