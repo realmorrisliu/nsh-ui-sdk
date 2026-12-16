@@ -2,11 +2,14 @@
 //! built-in Semantic Agent Bridge (`nsh-agent/0.3`) registration
 //! (`feature = "ely"`).
 //!
-//! Disableable helpers return [`ElyControl<E>`], which synchronizes
-//! [`.disabled(...)`](ElyControl::disabled) across both the native
-//! `ely_nsh_base` element and [`AgentRegistry`](crate::AgentRegistry), while
-//! exposing [`.map(...)`](ElyControl::map) for `.variant(...)`, `.size(...)`,
-//! `.units(...)`, and other styled props.
+//! All helpers return [`ElyControl<E>`], which supports:
+//! - [`.id(...)`](ElyControl::id) for explicit, stable semantic Agent Bridge IDs
+//!   (e.g. `"cadio.confirm:cancel"`)
+//! - [`.map(...)`](ElyControl::map) for customizing the underlying `ely_nsh_base`
+//!   element (`.variant(...)`, `.size(...)`, `.units(...)`, etc.)
+//! - [`.disabled(...)`](ElyControl::disabled) on disableable controls,
+//!   synchronizing disabled state across both the native `ely_nsh_base` element
+//!   and [`AgentRegistry`](crate::AgentRegistry).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -21,9 +24,10 @@ use nsh_core::prelude::*;
 use nsh_ui_agent::{ActionOutcome, AgentChoice, AgentItem, ComponentDescriptor};
 use serde_json::Value;
 
-use crate::{IntoBoolGetter, clamp_and_snap, register_control};
+use crate::{AgentControlHandle, IntoBoolGetter, clamp_and_snap, register_control};
 
 type SharedDisabled = Arc<RwLock<Arc<dyn Fn() -> bool + Send + Sync>>>;
+type OnRegister = Box<dyn FnOnce(AgentControlHandle)>;
 
 fn new_shared_disabled() -> SharedDisabled {
     Arc::new(RwLock::new(Arc::new(|| false)))
@@ -80,29 +84,31 @@ impl ElyDisableable for SelectElement {
     }
 }
 
-/// Wraps an `ely_nsh_base` element so `.disabled(...)` stays synchronized with
-/// its registered [`AgentRegistry`](crate::AgentRegistry) semantic control.
-pub struct ElyControl<E: ElyDisableable> {
+/// Wraps an `ely_nsh_base` element with deferred semantic [`AgentRegistry`](crate::AgentRegistry)
+/// registration so callers can chain [`.id(...)`](Self::id),
+/// [`.disabled(...)`](Self::disabled) (on disableable elements), and
+/// [`.map(...)`](Self::map) before mounting.
+pub struct ElyControl<E: IntoElement> {
     element: E,
-    disabled: SharedDisabled,
+    descriptor: ComponentDescriptor,
+    on_register: Option<OnRegister>,
+    disabled: Option<SharedDisabled>,
 }
 
-impl<E: ElyDisableable> ElyControl<E> {
-    fn new(element: E, disabled: SharedDisabled) -> Self {
-        let disabled_for_ui = Arc::clone(&disabled);
+impl<E: IntoElement> ElyControl<E> {
+    fn new(element: E, descriptor: ComponentDescriptor, on_register: Option<OnRegister>) -> Self {
         Self {
-            element: element.apply_disabled(move || eval_disabled(&disabled_for_ui)),
-            disabled,
+            element,
+            descriptor,
+            on_register,
+            disabled: None,
         }
     }
 
-    /// Synchronizes disabled state across both the rendered `ely_nsh_base`
-    /// element and the semantic Agent Bridge control.
-    pub fn disabled(self, disabled: impl IntoBoolGetter) -> Self {
-        let (_sig, getter) = disabled.into_bool_getter();
-        if let Ok(mut guard) = self.disabled.write() {
-            *guard = getter;
-        }
+    /// Assigns an explicit, stable semantic ID in [`AgentRegistry`](crate::AgentRegistry)
+    /// (for example `"cadio.confirm:cancel"`).
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.descriptor = self.descriptor.id(id);
         self
     }
 
@@ -114,14 +120,49 @@ impl<E: ElyDisableable> ElyControl<E> {
     }
 }
 
-impl<E: ElyDisableable> IntoElement for ElyControl<E> {
+impl<E: ElyDisableable> ElyControl<E> {
+    fn disableable(
+        element: E,
+        descriptor: ComponentDescriptor,
+        on_register: Option<OnRegister>,
+        disabled: SharedDisabled,
+    ) -> Self {
+        let disabled_for_ui = Arc::clone(&disabled);
+        Self {
+            element: element.apply_disabled(move || eval_disabled(&disabled_for_ui)),
+            descriptor,
+            on_register,
+            disabled: Some(disabled),
+        }
+    }
+
+    /// Synchronizes disabled state across both the rendered `ely_nsh_base`
+    /// element and the semantic Agent Bridge control.
+    pub fn disabled(self, disabled: impl IntoBoolGetter) -> Self {
+        let (_sig, getter) = disabled.into_bool_getter();
+        if let Some(slot) = &self.disabled
+            && let Ok(mut guard) = slot.write()
+        {
+            *guard = getter;
+        }
+        self
+    }
+}
+
+impl<E: IntoElement> IntoElement for ElyControl<E> {
     fn into_element(self) -> AnyElement {
+        if let Some(handle) = register_control(self.descriptor)
+            && let Some(on_register) = self.on_register
+        {
+            on_register(handle);
+        }
         self.element.into_element()
     }
 }
 
 /// Renders an [`ely_nsh_base::Button`] paired with semantic `"button"`
-/// registration (`press`) and synchronized `.disabled(...)` state.
+/// registration (`press`), optional [`.id(...)`](ElyControl::id), and
+/// synchronized [`.disabled(...)`](ElyControl::disabled) state.
 pub fn ely_button<F>(label: impl Into<SharedString>, on_press: F) -> ElyControl<ButtonElement>
 where
     F: Fn() + Send + Sync + 'static,
@@ -131,24 +172,24 @@ where
     let disabled_for_agent = Arc::clone(&disabled);
     let on_press_agent = Arc::new(on_press);
     let on_press_ui = Arc::clone(&on_press_agent);
-    register_control(
-        ComponentDescriptor::new("button")
-            .label(label.to_string())
-            .disabled_fn(move || eval_disabled(&disabled_for_agent))
-            .action("press", move |_| {
-                on_press_agent();
-                ActionOutcome::Ok
-            }),
-    );
-    ElyControl::new(
+    let descriptor = ComponentDescriptor::new("button")
+        .label(label.to_string())
+        .disabled_fn(move || eval_disabled(&disabled_for_agent))
+        .action("press", move |_| {
+            on_press_agent();
+            ActionOutcome::Ok
+        });
+    ElyControl::disableable(
         button().label(label).on_press(move || on_press_ui()),
+        descriptor,
+        None,
         disabled,
     )
 }
 
 /// Renders an [`ely_nsh_base::Switch`] paired with semantic `"switch"`
-/// registration (`toggle`, `setChecked`) and synchronized `.disabled(...)`
-/// state.
+/// registration (`toggle`, `setChecked`), optional [`.id(...)`](ElyControl::id),
+/// and synchronized [`.disabled(...)`](ElyControl::disabled) state.
 pub fn ely_switch(
     label: impl Into<SharedString>,
     checked: Signal<bool>,
@@ -156,33 +197,31 @@ pub fn ely_switch(
     let label = label.into();
     let disabled = new_shared_disabled();
     let disabled_for_agent = Arc::clone(&disabled);
-    let handle = register_control(
-        ComponentDescriptor::new("switch")
-            .label(label.to_string())
-            .controlled_keys(["checked"])
-            .disabled_fn(move || eval_disabled(&disabled_for_agent))
-            .state_fn(move || {
-                let mut map = BTreeMap::new();
-                if let Some(v) = untracked(|| checked.try_get()) {
-                    map.insert("checked".to_string(), Value::Bool(v));
-                }
-                map
-            })
-            .action("toggle", move |_| {
-                let next = !untracked(|| checked.try_get()).unwrap_or(false);
-                checked.set(next);
-                ActionOutcome::Ok
-            })
-            .action("setChecked", move |args| {
-                let Some(next) = args.first().and_then(Value::as_bool) else {
-                    return ActionOutcome::Error("expected boolean".to_string());
-                };
-                checked.set(next);
-                ActionOutcome::Ok
-            }),
-    );
+    let descriptor = ComponentDescriptor::new("switch")
+        .label(label.to_string())
+        .controlled_keys(["checked"])
+        .disabled_fn(move || eval_disabled(&disabled_for_agent))
+        .state_fn(move || {
+            let mut map = BTreeMap::new();
+            if let Some(v) = untracked(|| checked.try_get()) {
+                map.insert("checked".to_string(), Value::Bool(v));
+            }
+            map
+        })
+        .action("toggle", move |_| {
+            let next = !untracked(|| checked.try_get()).unwrap_or(false);
+            checked.set(next);
+            ActionOutcome::Ok
+        })
+        .action("setChecked", move |args| {
+            let Some(next) = args.first().and_then(Value::as_bool) else {
+                return ActionOutcome::Error("expected boolean".to_string());
+            };
+            checked.set(next);
+            ActionOutcome::Ok
+        });
 
-    if let Some(handle) = handle {
+    let on_register: OnRegister = Box::new(move |handle| {
         let prev = stored(untracked(|| checked.try_get()));
         effect(move || {
             let next = checked.try_get();
@@ -199,21 +238,24 @@ pub fn ely_switch(
                 );
             }
         });
-    }
+    });
 
-    ElyControl::new(
+    ElyControl::disableable(
         switch()
             .label(label)
             .checked(move || checked.get())
             .on_change(move |next: &bool| {
                 checked.set(*next);
             }),
+        descriptor,
+        Some(on_register),
         disabled,
     )
 }
 
 /// Renders an [`ely_nsh_base::TextField`] paired with semantic `"input"`
-/// registration (`setValue`, `clear`) and synchronized `.disabled(...)` state.
+/// registration (`setValue`, `clear`), optional [`.id(...)`](ElyControl::id),
+/// and synchronized [`.disabled(...)`](ElyControl::disabled) state.
 pub fn ely_text_field(
     label: impl Into<SharedString>,
     value: Signal<String>,
@@ -221,32 +263,30 @@ pub fn ely_text_field(
     let label = label.into();
     let disabled = new_shared_disabled();
     let disabled_for_agent = Arc::clone(&disabled);
-    let handle = register_control(
-        ComponentDescriptor::new("input")
-            .label(label.to_string())
-            .controlled_keys(["value"])
-            .disabled_fn(move || eval_disabled(&disabled_for_agent))
-            .state_fn(move || {
-                let mut map = BTreeMap::new();
-                if let Some(v) = untracked(|| value.try_get()) {
-                    map.insert("value".to_string(), Value::String(v));
-                }
-                map
-            })
-            .action("setValue", move |args| {
-                let Some(next) = args.first().and_then(Value::as_str) else {
-                    return ActionOutcome::Error("expected string".to_string());
-                };
-                value.set(next.to_string());
-                ActionOutcome::Ok
-            })
-            .action("clear", move |_| {
-                value.set(String::new());
-                ActionOutcome::Ok
-            }),
-    );
+    let descriptor = ComponentDescriptor::new("input")
+        .label(label.to_string())
+        .controlled_keys(["value"])
+        .disabled_fn(move || eval_disabled(&disabled_for_agent))
+        .state_fn(move || {
+            let mut map = BTreeMap::new();
+            if let Some(v) = untracked(|| value.try_get()) {
+                map.insert("value".to_string(), Value::String(v));
+            }
+            map
+        })
+        .action("setValue", move |args| {
+            let Some(next) = args.first().and_then(Value::as_str) else {
+                return ActionOutcome::Error("expected string".to_string());
+            };
+            value.set(next.to_string());
+            ActionOutcome::Ok
+        })
+        .action("clear", move |_| {
+            value.set(String::new());
+            ActionOutcome::Ok
+        });
 
-    if let Some(handle) = handle {
+    let on_register: OnRegister = Box::new(move |handle| {
         let prev = stored(untracked(|| value.try_get()));
         effect(move || {
             let next = value.try_get();
@@ -263,85 +303,85 @@ pub fn ely_text_field(
                 );
             }
         });
-    }
+    });
 
-    ElyControl::new(
+    ElyControl::disableable(
         text_field()
             .label(label)
             .value(move || SharedString::from(value.get()))
             .on_change(move |next: &String| {
                 value.set(next.clone());
             }),
+        descriptor,
+        Some(on_register),
         disabled,
     )
 }
 
-fn register_numeric_control(
+fn build_numeric_registration(
     kind: &'static str,
     label: String,
     value: Signal<f64>,
     range: NumberRange,
     disabled: SharedDisabled,
-) {
+) -> (ComponentDescriptor, OnRegister) {
     let step = if range.step > 0.0 { range.step } else { 1.0 };
     let min = range.min;
     let max = range.max;
-    let handle = register_control(
-        ComponentDescriptor::new(kind)
-            .label(label)
-            .controlled_keys(["value"])
-            .disabled_fn(move || eval_disabled(&disabled))
-            .state_fn(move || {
-                let mut map = BTreeMap::new();
-                if let Some(v) = untracked(|| value.try_get()) {
-                    map.insert("value".to_string(), Value::from(v));
-                }
-                map.insert("min".to_string(), Value::from(min));
-                map.insert("max".to_string(), Value::from(max));
-                map.insert("step".to_string(), Value::from(step));
-                map
-            })
-            .action("setValue", move |args| {
-                let Some(raw) = args.first().and_then(Value::as_f64) else {
-                    return ActionOutcome::Error("expected numeric value".to_string());
-                };
-                if !raw.is_finite() {
-                    return ActionOutcome::Error("expected finite numeric value".to_string());
-                }
-                let next = clamp_and_snap(
-                    raw,
-                    min,
-                    max,
-                    if range.step > 0.0 { range.step } else { 0.0 },
-                );
-                value.set(next);
-                ActionOutcome::Ok
-            })
-            .action("increment", move |_| {
-                let current = untracked(|| value.try_get()).unwrap_or(min);
-                let next = clamp_and_snap(
-                    current + step,
-                    min,
-                    max,
-                    if range.step > 0.0 { range.step } else { 0.0 },
-                );
-                value.set(next);
-                ActionOutcome::Ok
-            })
-            .action("decrement", move |_| {
-                let current = untracked(|| value.try_get()).unwrap_or(min);
-                let next = clamp_and_snap(
-                    current - step,
-                    min,
-                    max,
-                    if range.step > 0.0 { range.step } else { 0.0 },
-                );
-                value.set(next);
-                ActionOutcome::Ok
-            }),
-    );
+    let descriptor = ComponentDescriptor::new(kind)
+        .label(label)
+        .controlled_keys(["value"])
+        .disabled_fn(move || eval_disabled(&disabled))
+        .state_fn(move || {
+            let mut map = BTreeMap::new();
+            if let Some(v) = untracked(|| value.try_get()) {
+                map.insert("value".to_string(), Value::from(v));
+            }
+            map.insert("min".to_string(), Value::from(min));
+            map.insert("max".to_string(), Value::from(max));
+            map.insert("step".to_string(), Value::from(step));
+            map
+        })
+        .action("setValue", move |args| {
+            let Some(raw) = args.first().and_then(Value::as_f64) else {
+                return ActionOutcome::Error("expected numeric value".to_string());
+            };
+            if !raw.is_finite() {
+                return ActionOutcome::Error("expected finite numeric value".to_string());
+            }
+            let next = clamp_and_snap(
+                raw,
+                min,
+                max,
+                if range.step > 0.0 { range.step } else { 0.0 },
+            );
+            value.set(next);
+            ActionOutcome::Ok
+        })
+        .action("increment", move |_| {
+            let current = untracked(|| value.try_get()).unwrap_or(min);
+            let next = clamp_and_snap(
+                current + step,
+                min,
+                max,
+                if range.step > 0.0 { range.step } else { 0.0 },
+            );
+            value.set(next);
+            ActionOutcome::Ok
+        })
+        .action("decrement", move |_| {
+            let current = untracked(|| value.try_get()).unwrap_or(min);
+            let next = clamp_and_snap(
+                current - step,
+                min,
+                max,
+                if range.step > 0.0 { range.step } else { 0.0 },
+            );
+            value.set(next);
+            ActionOutcome::Ok
+        });
 
-    if let Some(handle) = handle {
+    let on_register: OnRegister = Box::new(move |handle| {
         let prev = stored(untracked(|| value.try_get()));
         effect(move || {
             let next = value.try_get();
@@ -358,12 +398,15 @@ fn register_numeric_control(
                 );
             }
         });
-    }
+    });
+
+    (descriptor, on_register)
 }
 
 /// Renders an [`ely_nsh_base::NumberField`] synchronized with `value` and
 /// registered as a semantic `"number-field"` control (`setValue`, `increment`,
-/// `decrement`) with synchronized `.disabled(...)` state.
+/// `decrement`) with optional [`.id(...)`](ElyControl::id) and synchronized
+/// [`.disabled(...)`](ElyControl::disabled) state.
 pub fn ely_number_field(
     label: impl Into<SharedString>,
     value: Signal<f64>,
@@ -371,14 +414,14 @@ pub fn ely_number_field(
 ) -> ElyControl<NumberFieldElement> {
     let label = label.into();
     let disabled = new_shared_disabled();
-    register_numeric_control(
+    let (descriptor, on_register) = build_numeric_registration(
         "number-field",
         label.to_string(),
         value,
         range.clone(),
         Arc::clone(&disabled),
     );
-    ElyControl::new(
+    ElyControl::disableable(
         number_field()
             .label(label)
             .range(range)
@@ -386,13 +429,16 @@ pub fn ely_number_field(
             .on_change(move |next: &f64| {
                 value.set(*next);
             }),
+        descriptor,
+        Some(on_register),
         disabled,
     )
 }
 
 /// Renders a single-thumb [`ely_nsh_base::Slider`] synchronized with `value`
 /// and registered as a semantic `"slider"` control (`setValue`, `increment`,
-/// `decrement`) with synchronized `.disabled(...)` state.
+/// `decrement`) with optional [`.id(...)`](ElyControl::id) and synchronized
+/// [`.disabled(...)`](ElyControl::disabled) state.
 pub fn ely_slider(
     label: impl Into<SharedString>,
     value: Signal<f64>,
@@ -400,14 +446,14 @@ pub fn ely_slider(
 ) -> ElyControl<SliderElement> {
     let label = label.into();
     let disabled = new_shared_disabled();
-    register_numeric_control(
+    let (descriptor, on_register) = build_numeric_registration(
         "slider",
         label.to_string(),
         value,
         range.clone(),
         Arc::clone(&disabled),
     );
-    ElyControl::new(
+    ElyControl::disableable(
         slider()
             .label(label)
             .range(range)
@@ -417,13 +463,16 @@ pub fn ely_slider(
                     value.set(v);
                 }
             }),
+        descriptor,
+        Some(on_register),
         disabled,
     )
 }
 
 /// Renders an [`ely_nsh_base::Select`] synchronized with any [`AgentChoice`]
-/// enum signal and registered as a semantic `"select"` control with
-/// synchronized `.disabled(...)` state.
+/// enum signal and registered as a semantic `"select"` control with optional
+/// [`.id(...)`](ElyControl::id) and synchronized
+/// [`.disabled(...)`](ElyControl::disabled) state.
 pub fn ely_select<T: AgentChoice>(
     label: impl Into<SharedString>,
     value: Signal<T>,
@@ -432,33 +481,31 @@ pub fn ely_select<T: AgentChoice>(
     let disabled = new_shared_disabled();
     let disabled_for_agent = Arc::clone(&disabled);
     let choices = T::agent_items();
-    let handle = register_control(
-        ComponentDescriptor::new("select")
-            .label(label.to_string())
-            .closed(true)
-            .items(choices.clone())
-            .controlled_keys(["value"])
-            .disabled_fn(move || eval_disabled(&disabled_for_agent))
-            .state_fn(move || {
-                let mut map = BTreeMap::new();
-                if let Some(v) = untracked(|| value.try_get()) {
-                    map.insert("value".to_string(), Value::String(v.to_wire().to_string()));
-                }
-                map
-            })
-            .action("select", move |args| {
-                let Some(raw) = args.first().and_then(Value::as_str) else {
-                    return ActionOutcome::Error("expected option string".to_string());
-                };
-                let Some(choice) = T::from_wire(raw) else {
-                    return ActionOutcome::Error(format!("unknown option: {raw}"));
-                };
-                value.set(choice);
-                ActionOutcome::Ok
-            }),
-    );
+    let descriptor = ComponentDescriptor::new("select")
+        .label(label.to_string())
+        .closed(true)
+        .items(choices.clone())
+        .controlled_keys(["value"])
+        .disabled_fn(move || eval_disabled(&disabled_for_agent))
+        .state_fn(move || {
+            let mut map = BTreeMap::new();
+            if let Some(v) = untracked(|| value.try_get()) {
+                map.insert("value".to_string(), Value::String(v.to_wire().to_string()));
+            }
+            map
+        })
+        .action("select", move |args| {
+            let Some(raw) = args.first().and_then(Value::as_str) else {
+                return ActionOutcome::Error("expected option string".to_string());
+            };
+            let Some(choice) = T::from_wire(raw) else {
+                return ActionOutcome::Error(format!("unknown option: {raw}"));
+            };
+            value.set(choice);
+            ActionOutcome::Ok
+        });
 
-    if let Some(handle) = handle {
+    let on_register: OnRegister = Box::new(move |handle| {
         let prev = stored(untracked(|| {
             value.try_get().map(|v| v.to_wire().to_string())
         }));
@@ -477,7 +524,7 @@ pub fn ely_select<T: AgentChoice>(
                 );
             }
         });
-    }
+    });
 
     let items: Vec<SelectItem> = choices
         .into_iter()
@@ -489,7 +536,7 @@ pub fn ely_select<T: AgentChoice>(
             .disabled(item.disabled.unwrap_or(false))
         })
         .collect();
-    ElyControl::new(
+    ElyControl::disableable(
         select()
             .label(label)
             .items(items)
@@ -499,18 +546,20 @@ pub fn ely_select<T: AgentChoice>(
                     value.set(choice);
                 }
             }),
+        descriptor,
+        Some(on_register),
         disabled,
     )
 }
 
 /// Renders [`ely_nsh_base::Tabs`] synchronized with a zero-based `active` tab
 /// index signal and registered as a semantic `"tabs"` control (`select` by
-/// index or tab label).
+/// index or tab label) with optional [`.id(...)`](ElyControl::id).
 pub fn ely_tabs(
     label: impl Into<SharedString>,
     tab_labels: Vec<SharedString>,
     active: Signal<u32>,
-) -> TabsElement {
+) -> ElyControl<TabsElement> {
     let label = label.into();
     let items: Vec<AgentItem> = tab_labels
         .iter()
@@ -518,40 +567,38 @@ pub fn ely_tabs(
         .map(|(i, title)| AgentItem::new(i.to_string(), title.to_string()))
         .collect();
     let names: Vec<String> = tab_labels.iter().map(ToString::to_string).collect();
-    let handle = register_control(
-        ComponentDescriptor::new("tabs")
-            .label(label.to_string())
-            .items(items)
-            .controlled_keys(["value"])
-            .state_fn(move || {
-                let mut map = BTreeMap::new();
-                if let Some(idx) = untracked(|| active.try_get()) {
-                    map.insert("value".to_string(), Value::String(idx.to_string()));
-                }
-                map
-            })
-            .action("select", move |args| {
-                let Some(arg) = args.first() else {
-                    return ActionOutcome::Error("expected tab index or label".to_string());
-                };
-                let target = if let Some(idx) = arg.as_u64() {
-                    Some(idx as usize)
-                } else if let Some(s) = arg.as_str() {
-                    s.parse::<usize>()
-                        .ok()
-                        .or_else(|| names.iter().position(|n| n.eq_ignore_ascii_case(s)))
-                } else {
-                    None
-                };
-                let Some(idx) = target.filter(|&i| i < names.len()) else {
-                    return ActionOutcome::Error(format!("unknown tab: {arg}"));
-                };
-                active.set(idx as u32);
-                ActionOutcome::Ok
-            }),
-    );
+    let descriptor = ComponentDescriptor::new("tabs")
+        .label(label.to_string())
+        .items(items)
+        .controlled_keys(["value"])
+        .state_fn(move || {
+            let mut map = BTreeMap::new();
+            if let Some(idx) = untracked(|| active.try_get()) {
+                map.insert("value".to_string(), Value::String(idx.to_string()));
+            }
+            map
+        })
+        .action("select", move |args| {
+            let Some(arg) = args.first() else {
+                return ActionOutcome::Error("expected tab index or label".to_string());
+            };
+            let target = if let Some(idx) = arg.as_u64() {
+                Some(idx as usize)
+            } else if let Some(s) = arg.as_str() {
+                s.parse::<usize>()
+                    .ok()
+                    .or_else(|| names.iter().position(|n| n.eq_ignore_ascii_case(s)))
+            } else {
+                None
+            };
+            let Some(idx) = target.filter(|&i| i < names.len()) else {
+                return ActionOutcome::Error(format!("unknown tab: {arg}"));
+            };
+            active.set(idx as u32);
+            ActionOutcome::Ok
+        });
 
-    if let Some(handle) = handle {
+    let on_register: OnRegister = Box::new(move |handle| {
         let prev = stored(untracked(|| active.try_get()));
         effect(move || {
             let next = active.try_get();
@@ -568,54 +615,57 @@ pub fn ely_tabs(
                 );
             }
         });
-    }
+    });
 
-    tabs()
-        .label(label)
-        .tabs(tab_labels)
-        .current(move || active.get())
-        .on_change(move |idx: &u32| {
-            active.set(*idx);
-        })
+    ElyControl::new(
+        tabs()
+            .label(label)
+            .tabs(tab_labels)
+            .current(move || active.get())
+            .on_change(move |idx: &u32| {
+                active.set(*idx);
+            }),
+        descriptor,
+        Some(on_register),
+    )
 }
 
 /// Renders an [`ely_nsh_base::Dialog`] synchronized with `open` and registered
-/// as a semantic `"dialog"` control (`open`, `close`, `setOpen`).
+/// as a semantic `"dialog"` control (`open`, `close`, `setOpen`) with optional
+/// [`.id(...)`](ElyControl::id).
 pub fn ely_dialog(
     title: impl Into<SharedString>,
     open: Signal<bool>,
     content: impl IntoElement,
-) -> DialogElement {
+) -> ElyControl<DialogElement> {
     let title = title.into();
-    let handle = register_control(
-        ComponentDescriptor::new("dialog")
-            .label(title.to_string())
-            .controlled_keys(["open"])
-            .state_fn(move || {
-                let mut map = BTreeMap::new();
-                if let Some(is_open) = untracked(|| open.try_get()) {
-                    map.insert("open".to_string(), Value::Bool(is_open));
-                }
-                map
-            })
-            .action("open", move |_| {
-                open.set(true);
-                ActionOutcome::Ok
-            })
-            .action("close", move |_| {
-                open.set(false);
-                ActionOutcome::Ok
-            })
-            .action("setOpen", move |args| {
-                let Some(next) = args.first().and_then(Value::as_bool) else {
-                    return ActionOutcome::Error("expected boolean".to_string());
-                };
-                open.set(next);
-                ActionOutcome::Ok
-            }),
-    );
+    let descriptor = ComponentDescriptor::new("dialog")
+        .label(title.to_string())
+        .controlled_keys(["open"])
+        .state_fn(move || {
+            let mut map = BTreeMap::new();
+            if let Some(is_open) = untracked(|| open.try_get()) {
+                map.insert("open".to_string(), Value::Bool(is_open));
+            }
+            map
+        })
+        .action("open", move |_| {
+            open.set(true);
+            ActionOutcome::Ok
+        })
+        .action("close", move |_| {
+            open.set(false);
+            ActionOutcome::Ok
+        })
+        .action("setOpen", move |args| {
+            let Some(next) = args.first().and_then(Value::as_bool) else {
+                return ActionOutcome::Error("expected boolean".to_string());
+            };
+            open.set(next);
+            ActionOutcome::Ok
+        });
 
-    if let Some(handle) = handle {
+    let on_register: OnRegister = Box::new(move |handle| {
         let prev = stored(untracked(|| open.try_get()));
         effect(move || {
             let next = open.try_get();
@@ -632,13 +682,17 @@ pub fn ely_dialog(
                 );
             }
         });
-    }
+    });
 
-    dialog()
-        .title(title)
-        .open(move || open.get())
-        .on_close(move || open.set(false))
-        .child(content)
+    ElyControl::new(
+        dialog()
+            .title(title)
+            .open(move || open.get())
+            .on_close(move || open.set(false))
+            .child(content),
+        descriptor,
+        Some(on_register),
+    )
 }
 
 fn inspector_values_object(field_names: &[String], vals: &[String]) -> Value {
@@ -652,14 +706,15 @@ fn inspector_values_object(field_names: &[String], vals: &[String]) -> Value {
 }
 
 /// Renders an [`ely_nsh_base::Inspector`] synchronized with `values` and
-/// registered as a semantic `"inspector"` control (`setField(field_or_index, value)`).
+/// registered as a semantic `"inspector"` control (`setField(field_or_index, value)`)
+/// with optional [`.id(...)`](ElyControl::id).
 pub fn ely_inspector(
     label: impl Into<SharedString>,
     sections: Vec<SharedString>,
     counts: Vec<u32>,
     fields: Vec<SharedString>,
     values: Signal<Vec<String>>,
-) -> InspectorElement {
+) -> ElyControl<InspectorElement> {
     let label = label.into();
     let field_names: Vec<String> = fields.iter().map(ToString::to_string).collect();
     let names_for_state = field_names.clone();
@@ -670,53 +725,51 @@ pub fn ely_inspector(
         .map(|(i, name)| AgentItem::new(i.to_string(), name.clone()))
         .collect();
 
-    let handle = register_control(
-        ComponentDescriptor::new("inspector")
-            .label(label.to_string())
-            .items(items)
-            .controlled_keys(["values"])
-            .state_fn(move || {
-                let mut map = BTreeMap::new();
-                if let Some(vals) = untracked(|| values.try_get()) {
-                    map.insert(
-                        "values".to_string(),
-                        inspector_values_object(&names_for_state, &vals),
-                    );
+    let descriptor = ComponentDescriptor::new("inspector")
+        .label(label.to_string())
+        .items(items)
+        .controlled_keys(["values"])
+        .state_fn(move || {
+            let mut map = BTreeMap::new();
+            if let Some(vals) = untracked(|| values.try_get()) {
+                map.insert(
+                    "values".to_string(),
+                    inspector_values_object(&names_for_state, &vals),
+                );
+            }
+            map
+        })
+        .action("setField", move |args| {
+            let Some(key) = args.first() else {
+                return ActionOutcome::Error("expected field name or index".to_string());
+            };
+            let Some(next) = args.get(1).and_then(Value::as_str) else {
+                return ActionOutcome::Error("expected string value".to_string());
+            };
+            let target = if let Some(idx) = key.as_u64() {
+                Some(idx as usize)
+            } else if let Some(name) = key.as_str() {
+                name.parse::<usize>().ok().or_else(|| {
+                    field_names
+                        .iter()
+                        .position(|n| n.eq_ignore_ascii_case(name))
+                })
+            } else {
+                None
+            };
+            let Some(idx) = target.filter(|&i| i < field_names.len()) else {
+                return ActionOutcome::Error(format!("unknown inspector field: {key}"));
+            };
+            values.update(|v| {
+                if idx >= v.len() {
+                    v.resize(idx + 1, String::new());
                 }
-                map
-            })
-            .action("setField", move |args| {
-                let Some(key) = args.first() else {
-                    return ActionOutcome::Error("expected field name or index".to_string());
-                };
-                let Some(next) = args.get(1).and_then(Value::as_str) else {
-                    return ActionOutcome::Error("expected string value".to_string());
-                };
-                let target = if let Some(idx) = key.as_u64() {
-                    Some(idx as usize)
-                } else if let Some(name) = key.as_str() {
-                    name.parse::<usize>().ok().or_else(|| {
-                        field_names
-                            .iter()
-                            .position(|n| n.eq_ignore_ascii_case(name))
-                    })
-                } else {
-                    None
-                };
-                let Some(idx) = target.filter(|&i| i < field_names.len()) else {
-                    return ActionOutcome::Error(format!("unknown inspector field: {key}"));
-                };
-                values.update(|v| {
-                    if idx >= v.len() {
-                        v.resize(idx + 1, String::new());
-                    }
-                    v[idx] = next.to_string();
-                });
-                ActionOutcome::Ok
-            }),
-    );
+                v[idx] = next.to_string();
+            });
+            ActionOutcome::Ok
+        });
 
-    if let Some(handle) = handle {
+    let on_register: OnRegister = Box::new(move |handle| {
         let prev = stored(untracked(|| values.try_get()));
         effect(move || {
             let next = values.try_get();
@@ -733,28 +786,32 @@ pub fn ely_inspector(
                 );
             }
         });
-    }
+    });
 
-    inspector()
-        .label(label)
-        .sections(sections)
-        .counts(counts)
-        .fields(fields)
-        .values(move || {
-            values
-                .get()
-                .into_iter()
-                .map(SharedString::from)
-                .collect::<Vec<_>>()
-        })
-        .on_change(move |event: &InspectorEvent| {
-            let InspectorEvent::Change(idx, next) = event;
-            let idx = *idx as usize;
-            values.update(|v| {
-                if idx >= v.len() {
-                    v.resize(idx + 1, String::new());
-                }
-                v[idx] = next.to_string();
-            });
-        })
+    ElyControl::new(
+        inspector()
+            .label(label)
+            .sections(sections)
+            .counts(counts)
+            .fields(fields)
+            .values(move || {
+                values
+                    .get()
+                    .into_iter()
+                    .map(SharedString::from)
+                    .collect::<Vec<_>>()
+            })
+            .on_change(move |event: &InspectorEvent| {
+                let InspectorEvent::Change(idx, next) = event;
+                let idx = *idx as usize;
+                values.update(|v| {
+                    if idx >= v.len() {
+                        v.resize(idx + 1, String::new());
+                    }
+                    v[idx] = next.to_string();
+                });
+            }),
+        descriptor,
+        Some(on_register),
+    )
 }

@@ -200,3 +200,51 @@ fn ely_workbench_adapters_register_and_roundtrip_via_agent_bridge() {
         json!({"Width": "46.0", "Thickness": "6.0"})
     );
 }
+
+#[test]
+fn ely_adapters_support_explicit_stable_ids() {
+    let tokens = ely_nsh_base::theme::tokens("orthographic").expect("orthographic theme");
+    let (mut harness, (clicks, width, tab, confirm_open)) =
+        AgentCoreHarness::mount_with_tokens(Some(tokens), || {
+            let clicks = signal(0u32);
+            let width = signal(20.0_f64);
+            let tab = signal(0u32);
+            let confirm_open = signal(false);
+
+            let root = view()
+                .child(
+                    ely_button("Keep editing", move || clicks.update(|n| *n += 1))
+                        .id("cadio.confirm:cancel")
+                        .map(|b| b.variant(ButtonVariant::Outline).size(Size::Small)),
+                )
+                .child(
+                    ely_number_field("Width", width, NumberRange::new(1.0, 200.0, 0.5))
+                        .id("cadio.task:field:width")
+                        .map(|n| n.size(Size::Small)),
+                )
+                .child(
+                    ely_tabs("Workspace", vec!["Model".into(), "Code".into()], tab)
+                        .id("cadio.workspace"),
+                )
+                .child(
+                    ely_dialog("Discard unsaved changes", confirm_open, text("Discard?"))
+                        .id("cadio.confirm"),
+                );
+            (root, (clicks, width, tab, confirm_open))
+        });
+
+    let results = harness.act(&[
+        AgentStep::new("cadio.confirm:cancel", "press"),
+        AgentStep::new("cadio.task:field:width", "setValue").with_args([json!(42.0)]),
+        AgentStep::new("cadio.workspace", "select").with_args([json!("Code")]),
+        AgentStep::new("cadio.confirm", "open"),
+    ]);
+    for step in &results {
+        assert!(step.ok, "explicit id step failed: {step:?}");
+    }
+
+    assert_eq!(harness.with_agent(move |_| clicks.get_untracked()), 1);
+    assert_eq!(harness.with_agent(move |_| width.get_untracked()), 42.0);
+    assert_eq!(harness.with_agent(move |_| tab.get_untracked()), 1);
+    assert!(harness.with_agent(move |_| confirm_open.get_untracked()));
+}
