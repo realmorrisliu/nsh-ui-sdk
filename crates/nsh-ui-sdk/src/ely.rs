@@ -41,6 +41,12 @@ fn eval_disabled(slot: &SharedDisabled) -> bool {
     getter()
 }
 
+fn emit_ely_change(handle: &AgentControlHandle, key: &str, value: Value, previous: Value) {
+    let source =
+        nsh_ui_agent::current_change_source().unwrap_or(nsh_ui_agent::ChangeSource::Pointer);
+    handle.emit_change_if_live(key, value, previous, "signal-change", source);
+}
+
 /// Sealed helper trait for `ely_nsh_base` elements that accept a reactive
 /// `disabled` prop.
 pub trait ElyDisableable: IntoElement + Sized {
@@ -237,13 +243,7 @@ pub fn ely_switch(
                 && let Some(curr) = next
                 && old != curr
             {
-                handle.emit_change_auto(
-                    "checked",
-                    Value::Bool(curr),
-                    Value::Bool(old),
-                    "signal-change",
-                    nsh_ui_agent::ChangeSource::Pointer,
-                );
+                emit_ely_change(&handle, "checked", Value::Bool(curr), Value::Bool(old));
             }
         });
     });
@@ -302,13 +302,7 @@ pub fn ely_text_field(
                 && let Some(curr) = next
                 && old != curr
             {
-                handle.emit_change_auto(
-                    "value",
-                    Value::String(curr),
-                    Value::String(old),
-                    "signal-change",
-                    nsh_ui_agent::ChangeSource::Pointer,
-                );
+                emit_ely_change(&handle, "value", Value::String(curr), Value::String(old));
             }
         });
     });
@@ -397,13 +391,7 @@ fn build_numeric_registration(
                 && let Some(curr) = next
                 && (old - curr).abs() > f64::EPSILON
             {
-                handle.emit_change_auto(
-                    "value",
-                    Value::from(curr),
-                    Value::from(old),
-                    "signal-change",
-                    nsh_ui_agent::ChangeSource::Pointer,
-                );
+                emit_ely_change(&handle, "value", Value::from(curr), Value::from(old));
             }
         });
     });
@@ -523,13 +511,7 @@ pub fn ely_select<T: AgentChoice>(
                 && let Some(curr) = next
                 && old != curr
             {
-                handle.emit_change_auto(
-                    "value",
-                    Value::String(curr),
-                    Value::String(old),
-                    "signal-change",
-                    nsh_ui_agent::ChangeSource::Pointer,
-                );
+                emit_ely_change(&handle, "value", Value::String(curr), Value::String(old));
             }
         });
     });
@@ -614,12 +596,11 @@ pub fn ely_tabs(
                 && let Some(curr) = next
                 && old != curr
             {
-                handle.emit_change_auto(
+                emit_ely_change(
+                    &handle,
                     "value",
                     Value::String(curr.to_string()),
                     Value::String(old.to_string()),
-                    "signal-change",
-                    nsh_ui_agent::ChangeSource::Pointer,
                 );
             }
         });
@@ -681,13 +662,7 @@ pub fn ely_dialog(
                 && let Some(curr) = next
                 && old != curr
             {
-                handle.emit_change_auto(
-                    "open",
-                    Value::Bool(curr),
-                    Value::Bool(old),
-                    "signal-change",
-                    nsh_ui_agent::ChangeSource::Pointer,
-                );
+                emit_ely_change(&handle, "open", Value::Bool(curr), Value::Bool(old));
             }
         });
     });
@@ -785,12 +760,11 @@ pub fn ely_inspector(
                 && let Some(curr) = next
                 && old != curr
             {
-                handle.emit_change_auto(
+                emit_ely_change(
+                    &handle,
                     "values",
                     inspector_values_object(&names_for_observe, &curr),
                     inspector_values_object(&names_for_observe, &old),
-                    "signal-change",
-                    nsh_ui_agent::ChangeSource::Pointer,
                 );
             }
         });
