@@ -8,7 +8,7 @@ homepage = "https://realmorrisliu.github.io/nsh-ui-sdk/"
 repository = "https://github.com/realmorrisliu/nsh-ui-sdk"
 keywords = ["nsh", "native-shell", "agent", "mcp", "ui"]
 categories = ["gui"]
-exclude = ["tests/fixtures_conformance.rs"]
+exclude = ["tests/fixtures_conformance.rs", "tests/fuzz_corpus_replay.rs"]
 
 [features]
 default = ["ipc-unix"]

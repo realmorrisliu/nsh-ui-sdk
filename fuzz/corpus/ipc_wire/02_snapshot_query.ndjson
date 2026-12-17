@@ -1,0 +1,2 @@
+{"id":"s1","method":"snapshot","params":{"limit":10}}
+{"id":"q1","method":"query","params":{"component":"input"}}
