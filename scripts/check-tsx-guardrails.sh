@@ -22,18 +22,42 @@ BANNED_DOM_GLOBALS = (
 
 DOM_RE = re.compile(r"\b(" + "|".join(BANNED_DOM_GLOBALS) + r")\b")
 PROPS_DESTRUCTURE_VAR_RE = re.compile(
-    r"\b(?:const|let|var)\s*\{[^}]*\}\s*=\s*props\b"
+    r"\b(?:const|let|var)\s*\{[^}]*\}\s*=\s*props\b",
+    re.DOTALL,
 )
 COMPONENT_DESTRUCTURE_PARAM_RE = re.compile(
-    r"\b(?:export\s+)?function\s+[A-Z][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*\(\s*\{"
+    r"\b(?:export\s+)?function\s+[A-Z][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*\(\s*\{",
+    re.DOTALL,
 )
 
 
 def strip_comments_and_strings(source: str) -> str:
-    """Replace JS/TS comments and string literals with spaces while preserving line numbers."""
+    """Replace JS/TS comments and string/template text with spaces while preserving line
+    numbers and retaining executable `${...}` template interpolation expressions."""
     out = []
     i = 0
     n = len(source)
+    # Stack of brace depths for active `${...}` template interpolations.
+    interp_brace_depths: list[int] = []
+
+    def consume_template_text(idx: int) -> int:
+        while idx < n:
+            ch = source[idx]
+            if ch == "\\" and idx + 1 < n:
+                out.append("\n" if source[idx + 1] == "\n" else "  ")
+                idx += 2
+            elif ch == "`":
+                out.append(" ")
+                return idx + 1
+            elif ch == "$" and idx + 1 < n and source[idx + 1] == "{":
+                out.append("  ")
+                interp_brace_depths.append(0)
+                return idx + 2
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                idx += 1
+        return idx
+
     while i < n:
         ch = source[i]
         nxt = source[i + 1] if i + 1 < n else ""
@@ -56,8 +80,8 @@ def strip_comments_and_strings(source: str) -> str:
                 out.append("  ")
                 i += 2
             continue
-        # String literals (', ", `)
-        if ch in ("'", '"', "`"):
+        # Single/double quoted string literals
+        if ch in ("'", '"'):
             quote = ch
             out.append(" ")
             i += 1
@@ -72,9 +96,29 @@ def strip_comments_and_strings(source: str) -> str:
                 out.append(" ")
                 i += 1
             continue
+        # Template literal: strip static text, preserve `${...}` expressions
+        if ch == "`":
+            out.append(" ")
+            i = consume_template_text(i + 1)
+            continue
+        # Track nested braces inside active `${...}` interpolation
+        if interp_brace_depths:
+            if ch == "{":
+                interp_brace_depths[-1] += 1
+            elif ch == "}":
+                if interp_brace_depths[-1] == 0:
+                    interp_brace_depths.pop()
+                    out.append(" ")
+                    i = consume_template_text(i + 1)
+                    continue
+                interp_brace_depths[-1] -= 1
         out.append(ch)
         i += 1
     return "".join(out)
+
+
+def line_at(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + 1
 
 
 errors = []
@@ -85,9 +129,9 @@ for path in files:
     cleaned = strip_comments_and_strings(raw)
     rel = path.relative_to(src_dir.parent)
 
+    # 1. Ban DOM globals as standalone identifier references (not property accesses `.foo`,
+    #    object literal keys `foo:`, or type/interface member declarations).
     for lineno, line in enumerate(cleaned.splitlines(), start=1):
-        # 1. Ban DOM globals as standalone identifier references (not property accesses `.foo`,
-        #    object literal keys `foo:`, or type/interface member declarations).
         for m in DOM_RE.finditer(line):
             start, end = m.start(), m.end()
             before = line[:start].rstrip()
@@ -96,22 +140,23 @@ for path in files:
                 continue
             if after.startswith(":") or after.startswith("?:"):
                 continue
-            # Allow declaration names like `const window = ...`? No, disallow DOM global names.
             errors.append(
                 f"{rel}:{lineno}: banned DOM global `{m.group(1)}` referenced in NSH TSX SDK"
             )
 
-        # 2. Ban destructuring component `props` (`const { x } = props`).
-        if PROPS_DESTRUCTURE_VAR_RE.search(line):
-            errors.append(
-                f"{rel}:{lineno}: destructuring `props` breaks fine-grained NSH reactivity; use `props.x` or `split(props, [...])`"
-            )
+    # 2. Ban destructuring component `props` across single or multiple lines (`const { x } = props`).
+    for m in PROPS_DESTRUCTURE_VAR_RE.finditer(cleaned):
+        lineno = line_at(cleaned, m.start())
+        errors.append(
+            f"{rel}:{lineno}: destructuring `props` breaks fine-grained NSH reactivity; use `props.x` or `split(props, [...])`"
+        )
 
-        # 3. Ban destructuring props in PascalCase component parameter lists (`function Foo({ a })`).
-        if COMPONENT_DESTRUCTURE_PARAM_RE.search(line):
-            errors.append(
-                f"{rel}:{lineno}: destructuring component props parameter breaks NSH reactivity; accept `(props: ...)`"
-            )
+    # 3. Ban destructuring props in PascalCase component parameter lists across single or multiple lines.
+    for m in COMPONENT_DESTRUCTURE_PARAM_RE.finditer(cleaned):
+        lineno = line_at(cleaned, m.start())
+        errors.append(
+            f"{rel}:{lineno}: destructuring component props parameter breaks NSH reactivity; accept `(props: ...)`"
+        )
 
 if errors:
     for err in errors:
