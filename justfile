@@ -41,6 +41,17 @@ test:
 fuzz-check:
     cargo check --manifest-path fuzz/Cargo.toml --locked
 
+# Typecheck, test, and run bounded simulation on Quint formal specs
+formal-check:
+    @if command -v quint >/dev/null 2>&1; then \
+      QUINT="quint"; \
+    else \
+      QUINT="npx -y @informalsystems/quint@0.35.0"; \
+    fi; \
+    $QUINT typecheck formal/agent_guardrails.qnt && \
+    $QUINT test formal/agent_guardrails.qnt && \
+    $QUINT run --max-steps=25 --max-samples=200 --invariant=invAll formal/agent_guardrails.qnt
+
 # Run TSX typecheck and showcase contract tests (requires `nsh` CLI)
 test-tsx: tsx-guardrails
     cd examples/showcase && nsh check && nsh test
