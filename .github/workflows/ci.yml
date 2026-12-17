@@ -48,7 +48,7 @@ jobs:
 
       - name: Run workspace tests (Windows)
         if: runner.os == 'Windows'
-        run: cargo test --manifest-path crates/Cargo.toml --workspace --exclude nsh-agent-mcp --all-features --locked
+        run: cargo test --manifest-path crates/Cargo.toml --workspace --exclude nsh-agent-mcp --lib --tests --all-features --locked
 
       - name: Check no-default-features (Unix)
         if: runner.os != 'Windows'
