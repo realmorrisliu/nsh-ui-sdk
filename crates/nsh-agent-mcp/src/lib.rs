@@ -6,7 +6,7 @@ pub mod catalog_server;
 
 pub use catalog_server::{
     CatalogMcpServer, CatalogServerConfig, CatalogToolMode, CustomToolDefinition,
-    CustomToolHandler, McpContentBlock, McpToolResult, encode_base64,
+    CustomToolHandler, McpContentBlock, McpToolResult, UiBridgeExecutor, encode_base64,
 };
 
 use std::io::{self, BufRead, Write};
