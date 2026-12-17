@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 use nsh_core::prelude::cleanup;
 use nsh_ui_agent::{
     ActOptions, AgentComponent, AgentRegistry, AgentSnapshotOptions, AgentStep, AgentStepResult,
+    MAX_SNAPSHOT_COMPONENTS,
 };
 
 use crate::agent::use_agent_root;
@@ -267,9 +268,11 @@ impl LiveAgentBridge {
             include_off_page: Some(options.include_off_page),
             // Apply section prefix filtering below so both exact and nested
             // `"<section> > ..."` scopes match before applying `limit`.
+            // Pass `Some(0)` (unlimited) so `AgentRegistry` does not truncate
+            // at `MAX_SNAPSHOT_COMPONENTS` before section filtering runs.
             section: None,
             limit: if section_filter.is_some() {
-                None
+                Some(0)
             } else {
                 options.limit
             },
@@ -286,7 +289,8 @@ impl LiveAgentBridge {
                     .is_some_and(|s| s == prefix || s.starts_with(&nested_prefix))
             })
             .collect();
-        if let Some(limit) = options.limit {
+        let limit = options.limit.unwrap_or(MAX_SNAPSHOT_COMPONENTS);
+        if limit > 0 {
             filtered.truncate(limit);
         }
         Ok(filtered)
@@ -446,5 +450,55 @@ mod tests {
         );
         // Policy stack must be cleanly popped after act_with_policy returns.
         assert!(current_bridge_policy::<TestPolicy>().is_none());
+    }
+
+    #[test]
+    fn live_bridge_section_filter_survives_more_than_100_prior_controls() {
+        let rt = nsh_core::element::Runtime::default();
+        let _guard = rt.enter();
+        let mut bridge_out: Option<LiveAgentBridge> = None;
+        let _root = create_root(|| {
+            let bridge = use_live_agent_bridge();
+            with_agent_scope(AgentScope::section("Bulk"), || {
+                for idx in 0..(MAX_SNAPSHOT_COMPONENTS + 15) {
+                    let id = format!("bulk:{idx}");
+                    let label = format!("Bulk {idx}");
+                    let _ = use_button_parts(ButtonPartsConfig::new(id, label, || Ok(())));
+                }
+            });
+            with_agent_scope(AgentScope::section("Patch Review"), || {
+                let _ =
+                    use_button_parts(ButtonPartsConfig::new("patch:accept", "Accept", || Ok(())));
+                let _ =
+                    use_button_parts(ButtonPartsConfig::new("patch:reject", "Reject", || Ok(())));
+            });
+            bridge_out = Some(bridge);
+        });
+        let bridge = bridge_out.expect("bridge initialized");
+
+        let patch_all = bridge
+            .snapshot(LiveSnapshotOptions::default().with_section("Patch Review"))
+            .expect("section snapshot beyond 100 controls");
+        assert_eq!(patch_all.len(), 2);
+        assert_eq!(patch_all[0].label.as_deref(), Some("Accept"));
+        assert_eq!(patch_all[1].label.as_deref(), Some("Reject"));
+
+        let patch_one = bridge
+            .snapshot(
+                LiveSnapshotOptions::default()
+                    .with_section("Patch Review")
+                    .with_limit(1),
+            )
+            .expect("section snapshot with limit=1");
+        assert_eq!(patch_one.len(), 1);
+
+        let bulk_unlimited = bridge
+            .snapshot(
+                LiveSnapshotOptions::default()
+                    .with_section("Bulk")
+                    .with_limit(0),
+            )
+            .expect("section snapshot with limit=0 (unlimited)");
+        assert_eq!(bulk_unlimited.len(), MAX_SNAPSHOT_COMPONENTS + 15);
     }
 }
