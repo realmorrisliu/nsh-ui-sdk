@@ -204,12 +204,87 @@ pub trait CustomToolHandler: Send + Sync {
     fn call(&self, arguments: Value) -> Result<McpToolResult, String>;
 }
 
+/// Optional semantic UI bridge hook enabling [`CatalogMcpServer`] to expose
+/// non-intrusive `ui_snapshot` (with `AgentScope` `section` filtering) and
+/// `ui_act` tools alongside the domain command catalog — without moving the OS
+/// cursor or stealing foreground window focus.
+pub trait UiBridgeExecutor: Send + Sync {
+    fn ui_snapshot(&self, arguments: Value) -> Result<Value, String>;
+    fn ui_act(&self, arguments: Value) -> Result<Value, String>;
+}
+
+fn ui_bridge_tool_definitions() -> [Value; 2] {
+    [
+        json!({
+            "name": "ui_snapshot",
+            "description": "Inspect live nsh-ui-sdk semantic controls in the running window without touching mouse or focus. Optionally filter by AgentScope `section` prefix.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "section": {
+                        "type": "string",
+                        "description": "Optional AgentScope section prefix filter (e.g. \"Patch Review\" or \"Inspector\")."
+                    },
+                    "includeOffPage": {
+                        "type": "boolean",
+                        "description": "Include unmounted off-page controls declared via reveal_by."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional maximum number of controls to return."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "ui_act",
+            "description": "Execute semantic actions (press, setValue, setChecked, select, selectTab, etc.) on live nsh-ui-sdk controls without moving the OS cursor or stealing focus.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["steps"],
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "description": "Ordered semantic steps (`{id, action, value?, confirmToken?}`).",
+                        "items": {
+                            "type": "object",
+                            "required": ["id", "action"],
+                            "properties": {
+                                "id": { "type": "string" },
+                                "action": { "type": "string" },
+                                "value": {},
+                                "confirmToken": { "type": "string" }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+    ]
+}
+
 /// Reusable MCP JSON-RPC 2.0 server backed by a [`CommandCatalog`] and [`CommandExecutor`].
 pub struct CatalogMcpServer {
     catalog: Arc<dyn CommandCatalog>,
     executor: Arc<dyn CommandExecutor>,
     config: CatalogServerConfig,
     extensions: Vec<Arc<dyn CustomToolHandler>>,
+    ui_bridge: Option<Arc<dyn UiBridgeExecutor>>,
 }
 
 impl CatalogMcpServer {
@@ -229,7 +304,20 @@ impl CatalogMcpServer {
             executor,
             config,
             extensions: Vec::new(),
+            ui_bridge: None,
         }
+    }
+
+    /// Attaches an optional [`UiBridgeExecutor`] to expose `ui_snapshot` and `ui_act`
+    /// alongside the command catalog in a single unified MCP server.
+    pub fn with_ui_bridge(mut self, bridge: Arc<dyn UiBridgeExecutor>) -> Self {
+        self.ui_bridge = Some(bridge);
+        self
+    }
+
+    /// Attaches or replaces the optional [`UiBridgeExecutor`] in place.
+    pub fn set_ui_bridge(&mut self, bridge: Option<Arc<dyn UiBridgeExecutor>>) {
+        self.ui_bridge = bridge;
     }
 
     /// Registers a host extension tool, rejecting collisions with reserved `cmd_*` / `nsh_*`
@@ -243,9 +331,12 @@ impl CatalogMcpServer {
         if name.is_empty() {
             return Err("Extension tool name cannot be empty".to_string());
         }
-        if name.starts_with("cmd_") || name.starts_with("nsh_") {
+        if name.starts_with("cmd_")
+            || name.starts_with("nsh_")
+            || matches!(name, "ui_snapshot" | "ui_act")
+        {
             return Err(format!(
-                "Extension tool `{name}` collides with reserved `cmd_*` / `nsh_*` namespace"
+                "Extension tool `{name}` collides with reserved `cmd_*` / `nsh_*` / `ui_snapshot` / `ui_act` namespace"
             ));
         }
         if self.extensions.iter().any(|h| h.definition().name == name) {
@@ -293,6 +384,10 @@ impl CatalogMcpServer {
                 })
                 .collect(),
         };
+
+        if self.ui_bridge.is_some() {
+            tools.extend(ui_bridge_tool_definitions());
+        }
 
         for ext in &self.extensions {
             tools.push(ext.definition().to_wire_value());
@@ -359,7 +454,49 @@ impl CatalogMcpServer {
             .filter(|v| !v.is_null())
             .unwrap_or_else(|| json!({}));
 
-        // 1. Host-registered extension tools.
+        // 1. Optional unified UI bridge tools (`ui_snapshot`, `ui_act`).
+        if let Some(ref bridge) = self.ui_bridge {
+            match tool_name {
+                "ui_snapshot" => {
+                    if !arguments.is_object() {
+                        return jsonrpc_error(
+                            req_id,
+                            -32602,
+                            "`ui_snapshot` arguments must be a JSON object",
+                        );
+                    }
+                    return match bridge.ui_snapshot(arguments) {
+                        Ok(value) => {
+                            jsonrpc_ok(req_id, McpToolResult::json(&value).to_wire_value())
+                        }
+                        Err(err_text) => {
+                            jsonrpc_ok(req_id, McpToolResult::error(err_text).to_wire_value())
+                        }
+                    };
+                }
+                "ui_act" => {
+                    let valid_steps = arguments.get("steps").and_then(Value::as_array).is_some();
+                    if !valid_steps {
+                        return jsonrpc_error(
+                            req_id,
+                            -32602,
+                            "`ui_act` requires a `steps` JSON array",
+                        );
+                    }
+                    return match bridge.ui_act(arguments) {
+                        Ok(value) => {
+                            jsonrpc_ok(req_id, McpToolResult::json(&value).to_wire_value())
+                        }
+                        Err(err_text) => {
+                            jsonrpc_ok(req_id, McpToolResult::error(err_text).to_wire_value())
+                        }
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Host-registered extension tools.
         if let Some(ext) = self
             .extensions
             .iter()
@@ -519,5 +656,96 @@ mod tests {
             encode_base64(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]),
             "iVBORw0KGgo="
         );
+    }
+
+    struct DummyCatalog;
+    impl CommandCatalog for DummyCatalog {
+        fn descriptors(&self) -> Vec<nsh_ui_agent::catalog::CommandDescriptor> {
+            Vec::new()
+        }
+    }
+
+    struct DummyExec;
+    impl CommandExecutor for DummyExec {
+        fn execute(&self, _req: &ExecRequest) -> nsh_ui_agent::catalog::ExecResponse {
+            nsh_ui_agent::catalog::ExecResponse::ok(1, Vec::new())
+        }
+    }
+
+    struct DummyUiBridge;
+    impl UiBridgeExecutor for DummyUiBridge {
+        fn ui_snapshot(&self, arguments: Value) -> Result<Value, String> {
+            Ok(json!({
+                "section": arguments.get("section").cloned().unwrap_or(Value::Null),
+                "components": [{ "id": "patch:accept", "role": "button" }]
+            }))
+        }
+
+        fn ui_act(&self, arguments: Value) -> Result<Value, String> {
+            let count = arguments["steps"].as_array().map_or(0, Vec::len);
+            Ok(json!({ "ok": true, "executed": count }))
+        }
+    }
+
+    #[test]
+    fn catalog_server_exposes_and_dispatches_ui_bridge_tools() {
+        let mut server = CatalogMcpServer::new(Arc::new(DummyCatalog), Arc::new(DummyExec))
+            .with_ui_bridge(Arc::new(DummyUiBridge));
+        let names: Vec<String> = server
+            .tool_definitions()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect();
+        assert!(names.contains(&"cmd_catalog".to_string()));
+        assert!(names.contains(&"cmd_exec".to_string()));
+        assert!(names.contains(&"ui_snapshot".to_string()));
+        assert!(names.contains(&"ui_act".to_string()));
+
+        let snap = server
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "ui_snapshot", "arguments": { "section": "Patch Review" } }
+            }))
+            .expect("snapshot response");
+        assert_eq!(snap["result"]["isError"], false);
+        assert!(
+            snap["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Patch Review")
+        );
+
+        let act = server
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "ui_act",
+                    "arguments": { "steps": [{ "id": "patch:accept", "action": "press" }] }
+                }
+            }))
+            .expect("act response");
+        assert_eq!(act["result"]["isError"], false);
+        assert!(
+            act["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("\"executed\": 1")
+        );
+
+        let bad_act = server
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "ui_act", "arguments": {} }
+            }))
+            .expect("bad act error");
+        assert_eq!(bad_act["error"]["code"], -32602);
     }
 }

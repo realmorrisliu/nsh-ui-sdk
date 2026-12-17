@@ -26,6 +26,7 @@ pub mod ely;
 pub mod focus;
 #[cfg(all(feature = "ipc-unix", unix))]
 pub mod ipc;
+pub mod live_bridge;
 pub mod parts;
 pub mod parts_store;
 pub mod revealed;
@@ -70,6 +71,11 @@ pub use ipc::{
     ReadControlPredicate, dispatch_ipc_request, dispatch_ipc_request_with_policy,
     fail_closed_confirm_policy, host_approval_confirm_policy, is_ipc_exposure_allowed,
     spawn_agent_ipc, spawn_agent_ipc_if_enabled, start_agent_ipc,
+};
+pub use live_bridge::{
+    ENV_AGENT_BACKGROUND, LiveAgentBridge, LiveBridgeError, LiveSnapshotOptions,
+    current_bridge_policy, eval_background_launch, is_background_launch_requested,
+    should_apply_startup_activation, use_live_agent_bridge,
 };
 pub use parts::{
     AccordionParts, AccordionPartsConfig, AutocompleteParts, AutocompletePartsConfig, BannerParts,
