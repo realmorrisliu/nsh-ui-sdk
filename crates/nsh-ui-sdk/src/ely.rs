@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
+pub use ely_nsh_base::DialogBackdrop;
 use ely_nsh_base::{
     ButtonElement, DialogElement, InspectorElement, InspectorEvent, NumberFieldElement,
     NumberRange, SelectElement, SelectItem, SliderElement, SwitchElement, TabsElement,
@@ -777,11 +778,11 @@ pub fn ely_inspector(
             .counts(counts)
             .fields(fields)
             .values(move || {
-                values
-                    .get()
-                    .into_iter()
-                    .map(SharedString::from)
-                    .collect::<Vec<_>>()
+                values.with(|vals| {
+                    vals.iter()
+                        .map(|s| SharedString::from(s.clone()))
+                        .collect::<Vec<_>>()
+                })
             })
             .on_change(move |event: &InspectorEvent| {
                 let InspectorEvent::Change(idx, next) = event;
