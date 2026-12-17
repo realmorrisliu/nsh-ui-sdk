@@ -1676,9 +1676,18 @@ impl AgentRegistry {
         source: ChangeSource,
         force_secret: bool,
     ) {
+        let reg_id = self.instance_id();
+        let from_observer = DELIVERING_TO_OBSERVERS.with(|c| c.get() > 0);
+        let has_batch = !from_observer
+            && ACTIVE_BATCH_CHANGES.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .is_some_and(|(col_reg_id, _)| *col_reg_id == reg_id)
+            });
+
         let (entry, subs) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = inner.entries_by_id.get(id).cloned() else {
+            let Some(entry) = inner.entries_by_id.get(id) else {
                 return;
             };
             if let Some(tok) = expected_token
@@ -1688,7 +1697,17 @@ impl AgentRegistry {
             }
             inner.change_seq += 1;
             let seq = inner.change_seq;
-            inner.last_change_by_id.insert(id.to_string(), seq);
+            if let Some(slot) = inner.last_change_by_id.get_mut(id) {
+                *slot = seq;
+            } else {
+                inner.last_change_by_id.insert(id.to_string(), seq);
+            }
+            if inner.subscriptions.is_empty() && !has_batch {
+                return;
+            }
+            let Some(entry) = inner.entries_by_id.get(id).cloned() else {
+                return;
+            };
             (entry, inner.subscriptions.clone())
         };
 
@@ -1711,9 +1730,7 @@ impl AgentRegistry {
             source,
         };
 
-        let from_observer = DELIVERING_TO_OBSERVERS.with(|c| c.get() > 0);
-        if !from_observer {
-            let reg_id = self.instance_id();
+        if has_batch {
             ACTIVE_BATCH_CHANGES.with(|slot| {
                 if let Some((col_reg_id, list)) = slot.borrow_mut().as_mut()
                     && *col_reg_id == reg_id
@@ -1721,6 +1738,10 @@ impl AgentRegistry {
                     list.push(change.clone());
                 }
             });
+        }
+
+        if subs.is_empty() {
+            return;
         }
 
         struct ObserverDepthGuard;
