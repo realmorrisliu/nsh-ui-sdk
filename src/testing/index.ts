@@ -63,7 +63,9 @@ export function createKeyEvent(
   key: string,
   modifiers: Partial<KeyEvent["modifiers"]> = {}
 ): KeyEvent {
-  return {
+  // Include `isComposing: false` via a non-fresh binding so this stays type-compatible
+  // with both NSH 0.9 (without `isComposing`) and NSH 0.10+ (where it is required).
+  const event = {
     key,
     code: key.length === 1 ? `Key${key.toUpperCase()}` : key,
     modifiers: {
@@ -75,10 +77,12 @@ export function createKeyEvent(
       ...modifiers,
     },
     repeat: false,
+    isComposing: false,
     defaultPrevented: false,
     timestamp: 0,
     cancelled: false,
   };
+  return event;
 }
 
 /**
