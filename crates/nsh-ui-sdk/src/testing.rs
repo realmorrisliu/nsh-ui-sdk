@@ -4,6 +4,10 @@
 //! `create_root`, cold-start `offPage` auto-reveal verification, two-phase
 //! `confirmToken` guardrail checks, and Unix-socket IPC round-trip contracts.
 
+// This module is a public test-harness and assertion library whose helpers intentionally
+// panic with diagnostic messages when test contracts fail.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};

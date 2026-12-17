@@ -85,7 +85,7 @@ Project any primitive into typed NSH TSX slot components with `createParts(primi
 - Run `cd examples/showcase && nsh check && nsh test` to verify TSX compilation and contract tests.
 - Keep TSX and Rust (`crates/nsh-ui-agent`) implementations aligned against `spec/agent-protocol.md` and the golden JSON vectors in `spec/fixtures/`.
 
-## Rust SDK (nsh-core 0.9)
+## Rust SDK (nsh-core 0.10.0)
 
 In a Native Shell app, run `cargo add nsh-ui-sdk`. Import parts, behaviors and agent types from `nsh_ui_sdk` (for example `use nsh_ui_sdk::{AgentItem, TabsParts, use_tabs_parts};`). Use `use_agent_root`, ambient `use_part` lookup and `use_revealed_scope` for declarative `offPage` mounting.
 

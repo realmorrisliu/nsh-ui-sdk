@@ -2,6 +2,8 @@
 //! forwarding tool calls (`nsh_ping`, `nsh_snapshot`, `nsh_query`, `nsh_act`, `nsh_wait`)
 //! onto any live `nsh-agent/0.3` `0o600` Unix domain socket.
 
+#![forbid(unsafe_code)]
+
 pub mod catalog_server;
 
 pub use catalog_server::{

@@ -212,7 +212,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
     core.mount_root(&Root::new::<DemoRoot>(|| ()));
     core.commit();
-    let registry = DEMO_REG.with(|s| s.borrow_mut().take()).expect("registry");
+    let registry = DEMO_REG
+        .with(|s| s.borrow_mut().take())
+        .ok_or("registry not initialized by DemoRoot")?;
 
     let (server, receiver) = start_agent_ipc(
         registry,

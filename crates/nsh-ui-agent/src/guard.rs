@@ -425,18 +425,33 @@ pub fn try_mint_confirm_token(
 ///
 /// For tokens submitted to a specific [`crate::AgentRegistry`] instance, use
 /// [`crate::AgentRegistry::mint_confirm_token`].
+///
+/// # Panics
+///
+/// Panics if the OS CSPRNG is unavailable. Prefer [`try_mint_confirm_token`] for
+/// fallible handling.
 pub fn mint_confirm_token(request: &AgentActionRequest, ttl: Duration) -> String {
-    try_mint_confirm_token(request, ttl).expect("OS CSPRNG unavailable")
+    match try_mint_confirm_token(request, ttl) {
+        Ok(token) => token,
+        Err(err) => panic!("OS CSPRNG unavailable: {err}"),
+    }
 }
 
 /// Mints a `ct2` confirmation token with an explicit timestamp and HMAC key (primarily for testing).
+///
+/// # Panics
+///
+/// Panics if the OS CSPRNG is unavailable.
 pub fn mint_confirm_token_at(
     request: &AgentActionRequest,
     now_secs: u64,
     ttl: Duration,
     key: &[u8],
 ) -> String {
-    let nonce = try_next_confirm_nonce_hex().expect("OS CSPRNG unavailable");
+    let nonce = match try_next_confirm_nonce_hex() {
+        Ok(nonce) => nonce,
+        Err(err) => panic!("OS CSPRNG unavailable: {err}"),
+    };
     mint_confirm_token_with_nonce(request, now_secs, ttl, key, &nonce)
 }
 

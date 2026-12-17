@@ -4,6 +4,8 @@
 //! so every state machine can be composed cleanly across desktop, mobile, TUI,
 //! and headless test harnesses.
 
+#![forbid(unsafe_code)]
+
 pub mod autocomplete;
 pub mod details;
 pub mod fuzzy;
