@@ -20,6 +20,10 @@ fmt:
 arch-check:
     ./scripts/check-rust-architecture.sh
 
+# Enforce 1,200-line cap on Rust source files (ratcheted baseline)
+source-size:
+    ./scripts/check-rust-source-size.sh
+
 # Verify TSX SDK has zero DOM globals and zero component props destructuring
 tsx-guardrails:
     ./scripts/check-tsx-guardrails.sh
@@ -46,4 +50,4 @@ deny:
     cargo deny --manifest-path {{manifest}} check
 
 # Run full local verification suite
-check: fmt-check arch-check tsx-guardrails clippy test fuzz-check deny
+check: fmt-check source-size arch-check tsx-guardrails clippy test fuzz-check deny
