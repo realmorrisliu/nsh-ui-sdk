@@ -5,7 +5,7 @@ Composable headless UI primitives, behaviors, contract testing, and a semantic r
 **[Website & Live Web Demo →](https://realmorrisliu.github.io/nsh-ui-sdk/)** · **[Interactive Shipyard Demo →](https://realmorrisliu.github.io/nsh-ui-sdk/demo/)**
 
 - **TSX apps** (NSH 0.9+): `nsh add github:realmorrisliu/nsh-ui-sdk`. No Rust toolchain required.
-- **Rust apps** (nsh-core 0.9): `cargo add nsh-ui-sdk`. One dependency provides the UI parts, behaviors and agent bridge.
+- **Rust apps** (nsh-core 0.10.0): `cargo add nsh-ui-sdk`. One dependency provides the UI parts, behaviors and agent bridge.
 - **Optional MCP server** (Unix): `cargo install nsh-agent-mcp`. Only needed to connect an external MCP client.
 
 ---
@@ -87,7 +87,7 @@ cd examples/showcase && nsh test
 
 > **AI coding agents:** Install or point your agent at [`skills/nsh-ui-sdk/SKILL.md`](skills/nsh-ui-sdk/SKILL.md) for hardened NSH TSX rules, headless primitives, and `nsh-agent/0.3` integration patterns.
 
-### Rust (nsh-core 0.9)
+### Rust (nsh-core 0.10.0)
 
 In an existing Native Shell app, install the [Rust SDK](https://crates.io/crates/nsh-ui-sdk):
 

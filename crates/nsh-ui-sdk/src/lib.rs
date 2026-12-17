@@ -17,6 +17,8 @@
 //! - **Bespoke domain escape hatch**: [`register_control`] /
 //!   [`register_control_in`] paired with [`AgentScope`] (`with_agent_scope`).
 
+#![forbid(unsafe_code)]
+
 pub mod agent;
 #[cfg(feature = "base")]
 pub mod base;

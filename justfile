@@ -1,0 +1,37 @@
+# ThinkSmart Systems standard task runner for nsh-ui-sdk
+
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+manifest := "crates/Cargo.toml"
+
+# List available recipes
+default:
+    @just --list
+
+# Check Rust formatting across the workspace
+fmt-check:
+    cargo fmt --manifest-path {{manifest}} --all -- --check
+
+# Format all Rust crates
+fmt:
+    cargo fmt --manifest-path {{manifest}} --all
+
+# Run clippy across all targets and features with warnings denied
+clippy:
+    cargo clippy --manifest-path {{manifest}} --workspace --all-targets --all-features --locked -- -D warnings
+
+# Run all Rust workspace tests and no-default-features check
+test:
+    cargo test --manifest-path {{manifest}} --workspace --all-features --locked
+    cargo check --manifest-path {{manifest}} --workspace --no-default-features --locked
+
+# Run TSX typecheck and showcase contract tests (requires `nsh` CLI)
+test-tsx:
+    cd examples/showcase && nsh check && nsh test
+
+# Audit dependencies with cargo-deny
+deny:
+    cargo deny --manifest-path {{manifest}} check
+
+# Run full local verification suite
+check: fmt-check clippy test deny

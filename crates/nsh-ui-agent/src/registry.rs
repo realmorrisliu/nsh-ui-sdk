@@ -1484,7 +1484,9 @@ impl AgentRegistry {
             if existing.token != token {
                 return;
             }
-            let entry = inner.entries_by_ref.remove(ref_id).unwrap();
+            let Some(entry) = inner.entries_by_ref.remove(ref_id) else {
+                return;
+            };
             inner.live_order.retain(|r| r != ref_id);
             if inner
                 .entries_by_id
@@ -1914,12 +1916,21 @@ impl AgentRegistry {
 
     /// Mints a single-use HMAC-SHA256 `confirmToken` (`ct2`) bound to this registry's
     /// CSPRNG HMAC key and `req`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS CSPRNG is unavailable. Prefer [`Self::try_mint_confirm_token`]
+    /// for fallible handling.
     pub fn mint_confirm_token(&self, req: &AgentActionRequest, ttl: Duration) -> String {
-        self.try_mint_confirm_token(req, ttl)
-            .expect("OS CSPRNG unavailable for confirmToken minting")
+        match self.try_mint_confirm_token(req, ttl) {
+            Ok(token) => token,
+            Err(err) => panic!("OS CSPRNG unavailable for confirmToken minting: {err}"),
+        }
     }
 
-    fn try_mint_confirm_token(
+    /// Fallibly mints a single-use HMAC-SHA256 `confirmToken` (`ct2`) bound to this registry's
+    /// CSPRNG HMAC key and `req`.
+    pub fn try_mint_confirm_token(
         &self,
         req: &AgentActionRequest,
         ttl: Duration,
@@ -2464,10 +2475,6 @@ impl AgentRegistry {
             return evaluate_expect_step(step, target_comp.as_ref());
         }
 
-        if live_entry.is_none() && off_page_entry.is_none() {
-            return AgentStepResult::failure(&step.r#ref, &step.action, AgentErrorCode::NotFound);
-        }
-
         // Stage 2: Extract target metadata and check disabled.
         let (
             target_ref,
@@ -2502,8 +2509,7 @@ impl AgentRegistry {
                 read_items(entry),
                 entry.closed,
             )
-        } else {
-            let off = off_page_entry.as_ref().unwrap();
+        } else if let Some(off) = off_page_entry.as_ref() {
             (
                 off.r#ref.clone(),
                 off.component.clone(),
@@ -2517,6 +2523,8 @@ impl AgentRegistry {
                 off.items.clone(),
                 off.closed,
             )
+        } else {
+            return AgentStepResult::failure(&step.r#ref, &step.action, AgentErrorCode::NotFound);
         };
 
         if target_disabled {
@@ -2679,7 +2687,9 @@ impl AgentRegistry {
             live_entry = Some(mounted);
         }
 
-        let entry = live_entry.unwrap();
+        let Some(entry) = live_entry else {
+            return AgentStepResult::failure(&target_ref, &step.action, AgentErrorCode::NotFound);
+        };
         let live_items = read_items(&entry);
         let mut final_args = resolved.args.clone();
         if let Some(err) = validate_closed_item(
@@ -3741,9 +3751,6 @@ fn resolve_live_target(
                     .cloned()
                     .collect();
             }
-            if matches.len() == 1 {
-                return TargetMatch::Found(matches.into_iter().next().unwrap());
-            }
             if matches.len() > 1 {
                 let detail = format_ambiguous_candidates(
                     target,
@@ -3756,6 +3763,9 @@ fn resolve_live_target(
                     }),
                 );
                 return TargetMatch::Ambiguous(detail);
+            }
+            if let Some(found) = matches.into_iter().next() {
+                return TargetMatch::Found(found);
             }
         }
     }
@@ -3771,9 +3781,6 @@ fn resolve_live_target(
         })
         .cloned()
         .collect();
-    if label_matches.len() == 1 {
-        return TargetMatch::Found(label_matches.into_iter().next().unwrap());
-    }
     if label_matches.len() > 1 {
         let detail = format_ambiguous_candidates(
             target,
@@ -3786,6 +3793,9 @@ fn resolve_live_target(
             }),
         );
         return TargetMatch::Ambiguous(detail);
+    }
+    if let Some(found) = label_matches.into_iter().next() {
+        return TargetMatch::Found(found);
     }
 
     // 4. Exact instance `id` fallback.

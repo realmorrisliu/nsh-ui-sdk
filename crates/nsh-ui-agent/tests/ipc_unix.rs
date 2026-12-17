@@ -1,4 +1,5 @@
 #![cfg(all(feature = "ipc-unix", unix))]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -740,9 +741,11 @@ fn ipc_unix_socket_cleanup_guard_respects_inode_and_never_deletes_replacement() 
     let guard_a = register_socket_cleanup(&sock_path).unwrap();
 
     // Simulate a newer process replacing an inactive socket at the same path (new inode).
-    drop(listener_a);
+    // Keep `listener_a` alive until after `listener_b` binds so Linux ext4/tmpfs cannot
+    // immediately recycle the freed inode number for the replacement socket.
     let _ = std::fs::remove_file(&sock_path);
     let _listener_b = UnixListener::bind(&sock_path).unwrap();
+    drop(listener_a);
 
     // Dropping `guard_a` must NOT delete `listener_b`'s socket because the inode changed.
     drop(guard_a);
