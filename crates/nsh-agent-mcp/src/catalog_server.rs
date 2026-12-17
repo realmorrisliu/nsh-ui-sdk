@@ -308,16 +308,42 @@ impl CatalogMcpServer {
         }
     }
 
+    fn validate_ui_bridge_names(&self) -> Result<(), String> {
+        if self.config.mode == CatalogToolMode::RawTools {
+            for reserved in ["ui_snapshot", "ui_act"] {
+                if self.catalog.descriptors().iter().any(|d| d.id == reserved) {
+                    return Err(format!(
+                        "UI bridge tool `{reserved}` collides with registered command ID in raw-tools mode"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Attaches an optional [`UiBridgeExecutor`] to expose `ui_snapshot` and `ui_act`
     /// alongside the command catalog in a single unified MCP server.
-    pub fn with_ui_bridge(mut self, bridge: Arc<dyn UiBridgeExecutor>) -> Self {
-        self.ui_bridge = Some(bridge);
-        self
+    ///
+    /// Returns an error if [`CatalogToolMode::RawTools`] already exposes a catalog
+    /// command named `ui_snapshot` or `ui_act`.
+    pub fn with_ui_bridge(mut self, bridge: Arc<dyn UiBridgeExecutor>) -> Result<Self, String> {
+        self.set_ui_bridge(Some(bridge))?;
+        Ok(self)
     }
 
     /// Attaches or replaces the optional [`UiBridgeExecutor`] in place.
-    pub fn set_ui_bridge(&mut self, bridge: Option<Arc<dyn UiBridgeExecutor>>) {
+    ///
+    /// Returns an error if attaching in [`CatalogToolMode::RawTools`] would collide
+    /// with an existing `ui_snapshot` or `ui_act` catalog command ID.
+    pub fn set_ui_bridge(
+        &mut self,
+        bridge: Option<Arc<dyn UiBridgeExecutor>>,
+    ) -> Result<(), String> {
+        if bridge.is_some() {
+            self.validate_ui_bridge_names()?;
+        }
         self.ui_bridge = bridge;
+        Ok(())
     }
 
     /// Registers a host extension tool, rejecting collisions with reserved `cmd_*` / `nsh_*`
@@ -690,7 +716,8 @@ mod tests {
     #[test]
     fn catalog_server_exposes_and_dispatches_ui_bridge_tools() {
         let mut server = CatalogMcpServer::new(Arc::new(DummyCatalog), Arc::new(DummyExec))
-            .with_ui_bridge(Arc::new(DummyUiBridge));
+            .with_ui_bridge(Arc::new(DummyUiBridge))
+            .expect("attach ui bridge in compact mode");
         let names: Vec<String> = server
             .tool_definitions()
             .as_array()
@@ -747,5 +774,52 @@ mod tests {
             }))
             .expect("bad act error");
         assert_eq!(bad_act["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn catalog_server_rejects_ui_bridge_collision_in_raw_tools_mode() {
+        struct CollidingCatalog;
+        impl CommandCatalog for CollidingCatalog {
+            fn descriptors(&self) -> Vec<nsh_ui_agent::catalog::CommandDescriptor> {
+                vec![nsh_ui_agent::catalog::CommandDescriptor {
+                    id: "ui_snapshot".to_string(),
+                    domain: "ui".to_string(),
+                    label: "Custom Snapshot".to_string(),
+                    summary: "Collides with UI bridge tool name".to_string(),
+                    params_schema: json!({ "type": "object" }),
+                    result_schema: json!({ "type": "object" }),
+                    mutating: false,
+                    path_scoped: false,
+                }]
+            }
+        }
+
+        let mut server = CatalogMcpServer::with_config(
+            Arc::new(CollidingCatalog),
+            Arc::new(DummyExec),
+            CatalogServerConfig {
+                mode: CatalogToolMode::RawTools,
+                ..CatalogServerConfig::default()
+            },
+        );
+        let err = server
+            .set_ui_bridge(Some(Arc::new(DummyUiBridge)))
+            .expect_err("raw-tools collision must be rejected");
+        assert!(err.contains("ui_snapshot"), "unexpected error: {err}");
+        // Removing a bridge remains allowed.
+        assert!(server.set_ui_bridge(None).is_ok());
+
+        let builder_err = CatalogMcpServer::with_config(
+            Arc::new(CollidingCatalog),
+            Arc::new(DummyExec),
+            CatalogServerConfig {
+                mode: CatalogToolMode::RawTools,
+                ..CatalogServerConfig::default()
+            },
+        )
+        .with_ui_bridge(Arc::new(DummyUiBridge))
+        .err()
+        .expect("builder must also reject raw-tools collision");
+        assert!(builder_err.contains("ui_snapshot"));
     }
 }
