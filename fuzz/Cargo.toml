@@ -1,0 +1,30 @@
+[package]
+name = "nsh-ui-sdk-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+nsh-ui-agent = { path = "../crates/nsh-ui-agent", features = ["ipc-unix", "mcp"] }
+serde_json = "1"
+
+[[bin]]
+name = "ipc_wire"
+path = "fuzz_targets/ipc_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "confirm_token"
+path = "fuzz_targets/confirm_token.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

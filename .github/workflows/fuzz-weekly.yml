@@ -1,0 +1,42 @@
+name: Fuzz (Weekly)
+
+on:
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      max_total_time:
+        description: "Max fuzzing seconds per target"
+        required: false
+        default: "60"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [ipc_wire, confirm_token]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust nightly toolchain
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@cargo-fuzz
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz -> target
+
+      - name: Run bounded fuzz campaign
+        run: |
+          cargo fuzz run --fuzz-dir fuzz "${{ matrix.target }}" -- \
+            -max_total_time=${{ github.event.inputs.max_total_time || '60' }} \
+            -rss_limit_mb=2048

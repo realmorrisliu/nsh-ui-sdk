@@ -16,6 +16,14 @@ fmt-check:
 fmt:
     cargo fmt --manifest-path {{manifest}} --all
 
+# Verify crate dependency DAG and #![forbid(unsafe_code)] boundaries
+arch-check:
+    ./scripts/check-rust-architecture.sh
+
+# Verify TSX SDK has zero DOM globals and zero component props destructuring
+tsx-guardrails:
+    ./scripts/check-tsx-guardrails.sh
+
 # Run clippy across all targets and features with warnings denied
 clippy:
     cargo clippy --manifest-path {{manifest}} --workspace --all-targets --all-features --locked -- -D warnings
@@ -25,8 +33,12 @@ test:
     cargo test --manifest-path {{manifest}} --workspace --all-features --locked
     cargo check --manifest-path {{manifest}} --workspace --no-default-features --locked
 
+# Check standalone fuzz targets compile
+fuzz-check:
+    cargo check --manifest-path fuzz/Cargo.toml --locked
+
 # Run TSX typecheck and showcase contract tests (requires `nsh` CLI)
-test-tsx:
+test-tsx: tsx-guardrails
     cd examples/showcase && nsh check && nsh test
 
 # Audit dependencies with cargo-deny
@@ -34,4 +46,4 @@ deny:
     cargo deny --manifest-path {{manifest}} check
 
 # Run full local verification suite
-check: fmt-check clippy test deny
+check: fmt-check arch-check tsx-guardrails clippy test fuzz-check deny
