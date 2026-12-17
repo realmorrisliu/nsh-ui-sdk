@@ -15,7 +15,16 @@ manifest = sys.argv[2]
 
 meta = json.loads(
     subprocess.check_output(
-        ["cargo", "metadata", "--manifest-path", manifest, "--format-version", "1", "--locked"],
+        [
+            "cargo",
+            "metadata",
+            "--manifest-path",
+            manifest,
+            "--format-version",
+            "1",
+            "--all-features",
+            "--locked",
+        ],
         text=True,
     )
 )

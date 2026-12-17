@@ -48,6 +48,7 @@ proptest! {
         attempted_input in secret_payload_strategy(),
     ) {
         prop_assume!(secret_a != secret_b);
+        prop_assume!(attempted_input != secret_a && attempted_input != secret_b);
 
         let run_scenario = |initial_secret: &str| {
             let reg = AgentRegistry::new();
@@ -68,6 +69,7 @@ proptest! {
                 ComponentDescriptor::new("input")
                     .id("vault.api_key")
                     .label("API Key")
+                    .auto_observe(true)
                     .scope(AgentScopeMeta {
                         section: Some("Security".to_string()),
                         secret: Some(true),
@@ -108,7 +110,9 @@ proptest! {
             );
             let act_err_json = serde_json::to_string(&act_err).unwrap();
 
-            let obs_json = serde_json::to_string(&*observed.lock().unwrap()).unwrap();
+            let obs_events = observed.lock().unwrap();
+            assert!(!obs_events.is_empty(), "secret setValue must emit at least one observe() event");
+            let obs_json = serde_json::to_string(&*obs_events).unwrap();
 
             (snap_json, query_json, act_ok_json, act_err_json, obs_json)
         };
@@ -126,8 +130,9 @@ proptest! {
             prop_assert!(!surface.contains(&attempted_input), "attempted_input leaked in {surface}");
         }
 
-        // Redaction marker must be present in snapshot.
+        // Redaction marker must be present in both snapshot and observe() output.
         prop_assert!(snap_a.contains(REDACTED));
+        prop_assert!(obs_a.contains(REDACTED));
 
         // Strict non-interference: observable outputs are identical for secret_a vs secret_b.
         prop_assert_eq!(snap_a, snap_b);
