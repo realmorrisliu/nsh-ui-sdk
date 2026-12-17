@@ -38,6 +38,10 @@ jobs:
         if: runner.os != 'Windows'
         run: ./scripts/check-rust-architecture.sh
 
+      - name: Check Rust source-size ratchet
+        if: runner.os != 'Windows'
+        run: ./scripts/check-rust-source-size.sh
+
       - name: Check fuzz targets compile
         if: runner.os != 'Windows'
         run: cargo check --manifest-path fuzz/Cargo.toml --locked
