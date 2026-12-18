@@ -290,7 +290,8 @@ impl ButtonParts {
         })
     }
 
-    /// Attaches `Button` role, label, disabled state, and `on_press` onto `view`.
+    /// Attaches `Button` role, label, disabled state, and `on_press` onto `view`
+    /// without replacing any `ElementRef` already attached to `view`.
     fn bind_trigger_inner<V: Accessible + Interactive>(
         &self,
         view: V,
@@ -298,7 +299,6 @@ impl ButtonParts {
     ) -> V {
         let disabled_fn = self.disabled_fn.clone();
         let this = self.clone();
-        let view = crate::presence::maybe_bind_presence_element(view, &self.id);
         view.accessible(true)
             .role(AccessibilityRole::Button)
             .label(SharedString::from(self.label.clone()))
@@ -317,9 +317,19 @@ impl ButtonParts {
     }
 
     /// Binds a button trigger view with `Button` role, label, disabled state, and `on_press`
-    /// without overwriting any `test_id` already set on `view`.
+    /// without overwriting any `test_id` or `ElementRef` already set on `view`.
     pub fn bind_trigger<V: Accessible + Interactive>(&self, view: V) -> V {
         self.bind_trigger_inner(view, None)
+    }
+
+    /// Binds a button trigger view and attaches a fresh `ElementRef` registered with
+    /// the ambient [`crate::AgentPresenceStore`] under [`Self::id`].
+    ///
+    /// Use [`crate::bind_presence_element`] instead if `view` already owns an `ElementRef`.
+    pub fn bind_trigger_with_presence<V: Accessible + Interactive>(&self, view: V) -> V {
+        let node = element_ref();
+        crate::presence::bind_presence_element(&self.id, node);
+        self.bind_trigger_inner(view, None).element_ref(&node)
     }
 
     /// Binds a button trigger view and attaches the shared `test_id` (defaulting to [`Self::id`])

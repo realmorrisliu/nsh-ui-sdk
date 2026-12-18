@@ -42,7 +42,7 @@ fn core_harness_resolves_bounds_redacts_secrets_and_renders_overlay() {
                 .w(px(800.0))
                 .h(px(600.0))
                 .child(
-                    btn.bind_trigger(
+                    btn.bind_trigger_with_presence(
                         view()
                             .absolute()
                             .left(px(40.0))
@@ -68,7 +68,8 @@ fn core_harness_resolves_bounds_redacts_secrets_and_renders_overlay() {
                         .top(px(200.0))
                         .w(px(80.0))
                         .h(px(30.0))
-                        .agent_press("viewext:ping", "Ping", || Ok(())),
+                        .agent_press("viewext:ping", "Ping", || Ok(()))
+                        .agent_presence_target("viewext:ping"),
                 )
                 .child(
                     AgentPresenceOverlay::new(presence.clone())
@@ -311,7 +312,7 @@ fn builtin_overlay_renders_all_shapes_and_passes_pointer_events_through() {
             .w(px(800.0))
             .h(px(600.0))
             .child(
-                btn.bind_trigger(
+                btn.bind_trigger_with_presence(
                     view()
                         .absolute()
                         .left(px(50.0))
@@ -370,4 +371,87 @@ fn builtin_overlay_renders_all_shapes_and_passes_pointer_events_through() {
     });
 
     assert_eq!(*human_clicks.lock().unwrap(), 1);
+}
+
+#[test]
+fn stale_bounds_rejected_on_target_change_and_focus_ref_preserved() {
+    use nsh_ui_sdk::{AgentCursorBounds, FocusScopeOptions, use_focus_scope};
+
+    let (mut harness, (bridge, presence, focus_scope)) = AgentCoreHarness::mount_with(move || {
+        let bridge = use_live_agent_bridge();
+        let presence = use_agent_presence();
+        let focus_scope =
+            use_focus_scope(signal(true), element_ref(), None, FocusScopeOptions::new());
+
+        let root = view().relative().w(px(800.0)).h(px(600.0)).child(
+            view()
+                .absolute()
+                .left(px(24.0))
+                .top(px(32.0))
+                .w(px(100.0))
+                .h(px(30.0))
+                .agent_focus_in(&focus_scope, "focus:btn", false)
+                .agent_press("focus:btn", "Focus Button", || Ok(())),
+        );
+
+        (root, (bridge, presence, focus_scope))
+    });
+
+    // Chaining .agent_focus_in(...).agent_press(...) preserves focus registration AND resolves presence bounds.
+    let b = bridge.clone();
+    let scope = focus_scope.clone();
+    harness.with_agent(move |_| {
+        assert_eq!(
+            scope.step_tab(false).as_deref(),
+            Some("focus:btn"),
+            "step_tab must still focus the mounted ElementRef"
+        );
+        let res = b
+            .act_batch(
+                &[AgentStep::new("focus:btn", "press")],
+                ActOptions::default(),
+            )
+            .expect("act succeeds");
+        assert!(res.ok);
+    });
+    harness.flush_tasks();
+
+    let p = presence.clone();
+    harness.with_agent(move |_| {
+        let cur = p.cursor_for("agent").expect("cursor present");
+        let bounds = cur
+            .bounds
+            .expect("bounds resolved via shared focus ElementRef");
+        assert!((bounds.x - 24.0).abs() < 1.0);
+        assert!((bounds.y - 32.0).abs() < 1.0);
+        let old_seq = cur.seq;
+
+        // Actor moves to a new unmeasured target (target B -> bounds: None).
+        p.report_domain_action(
+            AgentActor::default(),
+            "orbit",
+            Some("Viewport".to_string()),
+            None,
+        );
+        let moved = p.cursor_for("agent").expect("moved cursor");
+        assert_eq!(moved.bounds, None);
+        assert!(moved.seq > old_seq);
+
+        // Stale bounds from old_seq MUST be rejected and never applied to target B.
+        p.apply_bounds(
+            "agent",
+            old_seq,
+            AgentCursorBounds {
+                x: 24.0,
+                y: 32.0,
+                width: 100.0,
+                height: 30.0,
+            },
+        );
+        let after_stale = p.cursor_for("agent").expect("cursor after stale apply");
+        assert_eq!(
+            after_stale.bounds, None,
+            "stale bounds from prior target must not be applied after target change"
+        );
+    });
 }

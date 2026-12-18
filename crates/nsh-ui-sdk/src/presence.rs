@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nsh_core::prelude::{
-    Accessible, ElementRef, Measurement, Signal, cleanup, element_ref, provide_context,
-    set_timeout, signal, spawn, try_os, untracked, use_context,
+    ElementRef, Measurement, Signal, cleanup, provide_context, set_timeout, signal, spawn, try_os,
+    untracked, use_context,
 };
 use nsh_ui_agent::{AgentActor, AgentPresenceEvent, AgentPresencePhase};
 use serde::{Deserialize, Serialize};
@@ -349,10 +349,13 @@ impl AgentPresenceStore {
         }
     }
 
-    /// Applies an asynchronous [`Measurement`] to `actor_id` if no newer target
-    /// event has superseded `expected_seq`.
+    /// Applies an asynchronous [`Measurement`] to `actor_id` only if its current
+    /// sequence number exactly matches `expected_seq`.
     pub fn apply_measurement(&self, actor_id: &str, expected_seq: u64, measurement: Measurement) {
-        self.apply_measurement_for_target(actor_id, expected_seq, None, measurement);
+        let Some(bounds) = AgentCursorBounds::from_measurement(measurement) else {
+            return;
+        };
+        self.apply_bounds(actor_id, expected_seq, bounds);
     }
 
     fn apply_measurement_for_target(
@@ -365,25 +368,20 @@ impl AgentPresenceStore {
         let Some(bounds) = AgentCursorBounds::from_measurement(measurement) else {
             return;
         };
-        if let Some(expected_key) = expected_target_key {
-            let current_matches = self
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .last_target_key_by_actor
-                .get(actor_id)
-                .is_some_and(|k| k == expected_key);
-            if !current_matches {
-                return;
-            }
+        let Some(expected_key) = expected_target_key else {
+            self.apply_bounds(actor_id, expected_seq, bounds);
+            return;
+        };
+        let current_matches = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_target_key_by_actor
+            .get(actor_id)
+            .is_some_and(|k| k == expected_key);
+        if !current_matches {
+            return;
         }
-        self.apply_bounds(actor_id, expected_seq, bounds);
-    }
-
-    /// Applies resolved [`AgentCursorBounds`] to `actor_id` if its current `seq`
-    /// matches `expected_seq` (or is still on the same target from a subsequent
-    /// `Settled` event).
-    pub fn apply_bounds(&self, actor_id: &str, expected_seq: u64, bounds: AgentCursorBounds) {
         let mut next = untracked(|| self.cursors.try_get()).unwrap_or_default();
         let Some(slot) = next.iter_mut().find(|c| c.actor.id == actor_id) else {
             return;
@@ -392,6 +390,20 @@ impl AgentPresenceStore {
             return;
         }
         if slot.seq != expected_seq && slot.bounds.is_some() {
+            return;
+        }
+        slot.bounds = Some(bounds);
+        let _ = self.cursors.try_set(next);
+    }
+
+    /// Applies resolved [`AgentCursorBounds`] to `actor_id` only if its current
+    /// sequence number exactly matches `expected_seq`.
+    pub fn apply_bounds(&self, actor_id: &str, expected_seq: u64, bounds: AgentCursorBounds) {
+        let mut next = untracked(|| self.cursors.try_get()).unwrap_or_default();
+        let Some(slot) = next.iter_mut().find(|c| c.actor.id == actor_id) else {
+            return;
+        };
+        if slot.seq != expected_seq {
             return;
         }
         slot.bounds = Some(bounds);
@@ -489,20 +501,4 @@ pub fn bind_presence_element(control_id_or_ref: impl Into<String>, element: Elem
     }
     store.bind_element(key.clone(), element);
     cleanup(move || store.unbind_element(&key));
-}
-
-/// Attaches an [`ElementRef`] to `view` and binds it to the ambient
-/// [`AgentPresenceStore`] only when a presence store is active in context.
-pub(crate) fn maybe_bind_presence_element<V: Accessible>(view: V, control_id_or_ref: &str) -> V {
-    let Some(store) = use_agent_presence_store() else {
-        return view;
-    };
-    if control_id_or_ref.is_empty() {
-        return view;
-    }
-    let el = element_ref();
-    let key = control_id_or_ref.to_string();
-    store.bind_element(key.clone(), el);
-    cleanup(move || store.unbind_element(&key));
-    view.element_ref(&el)
 }
