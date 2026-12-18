@@ -313,6 +313,7 @@ impl InputParts {
             AccessibilityRole::Textbox
         };
         let input_ref = self.input_ref();
+        crate::presence::bind_presence_element(&self.id, input_ref);
         view.accessible(true)
             .role(role)
             .label(SharedString::from(self.label.clone()))

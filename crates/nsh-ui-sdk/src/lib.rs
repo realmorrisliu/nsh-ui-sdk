@@ -31,6 +31,8 @@ pub mod ipc;
 pub mod live_bridge;
 pub mod parts;
 pub mod parts_store;
+pub mod presence;
+pub mod presence_overlay;
 pub mod revealed;
 pub mod roving;
 pub mod testing;
@@ -105,6 +107,14 @@ pub use parts::{
     use_toast_parts, use_tooltip_parts, use_tree_parts,
 };
 pub use parts_store::{use_part, use_part_in};
+pub use presence::{
+    AgentCursorBounds, AgentCursorState, AgentPresenceStore, DEFAULT_IDLE_TIMEOUT,
+    bind_presence_element, use_agent_presence, use_agent_presence_store,
+};
+pub use presence_overlay::{
+    AgentCursorShape, AgentCursorStyle, AgentFallbackCorner, AgentPresenceOverlay,
+    format_cursor_caption,
+};
 pub use revealed::{RevealedScope, use_revealed_scope, use_revealed_scope_unit};
 pub use roving::{
     RovingActivation, RovingFocus, RovingFocusOptions, RovingItemOptions, RovingMember,
@@ -132,16 +142,18 @@ pub use nsh_ui_agent::ipc::{
 #[cfg(feature = "mcp")]
 pub use nsh_ui_agent::mcp_tool_definitions;
 pub use nsh_ui_agent::{
-    ActOptions, ActResult, ActionContext, ActionOutcome, AgentActionRequest, AgentChoice,
-    AgentComponent, AgentErrorCode, AgentItem, AgentQueryOptions, AgentQueryResult, AgentRegistry,
-    AgentRevealBinding, AgentScopeMeta, AgentSnapshotOptions, AgentStep, AgentStepResult,
-    AllowDecision, ApprovalStatus, ChangeSource as AgentChangeSource, ComponentDescriptor,
-    ConfirmRequestHook, ConfirmTokenError, ContextActionHandler, DEFAULT_CONFIRM_TOKEN_TTL,
-    HostApprovalHook, MAX_SNAPSHOT_COMPONENTS, ObserveGuard, ObserveOptions, ObservedChange,
-    OffPageDescriptor, PROTOCOL_VERSION, PendingApprovalInfo, REDACTED, RegistrationGuard,
-    SPEC_VERSION, SettleGuard, SnapshotResult, UiBridgeExecutor, agent_choice,
+    ActOptions, ActResult, ActionContext, ActionOutcome, AgentActionRequest, AgentActor,
+    AgentChoice, AgentComponent, AgentErrorCode, AgentItem, AgentPresenceEvent, AgentPresencePhase,
+    AgentQueryOptions, AgentQueryResult, AgentRegistry, AgentRevealBinding, AgentScopeMeta,
+    AgentSnapshotOptions, AgentStep, AgentStepResult, AllowDecision, ApprovalStatus,
+    ChangeSource as AgentChangeSource, ComponentDescriptor, ConfirmRequestHook, ConfirmTokenError,
+    ContextActionHandler, DEFAULT_CONFIRM_TOKEN_TTL, HostApprovalHook, MAX_SNAPSHOT_COMPONENTS,
+    ObserveGuard, ObserveOptions, ObservedChange, OffPageDescriptor, PROTOCOL_VERSION,
+    PendingApprovalInfo, PresenceGuard, PresenceSink, REDACTED, RegistrationGuard, SPEC_VERSION,
+    SettleGuard, SnapshotResult, UiBridgeExecutor, agent_choice, current_agent_actor,
     current_change_source, mint_confirm_token, mint_confirm_token_at, resolve_action_synonym,
-    verify_confirm_token, verify_confirm_token_at, with_source as with_agent_source,
+    verify_confirm_token, verify_confirm_token_at, with_agent_actor,
+    with_source as with_agent_source,
 };
 pub use nsh_ui_behaviors::{
     AutocompleteAccept, AutocompleteItem, ChangeDetails, ChangeOptions, ChangeSource,

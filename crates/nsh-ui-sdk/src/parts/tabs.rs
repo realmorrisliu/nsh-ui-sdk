@@ -240,10 +240,20 @@ impl TabsParts {
         Ok(())
     }
 
-    /// Attaches tablist ARIA role and orientation to the tab group container.
+    /// Attaches tablist ARIA role and orientation to the tab group container
+    /// without overwriting any `ElementRef` already set on `view`.
     pub fn bind_list<V: Accessible>(&self, view: V) -> V {
         view.role(AccessibilityRole::Tablist)
             .accessibility_orientation(axis_for_orientation(self.orientation))
+    }
+
+    /// Attaches tablist ARIA role, orientation, and a presence-bound `ElementRef`
+    /// under [`Self::id`]. Use [`crate::bind_presence_element`] instead if `view`
+    /// already owns an `ElementRef`.
+    pub fn bind_list_with_presence<V: Accessible>(&self, view: V) -> V {
+        let node = element_ref();
+        crate::presence::bind_presence_element(&self.id, node);
+        self.bind_list(view).element_ref(&node)
     }
 
     /// Attaches tablist ARIA role, shared `test_id` (defaulting to [`Self::id`]), and orientation to an interactive tab group container.

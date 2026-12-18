@@ -23,6 +23,9 @@ use crate::guard::{
     AgentActionRequest, is_redacted_field, redact_value, resolve_action_synonym,
     resolve_closed_item_value, validate_closed_item,
 };
+use crate::presence::{
+    AgentPresenceEvent, AgentPresencePhase, current_agent_actor, format_presence_detail,
+};
 use crate::types::{AgentErrorCode, AgentStep, AgentStepResult, ChangeSource, ObservedChange};
 use crate::wire::ActResult;
 
@@ -659,6 +662,26 @@ impl AgentRegistry {
             r#ref: entry.r#ref.clone(),
             id: entry.id.clone(),
         };
+        let presence_template = if !is_hidden(&entry) && self.has_presence_sinks() {
+            let secret_ctrl = is_secret(&entry, &before_state);
+            let detail = format_presence_detail(&resolved.action, &final_args, secret_ctrl);
+            let event = AgentPresenceEvent {
+                actor: current_agent_actor().unwrap_or_default(),
+                target_ref: Some(entry.r#ref.clone()),
+                control_id: Some(entry.id.clone()),
+                label: read_label(&entry),
+                section: non_empty_opt(entry.scope.section.as_deref()),
+                action: resolved.action.clone(),
+                detail,
+                phase: AgentPresencePhase::Acting,
+                secret: secret_ctrl,
+                seq: 0,
+            };
+            self.emit_presence(event.clone());
+            Some(event)
+        } else {
+            None
+        };
         let outcome = with_source(ChangeSource::Agent, || handler.invoke(&ctx, &final_args));
 
         let mut ok = true;
@@ -757,6 +780,12 @@ impl AgentRegistry {
         } else {
             None
         };
+
+        if let Some(mut settled) = presence_template {
+            settled.phase = AgentPresencePhase::Settled;
+            settled.seq = 0;
+            self.emit_presence(settled);
+        }
 
         AgentStepResult {
             ok,
