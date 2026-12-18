@@ -1,4 +1,2 @@
 # Ratchet baseline for pre-existing Rust source files exceeding 1,200 lines.
 # Baselined files may only stay equal or shrink; new files must stay <= 1,200 lines.
-1853 crates/nsh-agent-mcp/src/lib.rs
-1280 crates/nsh-ui-sdk/src/agent.rs
