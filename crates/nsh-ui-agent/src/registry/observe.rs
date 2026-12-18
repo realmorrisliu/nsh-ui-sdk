@@ -113,6 +113,12 @@ impl AgentRegistry {
             reason: reason.into(),
             source,
         };
+        debug_assert!(
+            !secret
+                || (change.value == Value::String(REDACTED.to_string())
+                    && change.previous == Value::String(REDACTED.to_string())),
+            "secret observe events must redact both value and previous"
+        );
 
         if has_batch {
             ACTIVE_BATCH_CHANGES.with(|slot| {

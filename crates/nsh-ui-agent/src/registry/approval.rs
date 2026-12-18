@@ -98,6 +98,7 @@ impl AgentRegistry {
             return false;
         }
         rec.info.status = ApprovalStatus::Approved;
+        debug_assert_eq!(rec.info.status, ApprovalStatus::Approved);
         true
     }
 
@@ -114,6 +115,7 @@ impl AgentRegistry {
             return false;
         }
         rec.info.status = ApprovalStatus::Denied;
+        debug_assert_eq!(rec.info.status, ApprovalStatus::Denied);
         true
     }
 
@@ -122,12 +124,17 @@ impl AgentRegistry {
         let now_secs = now_unix_secs();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.prune_expired_approvals(now_secs);
-        inner
+        let pending: Vec<PendingApprovalInfo> = inner
             .host_approvals
             .values()
             .filter(|rec| rec.info.status == ApprovalStatus::Pending)
             .map(|rec| rec.info.clone())
-            .collect()
+            .collect();
+        debug_assert!(
+            pending.iter().all(|p| p.status == ApprovalStatus::Pending),
+            "pending_approvals must only return Pending records"
+        );
+        pending
     }
 
     /// Mints a single-use HMAC-SHA256 `confirmToken` (`ct2`) bound to this registry's

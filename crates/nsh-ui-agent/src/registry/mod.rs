@@ -19,7 +19,7 @@ use crate::guard::{
     AgentActionRequest, AllowDecision, DEFAULT_CONFIRM_TOKEN_TTL, try_generate_confirm_key,
 };
 use crate::types::{
-    AgentComponent, AgentItem, AgentScopeMeta, ChangeSource, ObserveOptions, ObservedChange,
+    AgentComponent, AgentItem, AgentScopeMeta, ChangeSource, ObserveOptions, ObservedChange, RefId,
 };
 use descriptors::PendingApprovalRecord;
 use off_page::{
@@ -246,6 +246,37 @@ impl RegistryInner {
             .collect()
     }
 
+    pub(super) fn debug_assert_invariants(&self) {
+        debug_assert_eq!(
+            self.live_order.len(),
+            self.entries_by_ref.len(),
+            "live_order and entries_by_ref must stay in 1:1 sync"
+        );
+        debug_assert_eq!(
+            self.off_page_order.len(),
+            self.off_page_by_ref.len(),
+            "off_page_order and off_page_by_ref must stay in 1:1 sync"
+        );
+        debug_assert!(
+            self.live_order
+                .iter()
+                .all(|r| self.entries_by_ref.contains_key(r)),
+            "every ref in live_order must exist in entries_by_ref"
+        );
+        debug_assert!(
+            self.off_page_order
+                .iter()
+                .all(|r| self.off_page_by_ref.contains_key(r)),
+            "every ref in off_page_order must exist in off_page_by_ref"
+        );
+        debug_assert!(
+            self.entries_by_ref
+                .keys()
+                .all(|r| !self.off_page_by_ref.contains_key(r)),
+            "live and offPage ref maps must be strictly disjoint"
+        );
+    }
+
     fn remove_off_page(&mut self, ref_id: &str) -> Option<OffPageEntry> {
         let removed = self.off_page_by_ref.remove(ref_id);
         if let Some(entry) = &removed {
@@ -258,6 +289,7 @@ impl RegistryInner {
                 self.off_page_ref_by_id.remove(&entry.id);
             }
         }
+        self.debug_assert_invariants();
         removed
     }
 
@@ -276,6 +308,7 @@ impl RegistryInner {
             self.off_page_ref_by_id.remove(&prev.id);
         }
         self.off_page_ref_by_id.insert(control_id, ref_id);
+        self.debug_assert_invariants();
     }
 
     fn purge_off_page_depending_on(
@@ -629,12 +662,12 @@ impl AgentRegistry {
             } else {
                 let n = inner.next_ref_num;
                 inner.next_ref_num += 1;
-                format!("c{n}")
+                RefId::from_seq(n).into_inner()
             }
         } else {
             let n = inner.next_ref_num;
             inner.next_ref_num += 1;
-            format!("c{n}")
+            RefId::from_seq(n).into_inner()
         };
 
         let merged_actions = merge_descriptor_actions(
@@ -684,6 +717,7 @@ impl AgentRegistry {
             .entries_by_ref
             .insert(r#ref.clone(), Arc::clone(&entry));
         inner.entries_by_id.insert(id.clone(), entry);
+        inner.debug_assert_invariants();
 
         RegistrationGuard {
             registry: self.clone(),
