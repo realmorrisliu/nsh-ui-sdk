@@ -15,7 +15,7 @@
    - Preserve separation between two-step intent confirmation (`confirmToken`) and out-of-band host human approval (`approvalId`). Never expose an IPC method to approve an `approvalId`.
    - Preserve `secret` non-interference and `hidden` suppression across `snapshot`, `query`, `act`, `observe`, error messages, and `offPage` retention.
    - Keep `nsh-ui-sdk` as a semantic runtime bridge; do not synthesize OS pointer/keyboard events or capture screenshots.
-3. **Unstyled headless primitives**: Primitives own state machines, focus/overlay choreography, ARIA roles, and agent metadata only. Visual styling belongs in host apps.
+3. **Unstyled headless primitives**: Headless parts (`parts/*`) own state machines, focus/overlay choreography, ARIA roles, and agent metadata only; visual styling belongs in host apps. Opt-in co-use presentation helpers (such as `AgentPresenceOverlay`) must remain strictly click-through (`PointerEvents::None`, non-focusable) and expose token configuration plus custom render slots so host apps own their visual language.
 4. **PR discipline**: Work on a dedicated branch/worktree (never commit directly to `main`), keep PRs small and behavior-tested, and include checked commands, residual risk, and an explicit `Operated runtime:` line in every PR summary.
 
 ## Verification
