@@ -1,0 +1,46 @@
+id: rust-no-println-in-lib
+language: rust
+severity: warning
+message: "Avoid `println!`/`eprintln!` in library crates; use `tracing::{info, warn, error, debug}!` instead."
+note: >-
+  Direct stdout/stderr writes bypass structured logging and can corrupt CLI/RPC
+  streams (such as JSONL IPC or MCP stdio). Binary entrypoints (`src/main.rs`,
+  `src/bin/**`) and test code are excluded.
+ignores:
+  - "**/src/main.rs"
+  - "**/src/bin/**"
+  - "**/tests/**"
+  - "**/*_test.rs"
+  - "**/*_tests.rs"
+  - "**/benches/**"
+  - "**/examples/**"
+rule:
+  all:
+    - kind: macro_invocation
+      has:
+        field: macro
+        regex: '^((::)?std::)?e?println$'
+    - not:
+        inside:
+          stopBy: end
+          any:
+            - kind: mod_item
+              follows:
+                stopBy:
+                  not:
+                    any:
+                      - kind: attribute_item
+                      - kind: line_comment
+                      - kind: block_comment
+                kind: attribute_item
+                regex: '^#\[\s*cfg\s*\(\s*test\s*\)\s*\]$'
+            - kind: function_item
+              follows:
+                stopBy:
+                  not:
+                    any:
+                      - kind: attribute_item
+                      - kind: line_comment
+                      - kind: block_comment
+                kind: attribute_item
+                regex: '^#\[\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\s*\([^)]*\))?|cfg\s*\(\s*test\s*\))\s*\]$'

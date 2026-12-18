@@ -1,0 +1,65 @@
+id: tsx-no-props-destructure
+language: tsx
+severity: error
+message: "Do not destructure component `props` in NSH TSX; use `props.field` or `split(props, [...])` to preserve fine-grained reactivity."
+note: >-
+  Destructuring `props` evaluates getters eagerly during component setup and
+  breaks reactive updates in NSH TSX. Both `const { ... } = props` and
+  destructured first parameters in PascalCase components are flagged.
+rule:
+  any:
+    # 1. `const { a, b } = props` / `let { a } = props` / `var { a } = props`
+    - kind: variable_declarator
+      all:
+        - has:
+            field: name
+            kind: object_pattern
+        - has:
+            field: value
+            kind: identifier
+            regex: '^props$'
+    # 2. `function MyComponent({ a, b }: Props) { ... }` (first parameter only)
+    - kind: function_declaration
+      all:
+        - has:
+            field: name
+            kind: identifier
+            regex: '^[A-Z]'
+        - has:
+            field: parameters
+            has:
+              kind: required_parameter
+              all:
+                - has:
+                    kind: object_pattern
+                - not:
+                    follows:
+                      stopBy: end
+                      any:
+                        - kind: required_parameter
+                        - kind: optional_parameter
+                        - kind: rest_pattern
+    # 3. `const MyComponent = ({ a, b }: Props) => ...` (first parameter only)
+    - kind: variable_declarator
+      all:
+        - has:
+            field: name
+            kind: identifier
+            regex: '^[A-Z]'
+        - has:
+            field: value
+            kind: arrow_function
+            has:
+              field: parameters
+              has:
+                kind: required_parameter
+                all:
+                  - has:
+                      kind: object_pattern
+                  - not:
+                      follows:
+                        stopBy: end
+                        any:
+                          - kind: required_parameter
+                          - kind: optional_parameter
+                          - kind: rest_pattern

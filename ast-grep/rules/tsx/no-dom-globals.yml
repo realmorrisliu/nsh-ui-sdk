@@ -1,0 +1,133 @@
+id: tsx-no-dom-globals
+language: tsx
+severity: error
+message: "Do not reference browser DOM globals (`window`, `document`, `localStorage`, `sessionStorage`, `navigator`, `HTMLElement`) in NSH TSX."
+note: >-
+  Longbridge NSH runs on native rendering rather than a browser DOM. Property
+  accesses (e.g. `props.window`), object keys (`{ document: x }`), comments,
+  string literals, and locally bound/imported names are ignored by AST matching.
+rule:
+  any:
+    - kind: member_expression
+      all:
+        - has:
+            field: object
+            kind: identifier
+            regex: '^globalThis$'
+        - has:
+            field: property
+            kind: property_identifier
+            regex: '^(window|document|localStorage|sessionStorage|navigator|HTMLElement)$'
+    - kind: subscript_expression
+      all:
+        - has:
+            field: object
+            kind: identifier
+            regex: '^globalThis$'
+        - has:
+            field: index
+            kind: string
+            regex: '^[''"](window|document|localStorage|sessionStorage|navigator|HTMLElement)[''"]$'
+    - kind: type_identifier
+      regex: '^HTMLElement$'
+      not:
+        inside:
+          stopBy: end
+          kind: program
+          has:
+            kind: import_statement
+            has:
+              stopBy: end
+              kind: import_specifier
+              any:
+                - has:
+                    field: alias
+                    regex: '^HTMLElement$'
+                - all:
+                    - has:
+                        field: name
+                        regex: '^HTMLElement$'
+                    - not:
+                        has:
+                          field: alias
+                          pattern: $_
+    - pattern: $DOM
+      any:
+        - kind: identifier
+        - kind: shorthand_property_identifier
+      all:
+        - regex: '^(window|document|localStorage|sessionStorage|navigator|HTMLElement)$'
+        - not:
+            any:
+              # Binding sites themselves (imports, parameters, local declarations)
+              - inside:
+                  stopBy: end
+                  kind: import_clause
+              - inside:
+                  kind: required_parameter
+                  field: pattern
+              - inside:
+                  kind: optional_parameter
+                  field: pattern
+              - inside:
+                  kind: variable_declarator
+                  field: name
+              # Shadowed by an enclosing function/arrow/method parameter
+              - inside:
+                  stopBy: end
+                  any:
+                    - kind: function_declaration
+                    - kind: function_expression
+                    - kind: arrow_function
+                    - kind: method_definition
+                  has:
+                    field: parameters
+                    has:
+                      any:
+                        - kind: required_parameter
+                        - kind: optional_parameter
+                      has:
+                        field: pattern
+                        pattern: $DOM
+              # Shadowed by a local variable or import in an enclosing block/program
+              - inside:
+                  stopBy: end
+                  any:
+                    - kind: statement_block
+                    - kind: program
+                  has:
+                    any:
+                      - kind: lexical_declaration
+                        has:
+                          kind: variable_declarator
+                          has:
+                            field: name
+                            pattern: $DOM
+                      - kind: variable_declaration
+                        has:
+                          kind: variable_declarator
+                          has:
+                            field: name
+                            pattern: $DOM
+                      - kind: import_statement
+                        has:
+                          stopBy: end
+                          kind: import_specifier
+                          any:
+                            - has:
+                                field: alias
+                                pattern: $DOM
+                            - all:
+                                - has:
+                                    field: name
+                                    pattern: $DOM
+                                - not:
+                                    has:
+                                      field: alias
+                                      pattern: $_
+                      - kind: import_statement
+                        has:
+                          kind: import_clause
+                          has:
+                            kind: identifier
+                            pattern: $DOM

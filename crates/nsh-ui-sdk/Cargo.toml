@@ -13,6 +13,7 @@ categories = ["gui"]
 default = ["ipc-unix"]
 ipc-unix = ["nsh-ui-agent/ipc-unix"]
 mcp = ["nsh-ui-agent/mcp"]
+tracing = ["nsh-ui-agent/tracing"]
 base = ["dep:nsh-base"]
 ely = ["dep:ely-nsh-base"]
 

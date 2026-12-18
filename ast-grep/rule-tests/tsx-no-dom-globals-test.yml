@@ -1,0 +1,72 @@
+id: tsx-no-dom-globals
+valid:
+  - |
+    interface LayoutProps {
+      window: string;
+      document: string;
+      navigator: boolean;
+    }
+    export function Panel(props: LayoutProps) {
+      return <View title={props.window} subtitle={props.document} />;
+    }
+  - |
+    const config = {
+      window: "main",
+      document: "readme",
+      localStorage: false,
+      sessionStorage: false,
+      navigator: "stack",
+    };
+  - |
+    // window, document, localStorage, sessionStorage, navigator, HTMLElement
+    const hint = "window.document.localStorage HTMLElement";
+  - |
+    function title(document: NativeDocument) {
+      return document.title;
+    }
+  - |
+    import { navigator } from "./native-nav";
+    export function goHome() {
+      return navigator.push("/home");
+    }
+  - |
+    function readLocal() {
+      const window = getNativeWindow();
+      return window.id;
+    }
+invalid:
+  - |
+    const width = window.innerWidth;
+  - |
+    const el = document.getElementById("root");
+  - |
+    const saved = localStorage.getItem("theme");
+  - |
+    sessionStorage.setItem("k", "v");
+  - |
+    const ua = navigator.userAgent;
+  - |
+    function focusNode(el: HTMLElement) {
+      return el;
+    }
+  - |
+    const isEl = node instanceof HTMLElement;
+  - |
+    const snapshot = { window };
+  - |
+    import { navigator as nav } from "./native-nav";
+    const ua = navigator.userAgent;
+  - |
+    function defaultParam(x = window.innerWidth) {
+      return x;
+    }
+  - |
+    const el = globalThis.document.getElementById("root");
+  - |
+    const saved = globalThis?.localStorage.getItem("theme");
+  - |
+    const nav = globalThis["navigator"];
+  - |
+    function read(cb: (document: NativeDocument) => void) {
+      return document.title;
+    }

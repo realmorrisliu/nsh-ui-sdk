@@ -1,0 +1,138 @@
+id: tsx-no-props-destructure
+snapshots:
+  "const Card = ({ title, children }: CardProps) => {\n  return <View title={title}>{children}</View>;\n};\n":
+    labels:
+    - source: |-
+        Card = ({ title, children }: CardProps) => {
+          return <View title={title}>{children}</View>;
+        }
+      style: primary
+      start: 6
+      end: 100
+    - source: Card
+      style: secondary
+      start: 6
+      end: 10
+    - source: "{ title, children }"
+      style: secondary
+      start: 14
+      end: 33
+    - source: "{ title, children }: CardProps"
+      style: secondary
+      start: 14
+      end: 44
+    - source: "{ title, children }: CardProps"
+      style: secondary
+      start: 14
+      end: 44
+    - source: |-
+        ({ title, children }: CardProps) => {
+          return <View title={title}>{children}</View>;
+        }
+      style: secondary
+      start: 13
+      end: 100
+  "export const Badge = ({ text }: BadgeProps) => <Text>{text}</Text>;\n":
+    labels:
+    - source: "Badge = ({ text }: BadgeProps) => <Text>{text}</Text>"
+      style: primary
+      start: 13
+      end: 66
+    - source: Badge
+      style: secondary
+      start: 13
+      end: 18
+    - source: "{ text }"
+      style: secondary
+      start: 22
+      end: 30
+    - source: "{ text }: BadgeProps"
+      style: secondary
+      start: 22
+      end: 42
+    - source: "{ text }: BadgeProps"
+      style: secondary
+      start: 22
+      end: 42
+    - source: "({ text }: BadgeProps) => <Text>{text}</Text>"
+      style: secondary
+      start: 21
+      end: 66
+  "export function Button(props: ButtonProps) {\n  const { label, disabled } = props;\n  return <Pressable disabled={disabled}>{label}</Pressable>;\n}\n":
+    labels:
+    - source: "{ label, disabled } = props"
+      style: primary
+      start: 53
+      end: 80
+    - source: "{ label, disabled }"
+      style: secondary
+      start: 53
+      end: 72
+    - source: props
+      style: secondary
+      start: 75
+      end: 80
+  "export function Button(props: ButtonProps) {\n  let { label } = props;\n  return <Text>{label}</Text>;\n}\n":
+    labels:
+    - source: "{ label } = props"
+      style: primary
+      start: 51
+      end: 68
+    - source: "{ label }"
+      style: secondary
+      start: 51
+      end: 60
+    - source: props
+      style: secondary
+      start: 63
+      end: 68
+  "export function Button({ label, disabled }: ButtonProps) {\n  return <Pressable disabled={disabled}>{label}</Pressable>;\n}\n":
+    labels:
+    - source: |-
+        function Button({ label, disabled }: ButtonProps) {
+          return <Pressable disabled={disabled}>{label}</Pressable>;
+        }
+      style: primary
+      start: 7
+      end: 121
+    - source: Button
+      style: secondary
+      start: 16
+      end: 22
+    - source: "{ label, disabled }"
+      style: secondary
+      start: 23
+      end: 42
+    - source: "{ label, disabled }: ButtonProps"
+      style: secondary
+      start: 23
+      end: 55
+    - source: "{ label, disabled }: ButtonProps"
+      style: secondary
+      start: 23
+      end: 55
+  "export function GenericList<T>({ items }: ListProps<T>) {\n  return <View>{items.length}</View>;\n}\n":
+    labels:
+    - source: |-
+        function GenericList<T>({ items }: ListProps<T>) {
+          return <View>{items.length}</View>;
+        }
+      style: primary
+      start: 7
+      end: 97
+    - source: GenericList
+      style: secondary
+      start: 16
+      end: 27
+    - source: "{ items }"
+      style: secondary
+      start: 31
+      end: 40
+    - source: "{ items }: ListProps<T>"
+      style: secondary
+      start: 31
+      end: 54
+    - source: "{ items }: ListProps<T>"
+      style: secondary
+      start: 31
+      end: 54

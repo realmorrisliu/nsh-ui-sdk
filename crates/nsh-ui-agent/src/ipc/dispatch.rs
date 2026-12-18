@@ -284,6 +284,40 @@ pub fn dispatch_request_with_catalog_and_options(
     cancel: Option<&AtomicBool>,
     policy: &ChannelPolicy,
 ) -> IpcResponse {
+    #[cfg(feature = "tracing")]
+    let started = std::time::Instant::now();
+
+    let resp = dispatch_request_inner(
+        registry,
+        command_catalog,
+        req,
+        allow,
+        allow_decision,
+        cancel,
+        policy,
+    );
+
+    #[cfg(feature = "tracing")]
+    tracing::debug!(
+        target: "nsh_ui_agent::ipc",
+        method = %req.method,
+        ok = resp.ok,
+        elapsed_us = started.elapsed().as_micros() as u64,
+        "dispatched ipc request"
+    );
+
+    resp
+}
+
+fn dispatch_request_inner(
+    registry: &AgentRegistry,
+    command_catalog: Option<&CommandCatalogBackend>,
+    req: &IpcRequest,
+    allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
+    allow_decision: Option<&dyn Fn(&AgentActionRequest) -> AllowDecision>,
+    cancel: Option<&AtomicBool>,
+    policy: &ChannelPolicy,
+) -> IpcResponse {
     match req.method.as_str() {
         "ping" => {
             let mut ping = PingResult::current_rust()
