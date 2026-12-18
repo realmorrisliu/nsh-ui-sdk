@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -141,6 +142,7 @@ struct RegisteredManifest {
 
 static EXIT_MANIFESTS: OnceLock<Mutex<(u64, Vec<RegisteredManifest>)>> = OnceLock::new();
 static MANIFEST_ATEXIT_INSTALLED: OnceLock<()> = OnceLock::new();
+static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 fn remove_manifest_if_owned(path: &Path, expected_pid: u32, expected_instance: Option<&str>) {
     let Ok(bytes) = fs::read(path) else {
@@ -228,24 +230,48 @@ pub fn write_app_manifest(
     let bytes = serde_json::to_vec_pretty(manifest)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
 
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("app.json"),
-        std::process::id()
-    );
-    let tmp_path = parent.join(tmp_name);
-    {
-        let mut file = OpenOptions::new()
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("app.json");
+    let pid = std::process::id();
+    let mut created: Option<(PathBuf, fs::File)> = None;
+    for _ in 0..32 {
+        let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = parent.join(format!(".{base_name}.tmp.{pid}.{nanos:x}.{nonce:x}"));
+        match OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
-            .open(&tmp_path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
     }
+    let (tmp_path, mut file) = created.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "failed to create unique temp manifest in {}",
+                parent.display()
+            ),
+        )
+    })?;
+    if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(file);
     let _ = fs::set_permissions(&tmp_path, Permissions::from_mode(0o600));
     if let Err(err) = fs::rename(&tmp_path, &path) {
         let _ = fs::remove_file(&tmp_path);
