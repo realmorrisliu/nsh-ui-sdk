@@ -27,13 +27,13 @@ jobs:
       - name: Install Rust nightly toolchain
         uses: dtolnay/rust-toolchain@nightly
 
-      - name: Install cargo-fuzz
-        uses: taiki-e/install-action@cargo-fuzz
-
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz -> target
+
+      - name: Install cargo-fuzz
+        run: command -v cargo-fuzz >/dev/null 2>&1 || cargo install cargo-fuzz --locked
 
       - name: Run bounded fuzz campaign
         run: |
