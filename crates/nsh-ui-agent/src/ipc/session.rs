@@ -347,7 +347,8 @@ impl<W: Write + Send + 'static> IpcSession<W> {
             ) => match serde_json::from_value::<ObserveOptions>(req.params.clone()) {
                 Ok(opts) => match self.ensure_event_tx() {
                     Ok(tx) => {
-                        let sub_id = format!("sub-{}", self.next_sub_num);
+                        let sub_id =
+                            crate::types::SubscriptionId::from_seq(self.next_sub_num).into_inner();
                         self.next_sub_num += 1;
                         let event_sub_id = sub_id.clone();
                         let state = Arc::new(Mutex::new(SubscriptionState {

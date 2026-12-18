@@ -248,11 +248,29 @@ pub struct ObserveResult {
     pub subscription_id: String,
 }
 
+impl ObserveResult {
+    /// Parses `subscription_id` as a validated [`crate::types::SubscriptionId`].
+    pub fn try_subscription_id(
+        &self,
+    ) -> Result<crate::types::SubscriptionId, crate::types::DomainIdError> {
+        crate::types::SubscriptionId::parse(&self.subscription_id)
+    }
+}
+
 /// Params payload for `unobserve`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnobserveParams {
     #[serde(rename = "subscriptionId")]
     pub subscription_id: String,
+}
+
+impl UnobserveParams {
+    /// Parses `subscription_id` as a validated [`crate::types::SubscriptionId`].
+    pub fn try_subscription_id(
+        &self,
+    ) -> Result<crate::types::SubscriptionId, crate::types::DomainIdError> {
+        crate::types::SubscriptionId::parse(&self.subscription_id)
+    }
 }
 
 /// Result payload returned by `unobserve`.

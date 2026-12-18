@@ -20,7 +20,9 @@ use crate::guard::{
     AgentActionRequest, AllowDecision, authorize_action, resolve_action_synonym,
     resolve_closed_item_value, validate_closed_item,
 };
-use crate::types::{AgentComponent, AgentScopeMeta, ChangeSource, MAX_SNAPSHOT_ITEMS, REDACTED};
+use crate::types::{
+    AgentComponent, AgentScopeMeta, ChangeSource, MAX_SNAPSHOT_ITEMS, REDACTED, RefId,
+};
 
 impl AgentRegistry {
     /// Declares a cold-start `offPage: true` stub for a conditional subtree that has
@@ -120,7 +122,7 @@ impl AgentRegistry {
         });
         let n = inner.next_ref_num;
         inner.next_ref_num += 1;
-        let r#ref = format!("c{n}");
+        let r#ref = RefId::from_seq(n).into_inner();
 
         let section = non_empty_opt(descriptor.scope.section.as_deref());
         let row = non_empty_opt(descriptor.scope.row.as_deref());
@@ -235,6 +237,7 @@ impl AgentRegistry {
             }
             inner.last_commit_by_id.remove(id);
             inner.last_change_by_id.remove(id);
+            inner.debug_assert_invariants();
 
             (
                 entry,

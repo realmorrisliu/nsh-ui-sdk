@@ -79,6 +79,11 @@ impl AgentRegistry {
             None
         };
 
+        debug_assert!(
+            limit == 0 || list.len() <= limit,
+            "snapshot_page must honor non-zero component limit"
+        );
+
         SnapshotResult {
             components: list,
             more,
@@ -429,6 +434,25 @@ pub(super) fn serialize_entry(entry: &LiveEntry) -> AgentComponent {
         }
         _ => (None, None),
     };
+
+    debug_assert!(
+        !disabled || actions.is_empty(),
+        "disabled components must expose no executable actions"
+    );
+    debug_assert!(
+        !secret
+            || state_out
+                .iter()
+                .filter(|(k, _)| is_redacted_field(k))
+                .all(|(_, v)| v == &Value::String(REDACTED.to_string())),
+        "secret components must redact all sensitive state fields"
+    );
+    debug_assert!(
+        items
+            .as_ref()
+            .is_none_or(|list| list.len() <= MAX_SNAPSHOT_ITEMS),
+        "snapshot items must never exceed MAX_SNAPSHOT_ITEMS"
+    );
 
     AgentComponent {
         r#ref: entry.r#ref.clone(),

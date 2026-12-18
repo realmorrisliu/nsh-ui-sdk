@@ -1,9 +1,250 @@
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
+
+/// Validation error returned when constructing a validated domain identifier
+/// ([`RefId`], [`ActionName`], or [`SubscriptionId`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DomainIdError {
+    /// Input was empty.
+    Empty { kind: &'static str },
+    /// Input contained disallowed whitespace or control characters.
+    InvalidFormat {
+        kind: &'static str,
+        detail: &'static str,
+    },
+}
+
+impl fmt::Display for DomainIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty { kind } => write!(f, "{kind} must not be empty"),
+            Self::InvalidFormat { kind, detail } => write!(f, "invalid {kind}: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for DomainIdError {}
+
+/// Validated `nsh-agent/0.3` component reference identifier (e.g. `"c1"`).
+///
+/// Guarantees a non-empty string with no leading/trailing whitespace and no
+/// control characters. Serializes transparently as a JSON string and validates
+/// on deserialization.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct RefId(String);
+
+impl RefId {
+    /// Validates and constructs a [`RefId`].
+    pub fn parse(raw: impl AsRef<str>) -> Result<Self, DomainIdError> {
+        let s = raw.as_ref();
+        if s.is_empty() {
+            return Err(DomainIdError::Empty { kind: "RefId" });
+        }
+        if s.trim() != s {
+            return Err(DomainIdError::InvalidFormat {
+                kind: "RefId",
+                detail: "must not have leading or trailing whitespace",
+            });
+        }
+        if s.chars().any(char::is_control) {
+            return Err(DomainIdError::InvalidFormat {
+                kind: "RefId",
+                detail: "must not contain control characters",
+            });
+        }
+        Ok(Self(s.to_string()))
+    }
+
+    /// Constructs the canonical runtime component ref `"c{seq}"` (e.g. `"c1"`).
+    pub fn from_seq(seq: u64) -> Self {
+        let id = Self(format!("c{seq}"));
+        debug_assert!(id.is_runtime_ref());
+        id
+    }
+
+    /// Returns `true` if this ref matches the canonical runtime `"c<digits>"` format.
+    pub fn is_runtime_ref(&self) -> bool {
+        self.0
+            .strip_prefix('c')
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    /// Borrows the underlying identifier string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consumes the newtype and returns the owned `String`.
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+/// Validated `nsh-agent/0.3` semantic action name (e.g. `"press"`, `"setValue"`).
+///
+/// Guarantees a non-empty string with no whitespace or control characters.
+/// Serializes transparently as a JSON string and validates on deserialization.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct ActionName(String);
+
+impl ActionName {
+    /// Validates and constructs an [`ActionName`].
+    pub fn parse(raw: impl AsRef<str>) -> Result<Self, DomainIdError> {
+        let s = raw.as_ref();
+        if s.is_empty() {
+            return Err(DomainIdError::Empty { kind: "ActionName" });
+        }
+        if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(DomainIdError::InvalidFormat {
+                kind: "ActionName",
+                detail: "must not contain whitespace or control characters",
+            });
+        }
+        Ok(Self(s.to_string()))
+    }
+
+    /// Borrows the underlying action name string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consumes the newtype and returns the owned `String`.
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+/// Validated `nsh-agent/0.3` IPC `observe` subscription identifier (e.g. `"sub-1"`).
+///
+/// Guarantees a non-empty string with no whitespace or control characters.
+/// Serializes transparently as a JSON string and validates on deserialization.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct SubscriptionId(String);
+
+impl SubscriptionId {
+    /// Validates and constructs a [`SubscriptionId`].
+    pub fn parse(raw: impl AsRef<str>) -> Result<Self, DomainIdError> {
+        let s = raw.as_ref();
+        if s.is_empty() {
+            return Err(DomainIdError::Empty {
+                kind: "SubscriptionId",
+            });
+        }
+        if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(DomainIdError::InvalidFormat {
+                kind: "SubscriptionId",
+                detail: "must not contain whitespace or control characters",
+            });
+        }
+        Ok(Self(s.to_string()))
+    }
+
+    /// Constructs the canonical IPC subscription id `"sub-{seq}"` (e.g. `"sub-1"`).
+    pub fn from_seq(seq: u64) -> Self {
+        let id = Self(format!("sub-{seq}"));
+        debug_assert!(id.0.starts_with("sub-"));
+        id
+    }
+
+    /// Borrows the underlying subscription identifier string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consumes the newtype and returns the owned `String`.
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+macro_rules! impl_domain_id_traits {
+    ($ty:ident) => {
+        impl AsRef<str> for $ty {
+            fn as_ref(&self) -> &str {
+                self.as_str()
+            }
+        }
+
+        impl Borrow<str> for $ty {
+            fn borrow(&self) -> &str {
+                self.as_str()
+            }
+        }
+
+        impl fmt::Display for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl FromStr for $ty {
+            type Err = DomainIdError;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Self::parse(s)
+            }
+        }
+
+        impl TryFrom<&str> for $ty {
+            type Error = DomainIdError;
+
+            fn try_from(value: &str) -> Result<Self, Self::Error> {
+                Self::parse(value)
+            }
+        }
+
+        impl TryFrom<String> for $ty {
+            type Error = DomainIdError;
+
+            fn try_from(value: String) -> Result<Self, Self::Error> {
+                Self::parse(&value)
+            }
+        }
+
+        impl From<$ty> for String {
+            fn from(value: $ty) -> Self {
+                value.into_inner()
+            }
+        }
+
+        impl PartialEq<str> for $ty {
+            fn eq(&self, other: &str) -> bool {
+                self.as_str() == other
+            }
+        }
+
+        impl PartialEq<&str> for $ty {
+            fn eq(&self, other: &&str) -> bool {
+                self.as_str() == *other
+            }
+        }
+
+        impl PartialEq<String> for $ty {
+            fn eq(&self, other: &String) -> bool {
+                self.as_str() == other.as_str()
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let raw = String::deserialize(deserializer)?;
+                Self::parse(&raw).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
+impl_domain_id_traits!(RefId);
+impl_domain_id_traits!(ActionName);
+impl_domain_id_traits!(SubscriptionId);
 
 /// Unified Agent Protocol identifier.
 pub const PROTOCOL_VERSION: &str = "nsh-agent/0.3";
@@ -93,6 +334,11 @@ impl AgentComponent {
     /// Returns the component's runtime ref handle (e.g. `"c1"`).
     pub fn ref_id(&self) -> &str {
         &self.r#ref
+    }
+
+    /// Parses the component's runtime ref as a validated [`RefId`].
+    pub fn try_ref_id(&self) -> Result<RefId, DomainIdError> {
+        RefId::parse(&self.r#ref)
     }
 
     /// Returns `true` when this snapshot represents an `offPage` retained component.
@@ -191,6 +437,21 @@ impl AgentStep {
             confirm_token: None,
             approval_id: None,
         }
+    }
+
+    /// Constructs an [`AgentStep`] from validated [`RefId`] and [`ActionName`] newtypes.
+    pub fn from_typed(ref_id: RefId, action: ActionName) -> Self {
+        Self::new(ref_id, action)
+    }
+
+    /// Validates this step's `ref` target as a [`RefId`].
+    pub fn try_ref_id(&self) -> Result<RefId, DomainIdError> {
+        RefId::parse(&self.r#ref)
+    }
+
+    /// Validates this step's `action` name as an [`ActionName`].
+    pub fn try_action_name(&self) -> Result<ActionName, DomainIdError> {
+        ActionName::parse(&self.action)
     }
 
     pub fn with_row(mut self, row: impl Into<String>) -> Self {
@@ -538,5 +799,56 @@ impl AgentScopeMeta {
             reveal,
             reveals: combined_reveals,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ref_id_validation_and_serde_round_trip() {
+        let seq = RefId::from_seq(42);
+        assert_eq!(seq, "c42");
+        assert!(seq.is_runtime_ref());
+        assert_eq!(seq.as_ref(), "c42");
+        assert_eq!(seq.to_string(), "c42");
+
+        let parsed: RefId = serde_json::from_str("\"c7\"").expect("valid RefId json");
+        assert_eq!(parsed, "c7");
+        assert_eq!(serde_json::to_string(&parsed).expect("serialize"), "\"c7\"");
+
+        assert!(RefId::parse("").is_err());
+        assert!(RefId::parse(" c1").is_err());
+        assert!(RefId::parse("c1\n").is_err());
+        assert!(serde_json::from_str::<RefId>("\"\"").is_err());
+        assert!(serde_json::from_str::<RefId>("\" c1 \"").is_err());
+    }
+
+    #[test]
+    fn action_name_validation_and_step_ergonomics() {
+        let action = ActionName::parse("setValue").expect("valid ActionName");
+        let ref_id = RefId::from_seq(1);
+        let step = AgentStep::from_typed(ref_id.clone(), action.clone());
+        assert_eq!(step.try_ref_id(), Ok(ref_id));
+        assert_eq!(step.try_action_name(), Ok(action));
+
+        assert!(ActionName::parse("").is_err());
+        assert!(ActionName::parse("set value").is_err());
+        assert!(ActionName::parse("press\t").is_err());
+        assert!(serde_json::from_str::<ActionName>("\"bad action\"").is_err());
+    }
+
+    #[test]
+    fn subscription_id_validation_and_conversions() {
+        let sub = SubscriptionId::from_seq(9);
+        assert_eq!(sub, "sub-9");
+        let owned: String = sub.clone().into();
+        assert_eq!(owned, "sub-9");
+        assert_eq!(SubscriptionId::try_from("sub-9"), Ok(sub));
+
+        assert!(SubscriptionId::parse("").is_err());
+        assert!(SubscriptionId::parse("sub 1").is_err());
+        assert!(serde_json::from_str::<SubscriptionId>("\"sub\\n1\"").is_err());
     }
 }

@@ -467,7 +467,12 @@ pub fn mint_confirm_token_with_nonce(
     let normalized_nonce = nonce_hex.to_ascii_lowercase();
     let payload = canonical_confirm_payload(expiry_secs, &normalized_nonce, request);
     let tag = hmac_sha256(key, &payload);
-    format!("ct2.{expiry_secs}.{normalized_nonce}.{}", encode_hex(&tag))
+    let token = format!("ct2.{expiry_secs}.{normalized_nonce}.{}", encode_hex(&tag));
+    debug_assert!(
+        token.starts_with("ct2.") && token.split('.').count() == 4,
+        "minted confirmToken must carry canonical ct2.<exp>.<nonce>.<tag> format"
+    );
+    token
 }
 
 /// Verifies a `ct2` HMAC-SHA256 confirmation token against `request` using current wall clock time.
@@ -537,10 +542,20 @@ pub fn verify_confirm_token_at_claims(
         .zip(expected_tag.iter())
         .fold(0u8, |acc, (&a, &b)| acc | (a ^ b));
     if diff == 0 {
-        Ok(VerifiedConfirmToken {
+        let verified = VerifiedConfirmToken {
             expiry_secs,
             nonce: normalized_nonce,
-        })
+        };
+        debug_assert!(
+            now_secs <= verified.expiry_secs,
+            "verified confirmToken must not be expired"
+        );
+        debug_assert_eq!(
+            verified.nonce.len(),
+            32,
+            "verified confirmToken nonce must be 32 lowercase hex characters"
+        );
+        Ok(verified)
     } else {
         Err(ConfirmTokenError::Mismatch)
     }
@@ -578,11 +593,16 @@ pub fn is_redacted_field(key: &str) -> bool {
 
 /// Replaces `value` with `"[redacted]"` when `secret` is `true`.
 pub fn redact_value(value: Value, secret: bool) -> Value {
-    if secret {
+    let out = if secret {
         Value::String(REDACTED.to_string())
     } else {
         value
-    }
+    };
+    debug_assert!(
+        !secret || out == Value::String(REDACTED.to_string()),
+        "secret values must always be replaced with REDACTED"
+    );
+    out
 }
 
 /// JavaScript-equivalent truthiness check for synonym boolean negation.
@@ -626,7 +646,7 @@ pub fn resolve_action_synonym(
 
     let has = |name: &str| available_actions.iter().any(|a| a == name);
 
-    match requested_action {
+    let resolved = match requested_action {
         "open" | "show" => {
             if has("setOpen") {
                 Some(ResolvedAction {
@@ -698,7 +718,15 @@ pub fn resolve_action_synonym(
             }
         }
         _ => None,
+    };
+    if let Some(ref action) = resolved {
+        debug_assert!(
+            available_actions.iter().any(|a| a == &action.action),
+            "resolved synonym action `{}` must exist in component's available_actions",
+            action.action
+        );
     }
+    resolved
 }
 
 /// Validates an action argument against a `closed` item list.
