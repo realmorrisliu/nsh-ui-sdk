@@ -68,16 +68,19 @@ pub use focus::{
 #[cfg(all(feature = "ipc-unix", unix))]
 pub use ipc::{
     ActControlPredicate, AgentIpcOptions, AgentIpcQueue, AgentIpcReceiver, AllowDecisionPolicy,
-    ChannelPolicy, ConfirmRequestHook as IpcConfirmRequestHook, DEFAULT_DISPATCH_TIMEOUT,
-    ENV_IPC_ENABLE, HostApprovalHook as IpcHostApprovalHook, IpcExposurePolicy, PendingIpcRequest,
-    ReadControlPredicate, dispatch_ipc_request, dispatch_ipc_request_with_policy,
-    fail_closed_confirm_policy, host_approval_confirm_policy, is_ipc_exposure_allowed,
-    spawn_agent_ipc, spawn_agent_ipc_if_enabled, start_agent_ipc,
+    ChannelPolicy, CoUseIpcHandle, ConfirmRequestHook as IpcConfirmRequestHook,
+    DEFAULT_DISPATCH_TIMEOUT, ENV_IPC_ENABLE, HostApprovalHook as IpcHostApprovalHook,
+    IpcExposurePolicy, PendingIpcRequest, ReadControlPredicate, dispatch_ipc_request,
+    dispatch_ipc_request_with_policy, fail_closed_confirm_policy, host_approval_confirm_policy,
+    is_co_use_ipc_enabled, is_ipc_exposure_allowed, spawn_agent_ipc, spawn_agent_ipc_if_enabled,
+    spawn_co_use_ipc, start_agent_ipc,
 };
 pub use live_bridge::{
-    ENV_AGENT_BACKGROUND, LiveAgentBridge, LiveBridgeError, LiveSnapshotOptions,
-    current_bridge_policy, eval_background_launch, is_background_launch_requested,
-    should_apply_startup_activation, use_live_agent_bridge,
+    ENV_AGENT_BACKGROUND, LiveAgentBridge, LiveBridgeError, LiveBridgeMcpExecutor,
+    LiveSnapshotOptions, current_bridge_policy, eval_background_launch,
+    is_agent_action_in_progress, is_background_launch_requested, should_activate_window,
+    should_apply_startup_activation, suppress_during_agent_action, use_live_agent_bridge,
+    with_agent_action_guard,
 };
 pub use parts::{
     AccordionParts, AccordionPartsConfig, AutocompleteParts, AutocompletePartsConfig, BannerParts,
@@ -121,8 +124,10 @@ pub use nsh_ui_behaviors;
 
 #[cfg(all(feature = "ipc-unix", unix))]
 pub use nsh_ui_agent::ipc::{
-    DiscoveredSocket, IpcClient, IpcServer, IpcSession, app_socket_path, default_socket_dir,
-    default_socket_path, discover_sockets, discover_sockets_in,
+    AppDiscoveryManifest, AppManifestGuard, DiscoveredSocket, IpcClient, IpcServer, IpcSession,
+    app_control_socket_path, app_data_dir, app_manifest_path, app_socket_path, default_socket_dir,
+    default_socket_path, discover_app_manifest, discover_app_manifest_in, discover_sockets,
+    discover_sockets_in, write_app_manifest,
 };
 #[cfg(feature = "mcp")]
 pub use nsh_ui_agent::mcp_tool_definitions;
@@ -134,9 +139,9 @@ pub use nsh_ui_agent::{
     ConfirmRequestHook, ConfirmTokenError, ContextActionHandler, DEFAULT_CONFIRM_TOKEN_TTL,
     HostApprovalHook, MAX_SNAPSHOT_COMPONENTS, ObserveGuard, ObserveOptions, ObservedChange,
     OffPageDescriptor, PROTOCOL_VERSION, PendingApprovalInfo, REDACTED, RegistrationGuard,
-    SPEC_VERSION, SettleGuard, SnapshotResult, agent_choice, current_change_source,
-    mint_confirm_token, mint_confirm_token_at, resolve_action_synonym, verify_confirm_token,
-    verify_confirm_token_at, with_source as with_agent_source,
+    SPEC_VERSION, SettleGuard, SnapshotResult, UiBridgeExecutor, agent_choice,
+    current_change_source, mint_confirm_token, mint_confirm_token_at, resolve_action_synonym,
+    verify_confirm_token, verify_confirm_token_at, with_source as with_agent_source,
 };
 pub use nsh_ui_behaviors::{
     AutocompleteAccept, AutocompleteItem, ChangeDetails, ChangeOptions, ChangeSource,

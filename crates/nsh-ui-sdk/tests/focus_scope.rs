@@ -495,3 +495,125 @@ fn focus_scope_recovers_when_active_item_unmounts_and_when_scope_disposes_while_
     core.commit();
     assert_eq!(ACTIVE_KEY_SNAP.with(|s| s.borrow().clone()), None);
 }
+
+#[test]
+fn focus_scope_does_not_steal_focus_when_opened_during_agent_action() {
+    use nsh_ui_sdk::{
+        ActOptions, AgentStep, DialogPartsConfig, LiveAgentBridge, use_dialog_parts,
+        use_live_agent_bridge,
+    };
+
+    thread_local! {
+        static CO_USE_BRIDGE: RefCell<Option<LiveAgentBridge>> = const { RefCell::new(None) };
+        static CO_USE_ACTIVE_KEY: RefCell<Option<String>> = const { RefCell::new(None) };
+        static CO_USE_OPEN: RefCell<bool> = const { RefCell::new(false) };
+    }
+
+    #[component]
+    fn CoUseDialogDemo() -> impl IntoElement {
+        let bridge = use_live_agent_bridge();
+        let open = signal(false);
+        let dialog = use_dialog_parts(DialogPartsConfig::new(
+            "co-use:dialog",
+            "Settings",
+            move || open.get(),
+            move |next| {
+                let _ = open.try_set(next);
+                Ok(())
+            },
+        ));
+        let container_ref = element_ref();
+        let field_ref = element_ref();
+        let scope = use_focus_scope(
+            open,
+            container_ref,
+            Some(dialog.trigger_ref()),
+            FocusScopeOptions::new(),
+        );
+        scope.register_focusable("first-field", field_ref, false);
+
+        CO_USE_BRIDGE.with(|b| *b.borrow_mut() = Some(bridge));
+
+        let scope_for_ev = scope.clone();
+        on_host_event("cmd", move |data| match data.as_str() {
+            Some("agent_open") => {
+                let b = CO_USE_BRIDGE.with(|slot| slot.borrow().clone());
+                if let Some(b) = b {
+                    let res = b
+                        .act_batch(
+                            &[AgentStep::new("co-use:dialog", "setOpen")
+                                .with_args(vec![json!(true)])],
+                            ActOptions::default(),
+                        )
+                        .expect("agent setOpen(true)");
+                    assert!(res.ok, "{res:?}");
+                }
+            }
+            Some("agent_close") => {
+                let b = CO_USE_BRIDGE.with(|slot| slot.borrow().clone());
+                if let Some(b) = b {
+                    let res = b
+                        .act_batch(
+                            &[AgentStep::new("co-use:dialog", "setOpen")
+                                .with_args(vec![json!(false)])],
+                            ActOptions::default(),
+                        )
+                        .expect("agent setOpen(false)");
+                    assert!(res.ok, "{res:?}");
+                }
+            }
+            Some("human_open") => open.set(true),
+            Some("read") => {
+                CO_USE_OPEN.with(|o| *o.borrow_mut() = open.get_untracked());
+                CO_USE_ACTIVE_KEY.with(|k| *k.borrow_mut() = scope_for_ev.active_key());
+            }
+            _ => {}
+        });
+
+        view()
+            .child(view().focusable(true).element_ref(&dialog.trigger_ref()))
+            .child(
+                view()
+                    .element_ref(&container_ref)
+                    .child(view().focusable(true).element_ref(&field_ref)),
+            )
+    }
+
+    CO_USE_BRIDGE.with(|b| *b.borrow_mut() = None);
+    CO_USE_ACTIVE_KEY.with(|k| *k.borrow_mut() = None);
+    CO_USE_OPEN.with(|o| *o.borrow_mut() = false);
+
+    let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+    core.mount_root(&Root::new::<CoUseDialogDemo>(|| ()));
+    core.commit().expect("initial commit");
+
+    // Agent opens dialog -> must NOT steal human focus (active_key stays None).
+    core.host_event("cmd", &json!("agent_open"));
+    core.commit();
+    core.host_event("cmd", &json!("read"));
+    core.commit();
+    assert!(CO_USE_OPEN.with(|o| *o.borrow()));
+    assert_eq!(
+        CO_USE_ACTIVE_KEY.with(|k| k.borrow().clone()),
+        None,
+        "Agent-initiated dialog open must not auto-focus and steal human text input focus"
+    );
+
+    // Agent closes dialog -> state resets cleanly without triggering focus restore.
+    core.host_event("cmd", &json!("agent_close"));
+    core.commit();
+    core.host_event("cmd", &json!("read"));
+    core.commit();
+    assert!(!CO_USE_OPEN.with(|o| *o.borrow()));
+    assert_eq!(CO_USE_ACTIVE_KEY.with(|k| k.borrow().clone()), None);
+
+    // Human opens dialog directly (outside agent action) -> auto_focus_first works as expected.
+    core.host_event("cmd", &json!("human_open"));
+    core.commit();
+    core.host_event("cmd", &json!("read"));
+    core.commit();
+    assert_eq!(
+        CO_USE_ACTIVE_KEY.with(|k| k.borrow().clone()),
+        Some("first-field".to_string())
+    );
+}

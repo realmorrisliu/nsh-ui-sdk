@@ -1,6 +1,6 @@
 [package]
 name = "nsh-agent-mcp"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Universal MCP stdio-to-Unix-socket bridge for nsh-agent/0.3 desktop and mobile apps."
@@ -10,7 +10,7 @@ keywords = ["nsh", "native-shell", "mcp", "agent", "cli"]
 categories = ["command-line-utilities"]
 
 [dependencies]
-nsh-ui-agent = { version = "0.14.0", path = "../nsh-ui-agent", features = ["ipc-unix", "mcp"] }
+nsh-ui-agent = { version = "0.15.0", path = "../nsh-ui-agent", features = ["ipc-unix", "mcp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

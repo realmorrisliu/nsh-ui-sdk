@@ -2,8 +2,10 @@
 //! requests onto the caller's `nsh-core` reactive runtime thread with timeout cancellation.
 
 use std::collections::VecDeque;
+use std::fs::DirBuilder;
 use std::future::Future;
 use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,8 +16,8 @@ use std::time::Duration;
 use nsh_core::prelude::{cleanup, spawn};
 pub use nsh_ui_agent::ipc::{ActControlPredicate, ChannelPolicy, ReadControlPredicate};
 use nsh_ui_agent::ipc::{
-    AllowPolicy, IpcRequest, IpcResponse, IpcServer, default_socket_path,
-    dispatch_request_with_options,
+    AllowPolicy, AppDiscoveryManifest, IpcRequest, IpcResponse, IpcServer, app_control_socket_path,
+    app_manifest_path, default_socket_path, dispatch_request_with_options, write_app_manifest,
 };
 use nsh_ui_agent::{AgentActionRequest, AgentRegistry, AllowDecision};
 
@@ -346,14 +348,27 @@ impl AgentIpcReceiver {
             .allow
             .as_ref()
             .map(|cb| cb.as_ref() as &dyn Fn(&AgentActionRequest) -> bool);
-        let response = dispatch_ipc_request_with_cancel(
-            &self.registry,
-            &item.request,
-            self.allow_decision.as_ref(),
-            allow_ref,
-            Some(item.cancelled.as_ref()),
-            &self.channel_policy,
-        );
+        let response = if item.request.method == "act" {
+            crate::live_bridge::with_agent_action_guard(|| {
+                dispatch_ipc_request_with_cancel(
+                    &self.registry,
+                    &item.request,
+                    self.allow_decision.as_ref(),
+                    allow_ref,
+                    Some(item.cancelled.as_ref()),
+                    &self.channel_policy,
+                )
+            })
+        } else {
+            dispatch_ipc_request_with_cancel(
+                &self.registry,
+                &item.request,
+                self.allow_decision.as_ref(),
+                allow_ref,
+                Some(item.cancelled.as_ref()),
+                &self.channel_policy,
+            )
+        };
         let _ = item.reply.send(response);
         true
     }
@@ -493,6 +508,111 @@ pub fn spawn_agent_ipc_if_enabled(
         return Ok(None);
     }
     spawn_agent_ipc(registry, options).map(Some)
+}
+
+/// Paths returned by [`spawn_co_use_ipc`] for a default-on Human-Agent Co-use socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoUseIpcHandle {
+    /// Bound `0o600` same-UID Unix domain socket (`control.sock` or `SUN_LEN` fallback).
+    pub socket_path: PathBuf,
+    /// Atomic `0o600` `app.json` discovery manifest pointing at `socket_path`, if written.
+    pub manifest_path: Option<PathBuf>,
+}
+
+fn is_explicitly_disabled_env(env_value: Option<&str>) -> bool {
+    env_value.map(str::trim).is_some_and(|v| {
+        v == "0"
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+            || v.eq_ignore_ascii_case("off")
+    })
+}
+
+/// Evaluates whether default-on Human-Agent Co-use IPC is enabled (`true` unless
+/// `NSH_AGENT_IPC` is explicitly set to `"0"`, `"false"`, `"no"`, or `"off"`).
+pub fn is_co_use_ipc_enabled(env_value: Option<&str>) -> bool {
+    !is_explicitly_disabled_env(env_value)
+}
+
+/// Starts a default-on `0o600` same-UID Human-Agent Co-use Unix socket (`control.sock`)
+/// paired with an atomic `0o600` `app.json` discovery manifest on the active NSH `Owner`.
+///
+/// Unlike [`spawn_agent_ipc_if_enabled`] (which defaults to [`IpcExposurePolicy::DebugOrEnv`]),
+/// this helper binds by default in both debug and release builds so human-launched desktop
+/// apps are immediately attachable by same-UID Agents without requiring `NSH_AGENT_IPC=1`.
+/// Setting `NSH_AGENT_IPC=0` (or `false` / `no` / `off`) opts out cleanly and returns `Ok(None)`.
+///
+/// Safety guarantees:
+/// - Socket is `0o600` with kernel peer-UID verification (`verify_same_uid`).
+/// - Defaults to [`fail_closed_confirm_policy`] if neither `allow_decision` nor `allow` is set.
+/// - Both `control.sock` and `app.json` are cleaned up on `Owner` disposal and `atexit`.
+pub fn spawn_co_use_ipc(
+    app_name: impl Into<String>,
+    registry: AgentRegistry,
+    mut options: AgentIpcOptions,
+) -> io::Result<Option<CoUseIpcHandle>> {
+    let env_val = std::env::var(ENV_IPC_ENABLE).ok();
+    if !is_co_use_ipc_enabled(env_val.as_deref()) {
+        return Ok(None);
+    }
+
+    let app_name = app_name.into();
+    if registry.app_name().is_none() && !app_name.trim().is_empty() {
+        registry.set_app_name(app_name.clone());
+    }
+
+    let custom_socket = options.socket_path.is_some();
+    let socket_path = options
+        .socket_path
+        .take()
+        .unwrap_or_else(|| app_control_socket_path(&app_name));
+    if let Some(parent) = socket_path.parent() {
+        let mut builder = DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(parent)?;
+    }
+
+    if options.allow_decision.is_none() && options.allow.is_none() {
+        options.allow_decision = Some(fail_closed_confirm_policy());
+    }
+    options.exposure = IpcExposurePolicy::Always;
+    options.socket_path = Some(socket_path.clone());
+
+    let (server, receiver) = start_agent_ipc(registry.clone(), options)?;
+
+    let manifest_target = if custom_socket {
+        socket_path.parent().map(|p| p.join("app.json"))
+    } else {
+        app_manifest_path(&app_name)
+    };
+    let manifest_guard = if let Some(mpath) = manifest_target {
+        let manifest = AppDiscoveryManifest::for_current_process(
+            app_name,
+            &socket_path,
+            Some(registry.wire_instance_id()),
+        );
+        write_app_manifest(mpath, &manifest).ok()
+    } else {
+        None
+    };
+    let manifest_path = manifest_guard.as_ref().map(|g| g.path().to_path_buf());
+
+    let close_queue = receiver.queue();
+    spawn(async move {
+        while let Some(item) = receiver.next_request().await {
+            receiver.handle_pending(item);
+        }
+    });
+    cleanup(move || {
+        close_queue.close();
+        drop(manifest_guard);
+        drop(server);
+    });
+
+    Ok(Some(CoUseIpcHandle {
+        socket_path,
+        manifest_path,
+    }))
 }
 
 #[cfg(test)]
@@ -647,5 +767,16 @@ mod tests {
             denied_res["results"][0]["error"],
             json!("confirmation-denied")
         );
+    }
+
+    #[test]
+    fn co_use_ipc_enabled_by_default_and_respects_explicit_opt_out() {
+        assert!(is_co_use_ipc_enabled(None));
+        assert!(is_co_use_ipc_enabled(Some("1")));
+        assert!(is_co_use_ipc_enabled(Some("true")));
+        assert!(!is_co_use_ipc_enabled(Some("0")));
+        assert!(!is_co_use_ipc_enabled(Some("false")));
+        assert!(!is_co_use_ipc_enabled(Some("OFF")));
+        assert!(!is_co_use_ipc_enabled(Some(" no ")));
     }
 }

@@ -3,6 +3,7 @@
 mod client;
 mod discovery;
 mod dispatch;
+mod manifest;
 mod server;
 mod session;
 #[allow(unsafe_code)]
@@ -30,6 +31,10 @@ pub use dispatch::{
     dispatch_request_with_catalog_and_options, dispatch_request_with_options,
     dispatch_request_with_policy, fit_act_result_to_ipc_frame, fit_act_result_to_ipc_frame_for_id,
     validate_ipc_act_params,
+};
+pub use manifest::{
+    AppDiscoveryManifest, AppManifestGuard, app_control_socket_path, app_data_dir,
+    app_manifest_path, discover_app_manifest, discover_app_manifest_in, write_app_manifest,
 };
 pub use server::{
     IpcServer, SocketCleanupGuard, register_process_exit_socket_cleanup, register_socket_cleanup,
