@@ -4,6 +4,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nsh_core::element::{OrderWatch, watch_order};
 use nsh_core::keymap::When;
@@ -226,11 +228,14 @@ impl FocusScopeHandle {
             };
 
             if let Some((next_key, next_node)) = replacement {
-                untracked(|| next_node.focus());
+                if !crate::live_bridge::is_agent_action_in_progress() {
+                    untracked(|| next_node.focus());
+                }
                 scope.0.active_key.try_set(Some(next_key));
             } else {
                 scope.0.active_key.try_set(None);
-                if let Some(fb) = untracked(|| scope.0.fallback_focus.try_get()).flatten()
+                if !crate::live_bridge::is_agent_action_in_progress()
+                    && let Some(fb) = untracked(|| scope.0.fallback_focus.try_get()).flatten()
                     && fb.node().is_some()
                 {
                     untracked(|| fb.focus());
@@ -473,32 +478,56 @@ pub fn use_focus_scope(
 
     // Track open transitions: initial focus on open; public focus recovery on close
     // or reactive Owner disposal while open.
-    let was_open = Rc::new(Cell::new(false));
+    //
+    // Using `Arc<AtomicBool>` lets an optional `AgentRegistry::on_settle` listener
+    // absorb Agent-driven `open` transitions before `Core::commit()` flushes the
+    // deferred reactive `effect`, preventing Agent actions from stealing the human's
+    // active text-input focus in a shared window.
+    let was_open = Arc::new(AtomicBool::new(false));
+    if let Some(registry) = crate::agent::use_agent_registry() {
+        let was_open_settle = Arc::clone(&was_open);
+        let active_key_settle = scope.0.active_key;
+        let settle_guard = registry.on_settle(move || {
+            let is_open = untracked(|| open.try_get()).unwrap_or(false);
+            let prev = was_open_settle.swap(is_open, Ordering::AcqRel);
+            if prev && !is_open {
+                active_key_settle.try_set(None);
+            }
+        });
+        cleanup(move || drop(settle_guard));
+    }
     {
         let scope = scope.clone();
-        let was_open = Rc::clone(&was_open);
+        let was_open = Arc::clone(&was_open);
         effect(move || {
             let is_open = open.get();
-            let prev = was_open.replace(is_open);
+            let prev = was_open.swap(is_open, Ordering::AcqRel);
             if !prev && is_open {
                 scope.0.dismiss_source.set(FocusDismissSource::Keyboard);
-                if auto_focus && scope.is_active() {
+                if auto_focus
+                    && scope.is_active()
+                    && !crate::live_bridge::is_agent_action_in_progress()
+                {
                     scope.focus_initial();
                 }
             } else if prev && !is_open {
                 scope.0.active_key.try_set(None);
-                let _ = scope.restore_focus();
+                if !crate::live_bridge::is_agent_action_in_progress() {
+                    let _ = scope.restore_focus();
+                }
             }
         });
     }
 
     {
         let scope = scope.clone();
-        let was_open = Rc::clone(&was_open);
+        let was_open = Arc::clone(&was_open);
         cleanup(move || {
-            if was_open.replace(false) {
+            if was_open.swap(false, Ordering::AcqRel) {
                 scope.0.active_key.try_set(None);
-                let _ = scope.restore_focus();
+                if !crate::live_bridge::is_agent_action_in_progress() {
+                    let _ = scope.restore_focus();
+                }
             }
         });
     }

@@ -25,7 +25,7 @@ pub use catalog::{
     CatalogCommandSummary, CatalogDomainSummary, CatalogQuery, CatalogResponse, CommandCatalog,
     CommandDescriptor, CommandExecutor, DEFAULT_CATALOG_SEARCH_LIMIT, DEFAULT_DOMAIN_SAMPLE_IDS,
     ExecRefusal, ExecRequest, ExecResponse, ExecStep, ExecStepOutcome, ObserveMode,
-    execute_catalog_query,
+    UiBridgeExecutor, execute_catalog_query,
 };
 pub use choice::AgentChoice;
 pub use guard::{

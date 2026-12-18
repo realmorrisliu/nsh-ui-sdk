@@ -20,16 +20,18 @@
 //!   [`AgentRegistry`] and automatically detaches it via `nsh_core::prelude::cleanup`.
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nsh_core::prelude::cleanup;
 use nsh_ui_agent::{
-    ActOptions, AgentComponent, AgentRegistry, AgentSnapshotOptions, AgentStep, AgentStepResult,
-    MAX_SNAPSHOT_COMPONENTS,
+    ActOptions, ActResult, AgentActionRequest, AgentComponent, AgentRegistry, AgentSnapshotOptions,
+    AgentStep, AgentStepResult, AllowDecision, ChangeSource, MAX_SNAPSHOT_COMPONENTS,
+    UiBridgeExecutor, current_change_source,
 };
+use serde_json::{Value, json};
 
 use crate::agent::use_agent_root;
 
@@ -69,6 +71,36 @@ pub fn is_background_launch_requested(app_env_var: Option<&str>) -> bool {
 /// focus; subsequent hide/reopen transitions still return `true`.
 pub fn should_apply_startup_activation(is_initial: bool, visible: bool, background: bool) -> bool {
     !(is_initial && visible && background)
+}
+
+/// Decides whether a window activation call (`activateIgnoringOtherApps`,
+/// `makeKeyAndOrderFront`, etc.) should run in a Human-Agent Co-use application.
+///
+/// Returns `false` both on initial background launch AND whenever an Agent action
+/// is currently in progress ([`is_agent_action_in_progress`]) so neither
+/// background launches nor Agent actions on a human-launched window steal OS focus.
+pub fn should_activate_window(is_initial: bool, visible: bool, background: bool) -> bool {
+    should_apply_startup_activation(is_initial, visible, background)
+        && !is_agent_action_in_progress()
+}
+
+/// Runs `human_fn` only when no Agent action is in progress on the current thread.
+///
+/// Use this to guard blocking native OS modal panels (`NSOpenPanel`, `NSSavePanel`,
+/// `NSAlert`, print dialogs) or focus-stealing OS calls in Human-Agent Co-use apps:
+/// human interactions open the native panel normally, whereas Agent actions receive
+/// a deterministic error directing the Agent to use a non-interactive semantic action
+/// or domain command parameter (e.g. an explicit file path).
+pub fn suppress_during_agent_action<T>(
+    surface: &str,
+    human_fn: impl FnOnce() -> T,
+) -> Result<T, String> {
+    if is_agent_action_in_progress() {
+        return Err(format!(
+            "{surface} suppressed during agent action; use a non-interactive semantic action or domain command instead"
+        ));
+    }
+    Ok(human_fn())
 }
 
 /// Error returned by [`LiveAgentBridge`] operations.
@@ -127,6 +159,43 @@ impl LiveSnapshotOptions {
 
 thread_local! {
     static POLICY_STACK: RefCell<Vec<Arc<dyn Any + Send + Sync>>> = const { RefCell::new(Vec::new()) };
+    static AGENT_ACTION_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct AgentActionDepthGuard;
+
+impl AgentActionDepthGuard {
+    fn enter() -> Self {
+        AGENT_ACTION_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for AgentActionDepthGuard {
+    fn drop(&mut self) {
+        AGENT_ACTION_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Executes `f` while marking the current thread as executing an Agent action
+/// (panic-safe RAII depth counter).
+///
+/// Automatically entered by [`LiveAgentBridge::act_batch`] / `act*` and
+/// `AgentIpcReceiver` `"act"` dispatches; custom host bridges may also call this
+/// directly so [`is_agent_action_in_progress`], [`should_activate_window`],
+/// [`suppress_during_agent_action`], and `use_focus_scope` suppress OS/UI focus
+/// stealing during Agent actions on a human-launched window.
+pub fn with_agent_action_guard<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = AgentActionDepthGuard::enter();
+    f()
+}
+
+/// Returns `true` if the current thread is currently executing an Agent action
+/// (either inside [`with_agent_action_guard`] / [`LiveAgentBridge::act*`] or
+/// inside `AgentRegistry::act*` where `current_change_source() == Some(ChangeSource::Agent)`).
+pub fn is_agent_action_in_progress() -> bool {
+    AGENT_ACTION_DEPTH.with(|depth| depth.get() > 0)
+        || current_change_source() == Some(ChangeSource::Agent)
 }
 
 struct PolicyGuard;
@@ -176,10 +245,26 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+struct ActingGuard<'a>(&'a AtomicBool);
+
+impl<'a> ActingGuard<'a> {
+    fn enter(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for ActingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Default)]
 struct LiveBridgeInner {
     registry: Mutex<Option<AgentRegistry>>,
     in_flight: AtomicBool,
+    acting: AtomicBool,
 }
 
 /// Borrow-safe, lifecycle-aware handle bridging a live window's [`AgentRegistry`]
@@ -194,6 +279,7 @@ impl fmt::Debug for LiveAgentBridge {
         f.debug_struct("LiveAgentBridge")
             .field("attached", &self.is_attached())
             .field("in_flight", &self.inner.in_flight.load(Ordering::Acquire))
+            .field("acting", &self.is_agent_acting())
             .finish()
     }
 }
@@ -238,6 +324,16 @@ impl LiveAgentBridge {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
+    }
+
+    /// Returns `true` while an Agent `act*` call is actively executing through this bridge.
+    ///
+    /// Unlike internal re-entrancy tracking, read-only [`Self::snapshot`] calls do not
+    /// set this flag, so host platform bridges can safely use it (alongside
+    /// [`is_agent_action_in_progress`]) to suppress OS window activation or modal panels
+    /// only during mutating Agent actions.
+    pub fn is_agent_acting(&self) -> bool {
+        self.inner.acting.load(Ordering::Acquire)
     }
 
     fn current_registry(&self) -> Result<AgentRegistry, LiveBridgeError> {
@@ -307,9 +403,7 @@ impl LiveAgentBridge {
         steps: &[AgentStep],
         options: ActOptions,
     ) -> Result<Vec<AgentStepResult>, LiveBridgeError> {
-        let _guard = InFlightGuard::try_acquire(&self.inner.in_flight)?;
-        let registry = self.current_registry()?;
-        Ok(registry.act_with_options(steps, options))
+        self.act_batch(steps, options).map(|batch| batch.results)
     }
 
     /// Executes semantic steps while installing a request-scoped policy accessible to
@@ -320,10 +414,199 @@ impl LiveAgentBridge {
         options: ActOptions,
         policy: Arc<P>,
     ) -> Result<Vec<AgentStepResult>, LiveBridgeError> {
+        self.act_batch_with_policy(steps, options, policy)
+            .map(|batch| batch.results)
+    }
+
+    /// Executes semantic steps and returns the full [`ActResult`] (`ok`, `stopped_at`,
+    /// `appeared`, `changes`, and per-step `results`) without apps reconstructing diffs.
+    pub fn act_batch(
+        &self,
+        steps: &[AgentStep],
+        options: ActOptions,
+    ) -> Result<ActResult, LiveBridgeError> {
         let _guard = InFlightGuard::try_acquire(&self.inner.in_flight)?;
         let registry = self.current_registry()?;
+        let _acting = ActingGuard::enter(&self.inner.acting);
+        with_agent_action_guard(|| Ok(registry.act_batch(steps, options)))
+    }
+
+    /// Executes semantic steps under a request-scoped policy and returns the full [`ActResult`]
+    /// (`ok`, `stopped_at`, `appeared`, `changes`, and per-step `results`).
+    pub fn act_batch_with_policy<P: Any + Send + Sync + 'static>(
+        &self,
+        steps: &[AgentStep],
+        options: ActOptions,
+        policy: Arc<P>,
+    ) -> Result<ActResult, LiveBridgeError> {
+        let _guard = InFlightGuard::try_acquire(&self.inner.in_flight)?;
+        let registry = self.current_registry()?;
+        let _acting = ActingGuard::enter(&self.inner.acting);
         let _policy = PolicyGuard::push(policy);
-        Ok(registry.act_with_options(steps, options))
+        with_agent_action_guard(|| Ok(registry.act_batch(steps, options)))
+    }
+
+    /// Returns a ready-to-attach [`UiBridgeExecutor`] adapter for `CatalogMcpServer::with_ui_bridge`
+    /// using a fail-closed confirmation policy (any `confirm`-gated control requires a single-use
+    /// `confirmToken` instead of executing silently).
+    pub fn mcp_executor(&self) -> Arc<dyn UiBridgeExecutor> {
+        Arc::new(LiveBridgeMcpExecutor::new(self.clone()))
+    }
+
+    /// Returns a ready-to-attach [`UiBridgeExecutor`] adapter with a custom authorization policy.
+    pub fn mcp_executor_with_allow_decision<F>(
+        &self,
+        allow_decision: F,
+    ) -> Arc<dyn UiBridgeExecutor>
+    where
+        F: Fn(&AgentActionRequest) -> AllowDecision + Send + Sync + 'static,
+    {
+        Arc::new(LiveBridgeMcpExecutor::with_allow_decision(
+            self.clone(),
+            Arc::new(allow_decision),
+        ))
+    }
+}
+
+type BridgeAllowDecisionFn = Arc<dyn Fn(&AgentActionRequest) -> AllowDecision + Send + Sync>;
+
+/// Standard [`UiBridgeExecutor`] adapter backed by a [`LiveAgentBridge`], wiring
+/// `ui_snapshot` and `ui_act` (returning full [`ActResult`] JSON with `appeared` + `changes`)
+/// into `CatalogMcpServer::with_ui_bridge` in a single line.
+pub struct LiveBridgeMcpExecutor {
+    bridge: LiveAgentBridge,
+    allow_decision: BridgeAllowDecisionFn,
+}
+
+impl LiveBridgeMcpExecutor {
+    /// Creates an executor with a fail-closed confirmation policy (`confirm`-gated controls
+    /// require two-phase `confirmToken` confirmation).
+    pub fn new(bridge: LiveAgentBridge) -> Self {
+        Self::with_allow_decision(
+            bridge,
+            Arc::new(|req: &AgentActionRequest| {
+                if req.confirm.is_some() {
+                    AllowDecision::RequireConfirmation
+                } else {
+                    AllowDecision::Allow
+                }
+            }),
+        )
+    }
+
+    /// Creates an executor with an explicit [`AllowDecision`] callback.
+    pub fn with_allow_decision(
+        bridge: LiveAgentBridge,
+        allow_decision: BridgeAllowDecisionFn,
+    ) -> Self {
+        Self {
+            bridge,
+            allow_decision,
+        }
+    }
+}
+
+fn parse_mcp_ui_steps(arguments: &Value) -> Result<(Vec<AgentStep>, bool), String> {
+    let raw_steps = arguments
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "`ui_act` requires a `steps` JSON array".to_string())?;
+    if raw_steps.is_empty() {
+        return Err("`ui_act` `steps` array must not be empty".to_string());
+    }
+    let continue_on_error = arguments
+        .get("continueOnError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut steps = Vec::with_capacity(raw_steps.len());
+    for (idx, raw) in raw_steps.iter().enumerate() {
+        let Some(obj) = raw.as_object() else {
+            return Err(format!("`ui_act` step {idx} must be a JSON object"));
+        };
+        let target = obj
+            .get("ref")
+            .or_else(|| obj.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("`ui_act` step {idx} requires a non-empty `ref` or `id`"))?;
+        let action = obj
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("`ui_act` step {idx} requires a non-empty `action`"))?;
+        let args = if let Some(arr) = obj.get("args") {
+            arr.as_array()
+                .cloned()
+                .ok_or_else(|| format!("`ui_act` step {idx} `args` must be an array"))?
+        } else if let Some(val) = obj.get("value") {
+            vec![val.clone()]
+        } else {
+            Vec::new()
+        };
+        let mut step = AgentStep::new(target, action).with_args(args);
+        if let Some(row) = obj
+            .get("row")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            step = step.with_row(row);
+        }
+        if let Some(token) = obj
+            .get("confirmToken")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            step = step.with_confirm_token(token);
+        }
+        if let Some(approval_id) = obj
+            .get("approvalId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            step = step.with_approval_id(approval_id);
+        }
+        steps.push(step);
+    }
+    Ok((steps, continue_on_error))
+}
+
+impl UiBridgeExecutor for LiveBridgeMcpExecutor {
+    fn ui_snapshot(&self, arguments: Value) -> Result<Value, String> {
+        let mut opts = LiveSnapshotOptions::default();
+        if let Some(section) = arguments.get("section").and_then(Value::as_str) {
+            opts = opts.with_section(section);
+        }
+        if let Some(include_off_page) = arguments.get("includeOffPage").and_then(Value::as_bool) {
+            opts = opts.include_off_page(include_off_page);
+        }
+        if let Some(limit) = arguments.get("limit").and_then(Value::as_u64) {
+            opts = opts.with_limit(limit as usize);
+        }
+        let components = self.bridge.snapshot(opts).map_err(|e| e.to_string())?;
+        Ok(json!({ "components": components }))
+    }
+
+    fn ui_act(&self, arguments: Value) -> Result<Value, String> {
+        let (steps, continue_on_error) = parse_mcp_ui_steps(&arguments)?;
+        let decider = self.allow_decision.as_ref();
+        let batch = self
+            .bridge
+            .act_batch(
+                &steps,
+                ActOptions {
+                    allow_decision: Some(decider),
+                    continue_on_error,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(batch).map_err(|e| format!("failed to serialize ActResult: {e}"))
     }
 }
 
@@ -500,5 +783,140 @@ mod tests {
             )
             .expect("section snapshot with limit=0 (unlimited)");
         assert_eq!(bulk_unlimited.len(), MAX_SNAPSHOT_COMPONENTS + 15);
+    }
+
+    #[test]
+    fn act_batch_sets_co_use_guards_and_returns_changes() {
+        use crate::parts::{SwitchPartsConfig, use_switch_parts};
+        use nsh_core::prelude::signal;
+
+        let rt = nsh_core::element::Runtime::default();
+        let _guard = rt.enter();
+        let enabled = signal(false);
+        let saw_acting = Arc::new(Mutex::new(false));
+        let saw_in_progress = Arc::new(Mutex::new(false));
+        let saw_activate_suppressed = Arc::new(Mutex::new(false));
+        let saw_panel_suppressed = Arc::new(Mutex::new(false));
+        let mut bridge_out: Option<LiveAgentBridge> = None;
+
+        let _root = create_root(|| {
+            let bridge = use_live_agent_bridge();
+            let bridge_cb = bridge.clone();
+            let acting_cb = Arc::clone(&saw_acting);
+            let prog_cb = Arc::clone(&saw_in_progress);
+            let actv_cb = Arc::clone(&saw_activate_suppressed);
+            let panel_cb = Arc::clone(&saw_panel_suppressed);
+
+            let _ = use_switch_parts(SwitchPartsConfig::new(
+                "settings:autosave",
+                "Autosave",
+                move || enabled.get(),
+                move |next| {
+                    *acting_cb.lock().unwrap() = bridge_cb.is_agent_acting();
+                    *prog_cb.lock().unwrap() = is_agent_action_in_progress();
+                    *actv_cb.lock().unwrap() = !should_activate_window(false, true, false);
+                    *panel_cb.lock().unwrap() =
+                        suppress_during_agent_action("NSOpenPanel", || 42).is_err();
+                    let _ = enabled.try_set(next);
+                    Ok(())
+                },
+            ));
+            bridge_out = Some(bridge);
+        });
+
+        let bridge = bridge_out.expect("bridge initialized");
+        assert!(!bridge.is_agent_acting());
+        assert!(!is_agent_action_in_progress());
+        assert!(should_activate_window(false, true, false));
+        assert_eq!(suppress_during_agent_action("NSOpenPanel", || 42), Ok(42));
+
+        let batch = bridge
+            .act_batch(
+                &[AgentStep::new("settings:autosave", "setChecked").with_args(vec![json!(true)])],
+                ActOptions::default(),
+            )
+            .expect("act_batch succeeds");
+        assert!(batch.ok, "{batch:?}");
+        assert_eq!(batch.results.len(), 1);
+        assert!(
+            batch
+                .changes
+                .iter()
+                .any(|c| c.id == "settings:autosave" && c.key == "checked"),
+            "expected checked delta in batch.changes: {:?}",
+            batch.changes
+        );
+        assert!(*saw_acting.lock().unwrap());
+        assert!(*saw_in_progress.lock().unwrap());
+        assert!(*saw_activate_suppressed.lock().unwrap());
+        assert!(*saw_panel_suppressed.lock().unwrap());
+        assert!(!bridge.is_agent_acting());
+        assert!(!is_agent_action_in_progress());
+    }
+
+    #[test]
+    fn mcp_executor_bridges_snapshot_and_act_batch_with_id_or_ref() {
+        use crate::parts::{SwitchPartsConfig, use_switch_parts};
+        use nsh_core::prelude::signal;
+
+        let rt = nsh_core::element::Runtime::default();
+        let _guard = rt.enter();
+        let flag = signal(false);
+        let mut bridge_out: Option<LiveAgentBridge> = None;
+
+        let _root = create_root(|| {
+            let bridge = use_live_agent_bridge();
+            with_agent_scope(AgentScope::section("Inspector"), || {
+                let _ = use_switch_parts(SwitchPartsConfig::new(
+                    "inspector:grid",
+                    "Show Grid",
+                    move || flag.get(),
+                    move |next| {
+                        let _ = flag.try_set(next);
+                        Ok(())
+                    },
+                ));
+                let _ = use_button_parts(
+                    ButtonPartsConfig::new("inspector:reset", "Reset", || Ok(()))
+                        .confirm("Reset scene?"),
+                );
+            });
+            bridge_out = Some(bridge);
+        });
+
+        let bridge = bridge_out.expect("bridge initialized");
+        let exec = bridge.mcp_executor();
+
+        let snap = exec
+            .ui_snapshot(json!({ "section": "Inspector" }))
+            .expect("ui_snapshot succeeds");
+        assert_eq!(snap["components"].as_array().unwrap().len(), 2);
+
+        // Supports `{ id, action, value }` shape from CatalogMcpServer schema.
+        let act = exec
+            .ui_act(json!({
+                "steps": [{ "id": "inspector:grid", "action": "setChecked", "value": true }]
+            }))
+            .expect("ui_act succeeds");
+        assert_eq!(act["ok"], json!(true));
+        assert!(
+            act["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["id"] == "inspector:grid" && c["value"] == true)
+        );
+
+        // Fail-closed confirm guardrail is active by default.
+        let confirm_act = exec
+            .ui_act(json!({
+                "steps": [{ "ref": "inspector:reset", "action": "press" }]
+            }))
+            .expect("ui_act confirm returns structured ActResult");
+        assert_eq!(confirm_act["ok"], json!(false));
+        assert_eq!(
+            confirm_act["results"][0]["error"],
+            json!("confirmation-required")
+        );
     }
 }

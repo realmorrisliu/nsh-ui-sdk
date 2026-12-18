@@ -204,14 +204,9 @@ pub trait CustomToolHandler: Send + Sync {
     fn call(&self, arguments: Value) -> Result<McpToolResult, String>;
 }
 
-/// Optional semantic UI bridge hook enabling [`CatalogMcpServer`] to expose
-/// non-intrusive `ui_snapshot` (with `AgentScope` `section` filtering) and
-/// `ui_act` tools alongside the domain command catalog — without moving the OS
-/// cursor or stealing foreground window focus.
-pub trait UiBridgeExecutor: Send + Sync {
-    fn ui_snapshot(&self, arguments: Value) -> Result<Value, String>;
-    fn ui_act(&self, arguments: Value) -> Result<Value, String>;
-}
+/// Re-exported from [`nsh_ui_agent::UiBridgeExecutor`] so `LiveAgentBridge::mcp_executor()`
+/// attaches directly to [`CatalogMcpServer::with_ui_bridge`] without extra glue.
+pub use nsh_ui_agent::UiBridgeExecutor;
 
 fn ui_bridge_tool_definitions() -> [Value; 2] {
     [
@@ -258,17 +253,25 @@ fn ui_bridge_tool_definitions() -> [Value; 2] {
                 "additionalProperties": false,
                 "required": ["steps"],
                 "properties": {
+                    "continueOnError": {
+                        "type": "boolean",
+                        "description": "When true, continues executing remaining steps after a failure."
+                    },
                     "steps": {
                         "type": "array",
-                        "description": "Ordered semantic steps (`{id, action, value?, confirmToken?}`).",
+                        "description": "Ordered semantic steps (`{ref|id, action, args?|value?, row?, confirmToken?, approvalId?}`).",
                         "items": {
                             "type": "object",
-                            "required": ["id", "action"],
+                            "required": ["action"],
                             "properties": {
+                                "ref": { "type": "string" },
                                 "id": { "type": "string" },
+                                "row": { "type": "string" },
                                 "action": { "type": "string" },
+                                "args": { "type": "array" },
                                 "value": {},
-                                "confirmToken": { "type": "string" }
+                                "confirmToken": { "type": "string" },
+                                "approvalId": { "type": "string" }
                             }
                         }
                     }

@@ -348,6 +348,15 @@ pub trait CommandExecutor: Send + Sync {
     fn execute(&self, request: &ExecRequest) -> ExecResponse;
 }
 
+/// Optional semantic UI bridge hook enabling MCP servers (such as `CatalogMcpServer`)
+/// to expose non-intrusive `ui_snapshot` (with `AgentScope` `section` filtering) and
+/// `ui_act` tools alongside the domain command catalog — without moving the OS cursor
+/// or stealing foreground window focus.
+pub trait UiBridgeExecutor: Send + Sync {
+    fn ui_snapshot(&self, arguments: Value) -> Result<Value, String>;
+    fn ui_act(&self, arguments: Value) -> Result<Value, String>;
+}
+
 /// Evaluates a [`CatalogQuery`] deterministically against a slice of [`CommandDescriptor`]s.
 pub fn execute_catalog_query(all: &[CommandDescriptor], query: &CatalogQuery) -> CatalogResponse {
     let total = all.len();

@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use nsh_ui_agent::ipc::{
-    DiscoveredSocket, app_socket_prefix_in, default_discovery_dirs, default_socket_dir,
-    default_socket_path, discover_sockets_in_checked, discover_sockets_in_until_checked,
+    DiscoveredSocket, app_data_dir, app_socket_prefix_in, default_discovery_dirs,
+    default_socket_dir, default_socket_path, discover_app_manifest, discover_sockets_in_checked,
+    discover_sockets_in_until_checked,
 };
 
 use crate::{DISCOVERY_PROBE_TIMEOUT, ENV_SOCKET_PATH};
@@ -163,14 +164,18 @@ pub(crate) fn resolve_socket_path_bounded(
         return match matches.as_slice() {
             [only] => Ok(only.path.clone()),
             [] => {
-                // Generic convention fallback for existing desktop app installations that bind
-                // `<app_data_dir>/<app>/control.sock` outside `default_socket_dir()`.
-                // For the legacy `m3` preset, allow lazy startup even before the app binds.
-                if discovery_dir == default_socket_dir()
-                    && let Some(legacy_path) = conventional_app_control_socket(trimmed)
-                    && (legacy_path.exists() || trimmed.eq_ignore_ascii_case("m3"))
-                {
-                    return Ok(legacy_path);
+                // Check live `app.json` discovery manifest (`<app_data_dir>/<app>/app.json`),
+                // then fall back to `<app_data_dir>/<app>/control.sock` for existing installs.
+                if discovery_dir == default_socket_dir() {
+                    if let Some(found) = discover_app_manifest(trimmed, Duration::from_millis(300))
+                    {
+                        return Ok(found.path);
+                    }
+                    if let Some(legacy_path) = conventional_app_control_socket(trimmed)
+                        && (legacy_path.exists() || trimmed.eq_ignore_ascii_case("m3"))
+                    {
+                        return Ok(legacy_path);
+                    }
                 }
                 if discovered.is_empty() {
                     Err(format!(
@@ -242,38 +247,8 @@ pub(crate) fn resolve_socket_path_bounded(
     Ok(default_socket_path())
 }
 
-/// Conventional desktop app-data socket path (`<app_data_dir>/<app>/control.sock`)
-/// checked as a generic fallback when live directory discovery finds no match.
 fn conventional_app_control_socket(app: &str) -> Option<PathBuf> {
-    let sanitized: String = app
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if sanitized.is_empty() {
-        return None;
-    }
-    let home = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)?;
-    #[cfg(target_os = "macos")]
-    {
-        Some(
-            home.join("Library")
-                .join("Application Support")
-                .join(sanitized)
-                .join("control.sock"),
-        )
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let state_base = std::env::var_os("XDG_STATE_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local").join("state"));
-        Some(state_base.join(sanitized).join("control.sock"))
-    }
+    app_data_dir(app).map(|dir| dir.join("control.sock"))
 }
 
 /// Resolves the target Unix domain socket path using [`default_socket_dir()`] for discovery.
