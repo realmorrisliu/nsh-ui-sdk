@@ -1,0 +1,70 @@
+id: rust-no-std-hashmap
+language: rust
+# Advisory warning in nsh-ui-sdk: internal O(1) lookup-only maps pair with deterministic
+# order vecs and `nsh-ui-behaviors` exposes `K: Eq + Hash` on public selection APIs.
+severity: warning
+message: "Avoid `std::collections::{HashMap, HashSet}` in deterministic code (K0); use `BTreeMap`/`BTreeSet` or a deterministic hasher."
+note: >-
+  `std::collections::HashMap` and `HashSet` use randomized `RandomState` hashing,
+  which breaks deterministic iteration order across runs. Prefer `BTreeMap` /
+  `BTreeSet` unless an explicitly seeded deterministic hasher is required.
+rule:
+  any:
+    - pattern: std::collections::HashMap
+    - pattern: std::collections::HashSet
+    - kind: scoped_use_list
+      all:
+        - has:
+            field: path
+            regex: '^(::)?std::collections$'
+        - has:
+            field: list
+            has:
+              any:
+                - kind: identifier
+                  regex: '^(HashMap|HashSet)$'
+                - kind: use_as_clause
+                  has:
+                    field: path
+                    kind: identifier
+                    regex: '^(HashMap|HashSet)$'
+    - kind: scoped_use_list
+      all:
+        - has:
+            field: path
+            regex: '^(::)?std$'
+        - has:
+            field: list
+            has:
+              stopBy: end
+              kind: scoped_identifier
+              regex: '^collections::(HashMap|HashSet)$'
+    - kind: scoped_use_list
+      all:
+        - has:
+            field: path
+            regex: '^(::)?std$'
+        - has:
+            field: list
+            has:
+              stopBy: end
+              kind: scoped_use_list
+              all:
+                - has:
+                    field: path
+                    regex: '^collections$'
+                - has:
+                    field: list
+                    has:
+                      any:
+                        - kind: identifier
+                          regex: '^(HashMap|HashSet)$'
+                        - kind: use_as_clause
+                          has:
+                            field: path
+                            kind: identifier
+                            regex: '^(HashMap|HashSet)$'
+    - kind: scoped_identifier
+      regex: '^(::)?std::collections::(HashMap|HashSet)$'
+    - kind: scoped_type_identifier
+      regex: '^(::)?std::collections::(HashMap|HashSet)$'

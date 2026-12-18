@@ -100,10 +100,31 @@ jobs:
         run: npm install -g @informalsystems/quint@0.35.0
 
       - name: Typecheck, test, and simulate Quint specs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           quint typecheck formal/agent_guardrails.qnt
           quint test formal/agent_guardrails.qnt
           quint run --max-steps=25 --max-samples=200 --invariant=invAll formal/agent_guardrails.qnt
+
+  ast-check:
+    name: AST Check (ast-grep)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install ast-grep 0.51.4
+        run: npm install -g @ast-grep/cli@0.51.4
+
+      - name: Test ast-grep rules and scan Rust + TSX sources
+        run: |
+          ast-grep test -c ast-grep/sgconfig.yml
+          ast-grep scan -c ast-grep/sgconfig.yml crates/ src/
 
   tsx:
     name: TSX (nsh check & test)

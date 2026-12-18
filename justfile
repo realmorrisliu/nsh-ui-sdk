@@ -60,5 +60,15 @@ test-tsx: tsx-guardrails
 deny:
     cargo deny --manifest-path {{manifest}} check
 
+# Run vendored ast-grep rule tests and scan Rust + TSX sources
+ast-check:
+    @if command -v ast-grep >/dev/null 2>&1; then \
+      AST_GREP="ast-grep"; \
+    else \
+      AST_GREP="npx -y --package @ast-grep/cli@0.51.4 ast-grep"; \
+    fi; \
+    $AST_GREP test -c ast-grep/sgconfig.yml && \
+    $AST_GREP scan -c ast-grep/sgconfig.yml crates/ src/
+
 # Run full local verification suite
 check: fmt-check source-size arch-check tsx-guardrails clippy test fuzz-check deny

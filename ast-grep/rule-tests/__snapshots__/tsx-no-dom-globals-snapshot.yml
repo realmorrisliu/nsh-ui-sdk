@@ -1,0 +1,110 @@
+id: tsx-no-dom-globals
+snapshots:
+  "const el = document.getElementById(\"root\");\n":
+    labels:
+    - source: document
+      style: primary
+      start: 11
+      end: 19
+  "const el = globalThis.document.getElementById(\"root\");\n":
+    labels:
+    - source: globalThis.document
+      style: primary
+      start: 11
+      end: 30
+    - source: globalThis
+      style: secondary
+      start: 11
+      end: 21
+    - source: document
+      style: secondary
+      start: 22
+      end: 30
+  "const isEl = node instanceof HTMLElement;\n":
+    labels:
+    - source: HTMLElement
+      style: primary
+      start: 29
+      end: 40
+  "const nav = globalThis[\"navigator\"];\n":
+    labels:
+    - source: globalThis["navigator"]
+      style: primary
+      start: 12
+      end: 35
+    - source: globalThis
+      style: secondary
+      start: 12
+      end: 22
+    - source: "\"navigator\""
+      style: secondary
+      start: 23
+      end: 34
+  "const saved = globalThis?.localStorage.getItem(\"theme\");\n":
+    labels:
+    - source: globalThis?.localStorage
+      style: primary
+      start: 14
+      end: 38
+    - source: globalThis
+      style: secondary
+      start: 14
+      end: 24
+    - source: localStorage
+      style: secondary
+      start: 26
+      end: 38
+  "const saved = localStorage.getItem(\"theme\");\n":
+    labels:
+    - source: localStorage
+      style: primary
+      start: 14
+      end: 26
+  "const snapshot = { window };\n":
+    labels:
+    - source: window
+      style: primary
+      start: 19
+      end: 25
+  "const ua = navigator.userAgent;\n":
+    labels:
+    - source: navigator
+      style: primary
+      start: 11
+      end: 20
+  "const width = window.innerWidth;\n":
+    labels:
+    - source: window
+      style: primary
+      start: 14
+      end: 20
+  "function defaultParam(x = window.innerWidth) {\n  return x;\n}\n":
+    labels:
+    - source: window
+      style: primary
+      start: 26
+      end: 32
+  "function focusNode(el: HTMLElement) {\n  return el;\n}\n":
+    labels:
+    - source: HTMLElement
+      style: primary
+      start: 23
+      end: 34
+  "function read(cb: (document: NativeDocument) => void) {\n  return document.title;\n}\n":
+    labels:
+    - source: document
+      style: primary
+      start: 65
+      end: 73
+  "import { navigator as nav } from \"./native-nav\";\nconst ua = navigator.userAgent;\n":
+    labels:
+    - source: navigator
+      style: primary
+      start: 60
+      end: 69
+  "sessionStorage.setItem(\"k\", \"v\");\n":
+    labels:
+    - source: sessionStorage
+      style: primary
+      start: 0
+      end: 14

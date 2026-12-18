@@ -59,6 +59,9 @@ impl AgentRegistry {
     /// Executes semantic action steps sequentially and returns the full [`ActResult`]
     /// summary (`ok`, `stopped_at`, `appeared`, `changes`, and `results`).
     pub fn act_batch(&self, steps: &[AgentStep], options: ActOptions<'_>) -> ActResult {
+        #[cfg(feature = "tracing")]
+        let started = std::time::Instant::now();
+
         let initial_refs: HashSet<String> = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.live_order.iter().cloned().collect()
@@ -240,6 +243,15 @@ impl AgentRegistry {
         };
 
         let ok = results.iter().all(|r| r.ok);
+        #[cfg(feature = "tracing")]
+        tracing::debug!(
+            target: "nsh_ui_agent::registry",
+            steps = steps.len(),
+            executed = results.len(),
+            ok,
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "completed act batch"
+        );
         ActResult {
             ok,
             stopped_at,
@@ -251,6 +263,9 @@ impl AgentRegistry {
     }
 
     pub(super) fn run_settle(&self, options: &ActOptions<'_>) {
+        #[cfg(feature = "tracing")]
+        let started = std::time::Instant::now();
+
         if let Some(settle) = options.settle {
             settle();
         }
@@ -265,12 +280,22 @@ impl AgentRegistry {
                     .collect(),
             )
         };
+        #[cfg(feature = "tracing")]
+        let listener_count = listeners.len();
         if let Some(hook) = registry_hook {
             hook();
         }
         for listener in listeners {
             listener();
         }
+
+        #[cfg(feature = "tracing")]
+        tracing::trace!(
+            target: "nsh_ui_agent::registry",
+            listener_count,
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "settled reactive updates"
+        );
     }
 
     fn execute_step(&self, step: &AgentStep, options: &ActOptions<'_>) -> AgentStepResult {

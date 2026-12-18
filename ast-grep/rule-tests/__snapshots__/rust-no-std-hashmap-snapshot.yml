@@ -1,0 +1,150 @@
+id: rust-no-std-hashmap
+snapshots:
+  "fn build() -> std::collections::HashMap<String, i32> {\n    std::collections::HashMap::new()\n}\n":
+    labels:
+    - source: std::collections::HashMap
+      style: primary
+      start: 14
+      end: 39
+  "fn seen() -> std::collections::HashSet<u64> {\n    std::collections::HashSet::new()\n}\n":
+    labels:
+    - source: std::collections::HashSet
+      style: primary
+      start: 13
+      end: 38
+  "use std::collections::HashMap as Map;\n":
+    labels:
+    - source: std::collections::HashMap
+      style: primary
+      start: 4
+      end: 29
+  "use std::collections::HashMap;\n":
+    labels:
+    - source: std::collections::HashMap
+      style: primary
+      start: 4
+      end: 29
+  "use std::collections::HashSet;\n":
+    labels:
+    - source: std::collections::HashSet
+      style: primary
+      start: 4
+      end: 29
+  "use std::collections::{BTreeMap, HashMap};\n":
+    labels:
+    - source: std::collections::{BTreeMap, HashMap}
+      style: primary
+      start: 4
+      end: 41
+    - source: std::collections
+      style: secondary
+      start: 4
+      end: 20
+    - source: HashMap
+      style: secondary
+      start: 33
+      end: 40
+    - source: HashMap
+      style: secondary
+      start: 33
+      end: 40
+  "use std::collections::{HashSet, VecDeque};\n":
+    labels:
+    - source: std::collections::{HashSet, VecDeque}
+      style: primary
+      start: 4
+      end: 41
+    - source: std::collections
+      style: secondary
+      start: 4
+      end: 20
+    - source: HashSet
+      style: secondary
+      start: 23
+      end: 30
+    - source: HashSet
+      style: secondary
+      start: 23
+      end: 30
+  "use std::{collections::HashMap, fmt};\n":
+    labels:
+    - source: std::{collections::HashMap, fmt}
+      style: primary
+      start: 4
+      end: 36
+    - source: std
+      style: secondary
+      start: 4
+      end: 7
+    - source: collections::HashMap
+      style: secondary
+      start: 10
+      end: 30
+    - source: collections::HashMap
+      style: secondary
+      start: 10
+      end: 30
+  "use std::{collections::{BTreeMap, HashMap as Map}, fmt};\n":
+    labels:
+    - source: std::{collections::{BTreeMap, HashMap as Map}, fmt}
+      style: primary
+      start: 4
+      end: 55
+    - source: std
+      style: secondary
+      start: 4
+      end: 7
+    - source: collections
+      style: secondary
+      start: 10
+      end: 21
+    - source: HashMap
+      style: secondary
+      start: 34
+      end: 41
+    - source: HashMap as Map
+      style: secondary
+      start: 34
+      end: 48
+    - source: HashMap as Map
+      style: secondary
+      start: 34
+      end: 48
+    - source: collections::{BTreeMap, HashMap as Map}
+      style: secondary
+      start: 10
+      end: 49
+    - source: collections::{BTreeMap, HashMap as Map}
+      style: secondary
+      start: 10
+      end: 49
+  "use std::{collections::{HashMap, HashSet}, fmt};\n":
+    labels:
+    - source: std::{collections::{HashMap, HashSet}, fmt}
+      style: primary
+      start: 4
+      end: 47
+    - source: std
+      style: secondary
+      start: 4
+      end: 7
+    - source: collections
+      style: secondary
+      start: 10
+      end: 21
+    - source: HashMap
+      style: secondary
+      start: 24
+      end: 31
+    - source: HashMap
+      style: secondary
+      start: 24
+      end: 31
+    - source: collections::{HashMap, HashSet}
+      style: secondary
+      start: 10
+      end: 41
+    - source: collections::{HashMap, HashSet}
+      style: secondary
+      start: 10
+      end: 41

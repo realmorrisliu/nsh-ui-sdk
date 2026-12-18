@@ -1,0 +1,44 @@
+id: rust-no-prod-unwrap-expect
+language: rust
+severity: error
+message: "Avoid `.unwrap()` and `.expect()` in production Rust code; propagate errors with `?` or handle explicitly."
+note: >-
+  Production paths across ThinkSmart Systems crates must not panic on `None` or
+  `Err`. Calls inside `#[cfg(test)]` modules, `#[test]` functions, and test/bench
+  files are excluded.
+ignores:
+  - "**/tests/**"
+  - "**/*_test.rs"
+  - "**/*_tests.rs"
+  - "**/src/testing.rs"
+  - "**/benches/**"
+  - "**/examples/**"
+rule:
+  all:
+    - any:
+        - pattern: $EXPR.unwrap()
+        - pattern: $EXPR.expect($MSG)
+    - not:
+        inside:
+          stopBy: end
+          any:
+            - kind: mod_item
+              follows:
+                stopBy:
+                  not:
+                    any:
+                      - kind: attribute_item
+                      - kind: line_comment
+                      - kind: block_comment
+                kind: attribute_item
+                regex: '^#\[\s*cfg\s*\(\s*test\s*\)\s*\]$'
+            - kind: function_item
+              follows:
+                stopBy:
+                  not:
+                    any:
+                      - kind: attribute_item
+                      - kind: line_comment
+                      - kind: block_comment
+                kind: attribute_item
+                regex: '^#\[\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\s*\([^)]*\))?|cfg\s*\(\s*test\s*\))\s*\]$'

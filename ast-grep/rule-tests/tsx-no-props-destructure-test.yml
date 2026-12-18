@@ -1,0 +1,55 @@
+id: tsx-no-props-destructure
+valid:
+  - |
+    export function Button(props: ButtonProps) {
+      return <Pressable disabled={props.disabled}>{props.label}</Pressable>;
+    }
+  - |
+    export function Panel(props: PanelProps) {
+      const [local, rest] = split(props, ["title"]);
+      return <View title={local.title} {...rest} />;
+    }
+  - |
+    export const Badge = (props: BadgeProps) => <Text>{props.text}</Text>;
+  - |
+    function mergeOptions({ timeout, retries }: Options) {
+      return { timeout, retries };
+    }
+  - |
+    const formatItem = ({ id, name }: Item) => `${id}:${name}`;
+  - |
+    export function Panel(props: PanelProps, { theme }: Options) {
+      return <View title={props.title} theme={theme} />;
+    }
+  - |
+    export const Panel = (props: PanelProps, { theme }: Options) => (
+      <View title={props.title} theme={theme} />
+    );
+  - |
+    // const { label } = props;
+    const doc = "function Button({ label }: Props) {}";
+invalid:
+  - |
+    export function Button(props: ButtonProps) {
+      const { label, disabled } = props;
+      return <Pressable disabled={disabled}>{label}</Pressable>;
+    }
+  - |
+    export function Button(props: ButtonProps) {
+      let { label } = props;
+      return <Text>{label}</Text>;
+    }
+  - |
+    export function Button({ label, disabled }: ButtonProps) {
+      return <Pressable disabled={disabled}>{label}</Pressable>;
+    }
+  - |
+    export function GenericList<T>({ items }: ListProps<T>) {
+      return <View>{items.length}</View>;
+    }
+  - |
+    export const Badge = ({ text }: BadgeProps) => <Text>{text}</Text>;
+  - |
+    const Card = ({ title, children }: CardProps) => {
+      return <View title={title}>{children}</View>;
+    };

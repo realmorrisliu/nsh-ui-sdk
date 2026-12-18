@@ -1,0 +1,42 @@
+id: rust-no-std-hashmap
+valid:
+  - |
+    use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
+  - |
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+  - |
+    use indexmap::IndexMap;
+    use rustc_hash::FxHashMap;
+  - |
+    // std::collections::HashMap is mentioned only in a comment
+    const DOC: &str = "std::collections::HashSet";
+  - |
+    use std::collections::{BTreeMap as HashMap, BTreeSet as HashSet};
+  - |
+    use std::{collections::{BTreeMap as HashMap}, fmt};
+invalid:
+  - |
+    use std::collections::HashMap;
+  - |
+    use std::collections::HashSet;
+  - |
+    use std::collections::{BTreeMap, HashMap};
+  - |
+    use std::collections::{HashSet, VecDeque};
+  - |
+    use std::collections::HashMap as Map;
+  - |
+    use std::{collections::HashMap, fmt};
+  - |
+    use std::{collections::{HashMap, HashSet}, fmt};
+  - |
+    use std::{collections::{BTreeMap, HashMap as Map}, fmt};
+  - |
+    fn build() -> std::collections::HashMap<String, i32> {
+        std::collections::HashMap::new()
+    }
+  - |
+    fn seen() -> std::collections::HashSet<u64> {
+        std::collections::HashSet::new()
+    }
