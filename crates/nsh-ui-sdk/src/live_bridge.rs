@@ -27,9 +27,9 @@ use std::sync::{Arc, Mutex};
 
 use nsh_core::prelude::cleanup;
 use nsh_ui_agent::{
-    ActOptions, ActResult, AgentActionRequest, AgentComponent, AgentRegistry, AgentSnapshotOptions,
-    AgentStep, AgentStepResult, AllowDecision, ChangeSource, MAX_SNAPSHOT_COMPONENTS,
-    UiBridgeExecutor, current_change_source,
+    ActOptions, ActResult, AgentActionRequest, AgentActor, AgentComponent, AgentRegistry,
+    AgentSnapshotOptions, AgentStep, AgentStepResult, AllowDecision, ChangeSource,
+    MAX_SNAPSHOT_COMPONENTS, UiBridgeExecutor, current_change_source, with_agent_actor,
 };
 use serde_json::{Value, json};
 
@@ -272,6 +272,7 @@ struct LiveBridgeInner {
 #[derive(Clone, Default)]
 pub struct LiveAgentBridge {
     inner: Arc<LiveBridgeInner>,
+    actor: Option<AgentActor>,
 }
 
 impl fmt::Debug for LiveAgentBridge {
@@ -307,14 +308,36 @@ impl LiveAgentBridge {
         *slot = Some(registry);
     }
 
+    /// Returns a cloned bridge handle attributing all subsequent `act*` calls
+    /// to `actor` for presence tracking without mutating other bridge clones.
+    pub fn with_actor(&self, actor: AgentActor) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            actor: Some(actor),
+        }
+    }
+
+    /// Returns the explicit [`AgentActor`] configured on this bridge handle, if any.
+    pub fn actor(&self) -> Option<&AgentActor> {
+        self.actor.as_ref()
+    }
+
     /// Detaches the live [`AgentRegistry`]; subsequent calls return [`LiveBridgeError::Detached`].
+    ///
+    /// Also clears any active agent presence state on the detached registry so
+    /// virtual cursors disappear immediately on detach.
     pub fn detach(&self) {
-        let mut slot = self
-            .inner
-            .registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *slot = None;
+        let prev = {
+            let mut slot = self
+                .inner
+                .registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            slot.take()
+        };
+        if let Some(registry) = prev {
+            registry.clear_presence();
+        }
     }
 
     /// Returns `true` when a live [`AgentRegistry`] is attached.
@@ -428,7 +451,7 @@ impl LiveAgentBridge {
         let _guard = InFlightGuard::try_acquire(&self.inner.in_flight)?;
         let registry = self.current_registry()?;
         let _acting = ActingGuard::enter(&self.inner.acting);
-        with_agent_action_guard(|| Ok(registry.act_batch(steps, options)))
+        self.run_with_actor(|| with_agent_action_guard(|| Ok(registry.act_batch(steps, options))))
     }
 
     /// Executes semantic steps under a request-scoped policy and returns the full [`ActResult`]
@@ -443,7 +466,15 @@ impl LiveAgentBridge {
         let registry = self.current_registry()?;
         let _acting = ActingGuard::enter(&self.inner.acting);
         let _policy = PolicyGuard::push(policy);
-        with_agent_action_guard(|| Ok(registry.act_batch(steps, options)))
+        self.run_with_actor(|| with_agent_action_guard(|| Ok(registry.act_batch(steps, options))))
+    }
+
+    fn run_with_actor<R>(&self, f: impl FnOnce() -> R) -> R {
+        if let Some(actor) = self.actor.clone() {
+            with_agent_actor(actor, f)
+        } else {
+            f()
+        }
     }
 
     /// Returns a ready-to-attach [`UiBridgeExecutor`] adapter for `CatalogMcpServer::with_ui_bridge`

@@ -18,6 +18,7 @@ use serde_json::Value;
 use crate::guard::{
     AgentActionRequest, AllowDecision, DEFAULT_CONFIRM_TOKEN_TTL, try_generate_confirm_key,
 };
+use crate::presence::{AgentPresenceEvent, PresenceSink};
 use crate::types::{
     AgentComponent, AgentItem, AgentScopeMeta, ChangeSource, ObserveOptions, ObservedChange, RefId,
 };
@@ -149,6 +150,8 @@ pub(super) struct RegistryInner {
     next_token: u64,
     next_sub_id: u64,
     next_settle_id: u64,
+    next_presence_id: u64,
+    presence_seq: u64,
     commit_seq: u64,
     change_seq: u64,
     live_order: Vec<String>,
@@ -158,6 +161,7 @@ pub(super) struct RegistryInner {
     off_page_by_ref: HashMap<String, OffPageEntry>,
     off_page_ref_by_id: HashMap<String, String>,
     subscriptions: Vec<ObserveSubscription>,
+    presence_sinks: Vec<(u64, PresenceSink)>,
     last_commit_by_id: HashMap<String, u64>,
     last_change_by_id: HashMap<String, u64>,
     settle_hook: Option<SettleHook>,
@@ -189,6 +193,8 @@ impl RegistryInner {
             next_token: 1,
             next_sub_id: 1,
             next_settle_id: 1,
+            next_presence_id: 1,
+            presence_seq: 0,
             commit_seq: 0,
             change_seq: 0,
             live_order: Vec::new(),
@@ -198,6 +204,7 @@ impl RegistryInner {
             off_page_by_ref: HashMap::new(),
             off_page_ref_by_id: HashMap::new(),
             subscriptions: Vec::new(),
+            presence_sinks: Vec::new(),
             last_commit_by_id: HashMap::new(),
             last_change_by_id: HashMap::new(),
             settle_hook: None,
@@ -514,6 +521,32 @@ impl Drop for SettleGuard {
     }
 }
 
+/// RAII guard returned by [`AgentRegistry::subscribe_presence`].
+pub struct PresenceGuard {
+    registry: AgentRegistry,
+    id: u64,
+    active: bool,
+}
+
+impl PresenceGuard {
+    /// Explicitly removes this presence subscription immediately.
+    pub fn unsubscribe(mut self) {
+        if self.active {
+            self.active = false;
+            self.registry.remove_presence_sink(self.id);
+        }
+    }
+}
+
+impl Drop for PresenceGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.registry.remove_presence_sink(self.id);
+        }
+    }
+}
+
 impl AgentRegistry {
     /// Creates an empty `AgentRegistry`.
     pub fn new() -> Self {
@@ -593,6 +626,68 @@ impl AgentRegistry {
         inner
             .settle_listeners
             .retain(|(entry_id, _)| *entry_id != id);
+    }
+
+    /// Subscribes a non-blocking [`PresenceSink`] to [`AgentPresenceEvent`] updates.
+    ///
+    /// Dropping the returned [`PresenceGuard`] unsubscribes automatically.
+    pub fn subscribe_presence(&self, sink: PresenceSink) -> PresenceGuard {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let id = inner.next_presence_id;
+        inner.next_presence_id += 1;
+        inner.presence_sinks.push((id, sink));
+        PresenceGuard {
+            registry: self.clone(),
+            id,
+            active: true,
+        }
+    }
+
+    fn remove_presence_sink(&self, id: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.presence_sinks.retain(|(entry_id, _)| *entry_id != id);
+    }
+
+    /// Emits a non-blocking [`AgentPresenceEvent`] to all active presence subscribers.
+    ///
+    /// If `event.secret` is `true`, `event.detail` is unconditionally cleared so
+    /// sensitive values can never leak to UI overlays.
+    pub fn emit_presence(&self, mut event: AgentPresenceEvent) {
+        if event.secret {
+            event.detail = None;
+        }
+        let sinks: Vec<PresenceSink> = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.presence_seq += 1;
+            if event.seq == 0 {
+                event.seq = inner.presence_seq;
+            }
+            if inner.presence_sinks.is_empty() {
+                return;
+            }
+            inner
+                .presence_sinks
+                .iter()
+                .map(|(_, sink)| Arc::clone(sink))
+                .collect()
+        };
+        for sink in sinks {
+            sink(event.clone());
+        }
+    }
+
+    /// Emits a global presence clear sentinel to all active presence subscribers.
+    pub fn clear_presence(&self) {
+        self.emit_presence(AgentPresenceEvent::clear_all());
+    }
+
+    pub(super) fn has_presence_sinks(&self) -> bool {
+        !self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .presence_sinks
+            .is_empty()
     }
 
     /// Configures a registry-wide settle hook invoked after revealer expansion and after

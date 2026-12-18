@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use crate::agent::register_control;
 use crate::focus::FocusScopeHandle;
+use crate::presence::{bind_presence_element, maybe_bind_presence_element};
 use crate::roving::{RovingFocus, RovingItemOptions};
 
 /// Extension methods attaching agent semantics, accessibility metadata, focus
@@ -83,6 +84,11 @@ pub trait AgentViewExt: Sized {
         key: impl Into<String>,
         disabled: impl IntoReactive<bool> + 'static,
     ) -> Self;
+
+    /// Creates an [`ElementRef`](nsh_core::prelude::ElementRef), registers it
+    /// with the ambient [`crate::AgentPresenceStore`] under `control_id_or_ref`
+    /// (auto-unbinding on `cleanup`), and attaches it to this view.
+    fn agent_presence_target(self, control_id_or_ref: impl Into<String>) -> Self;
 }
 
 impl<V> AgentViewExt for V
@@ -94,21 +100,24 @@ where
         F: Fn() -> O + Send + Sync + 'static,
         O: Into<ActionOutcome>,
     {
+        let id = id.into();
         let label = label.into();
         let cb = Arc::new(on_press);
         let cb_agent = Arc::clone(&cb);
 
         let _ = register_control(
             ComponentDescriptor::new("button")
-                .id(id)
+                .id(id.clone())
                 .label(label.clone())
                 .auto_observe(true)
                 .action("press", move |_| cb_agent().into()),
         );
 
-        self.label(SharedString::from(label)).on_press(move || {
-            let _ = cb();
-        })
+        maybe_bind_presence_element(self, &id)
+            .label(SharedString::from(label))
+            .on_press(move || {
+                let _ = cb();
+            })
     }
 
     fn agent_guarded_press<F, O>(
@@ -122,22 +131,25 @@ where
         F: Fn() -> O + Send + Sync + 'static,
         O: Into<ActionOutcome>,
     {
+        let id = id.into();
         let label = label.into();
         let cb = Arc::new(on_press);
         let cb_agent = Arc::clone(&cb);
 
         let _ = register_control(
             ComponentDescriptor::new("button")
-                .id(id)
+                .id(id.clone())
                 .label(label.clone())
                 .confirm(confirm)
                 .auto_observe(true)
                 .action("press", move |_| cb_agent().into()),
         );
 
-        self.label(SharedString::from(label)).on_press(move || {
-            let _ = cb();
-        })
+        maybe_bind_presence_element(self, &id)
+            .label(SharedString::from(label))
+            .on_press(move || {
+                let _ = cb();
+            })
     }
 
     fn agent_toggle<F, O>(
@@ -151,6 +163,7 @@ where
         F: Fn(bool) -> O + Send + Sync + 'static,
         O: Into<ActionOutcome>,
     {
+        let id = id.into();
         let label = label.into();
         let cb = Arc::new(on_toggle);
         let cb_set = Arc::clone(&cb);
@@ -159,7 +172,7 @@ where
 
         let _ = register_control(
             ComponentDescriptor::new("switch")
-                .id(id)
+                .id(id.clone())
                 .label(label.clone())
                 .auto_observe(true)
                 .controlled_keys(["checked"])
@@ -182,7 +195,8 @@ where
                 }),
         );
 
-        self.label(SharedString::from(label))
+        maybe_bind_presence_element(self, &id)
+            .label(SharedString::from(label))
             .accessibility_state(move || AccessibilityState {
                 checked: Some(if checked.try_get().unwrap_or(false) {
                     Checked::True
@@ -218,5 +232,11 @@ where
         roving
             .register(key, node, RovingItemOptions::new().disabled(disabled))
             .bind(self)
+    }
+
+    fn agent_presence_target(self, control_id_or_ref: impl Into<String>) -> Self {
+        let node = element_ref();
+        bind_presence_element(control_id_or_ref, node);
+        self.element_ref(&node)
     }
 }

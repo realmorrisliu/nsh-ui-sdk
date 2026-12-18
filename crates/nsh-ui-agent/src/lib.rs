@@ -17,6 +17,7 @@ pub mod guard;
 pub mod ipc;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+pub mod presence;
 pub mod registry;
 pub mod types;
 pub mod wire;
@@ -38,11 +39,15 @@ pub use guard::{
 };
 #[cfg(feature = "mcp")]
 pub use mcp::{command_catalog_mcp_tools, mcp_tool_definitions};
+pub use presence::{
+    AgentActor, AgentPresenceEvent, AgentPresencePhase, PresenceSink, current_agent_actor,
+    with_agent_actor,
+};
 pub use registry::{
     ActOptions, ActionContext, ActionHandler, ActionOutcome, AgentRegistry, ApprovalStatus,
     ClosedProbeHook, ComponentDescriptor, ConfirmRequestHook, ContextActionHandler,
-    HostApprovalHook, ObserveGuard, OffPageDescriptor, PendingApprovalInfo, RegistrationGuard,
-    SettleGuard, current_change_source, with_source,
+    HostApprovalHook, ObserveGuard, OffPageDescriptor, PendingApprovalInfo, PresenceGuard,
+    RegistrationGuard, SettleGuard, current_change_source, with_source,
 };
 pub use types::{
     ActionName, AgentComponent, AgentErrorCode, AgentItem, AgentQueryOptions, AgentQueryResult,

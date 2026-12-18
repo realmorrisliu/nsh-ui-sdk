@@ -191,6 +191,20 @@ impl AgentCoreHarness {
         self.core.commit().is_some()
     }
 
+    /// Runs pending component async tasks (such as `ElementRef::measure()` resolutions)
+    /// and commits resulting layout/reactive updates.
+    pub fn flush_tasks(&mut self) {
+        self.core.run_component_tasks();
+        self.core.commit();
+        self.core.run_component_tasks();
+        self.core.commit();
+    }
+
+    /// Returns a reference to the underlying `Core<ApproxTextEngine>`.
+    pub fn core(&self) -> &Core<ApproxTextEngine> {
+        &self.core
+    }
+
     /// Executes `f(&registry)` inside `Core`'s reactive owner via host event
     /// and flushes `commit()`.
     pub fn with_agent<R: 'static>(&mut self, f: impl FnOnce(&AgentRegistry) -> R + 'static) -> R {

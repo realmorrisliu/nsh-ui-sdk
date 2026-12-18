@@ -298,6 +298,7 @@ impl ButtonParts {
     ) -> V {
         let disabled_fn = self.disabled_fn.clone();
         let this = self.clone();
+        let view = crate::presence::maybe_bind_presence_element(view, &self.id);
         view.accessible(true)
             .role(AccessibilityRole::Button)
             .label(SharedString::from(self.label.clone()))

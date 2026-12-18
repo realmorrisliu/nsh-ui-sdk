@@ -242,7 +242,8 @@ impl TabsParts {
 
     /// Attaches tablist ARIA role and orientation to the tab group container.
     pub fn bind_list<V: Accessible>(&self, view: V) -> V {
-        view.role(AccessibilityRole::Tablist)
+        crate::presence::maybe_bind_presence_element(view, &self.id)
+            .role(AccessibilityRole::Tablist)
             .accessibility_orientation(axis_for_orientation(self.orientation))
     }
 
@@ -251,7 +252,8 @@ impl TabsParts {
         let tid = self.effective_test_id();
         let test_id_guard = TestIdBindingGuard::acquire(&self.test_id_bindings, &tid);
         let axis = axis_for_orientation(self.orientation);
-        view.role(AccessibilityRole::Tablist)
+        crate::presence::maybe_bind_presence_element(view, &self.id)
+            .role(AccessibilityRole::Tablist)
             .test_id(&tid)
             .accessibility_orientation(move || {
                 test_id_guard.mark_mounted();
