@@ -269,10 +269,14 @@ export function canonicalJsonStringify(value: unknown): string {
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalJsonStringify(item)).join(",")}]`;
+    return `[${value
+      .map((item) => (item === undefined ? "null" : canonicalJsonStringify(item)))
+      .join(",")}]`;
   }
   const rec = value as Record<string, unknown>;
-  const keys = Object.keys(rec).sort();
+  const keys = Object.keys(rec)
+    .filter((k) => rec[k] !== undefined)
+    .sort();
   const entries = keys.map(
     (k) => `${JSON.stringify(k)}:${canonicalJsonStringify(rec[k])}`
   );
@@ -287,7 +291,15 @@ function canonicalConfirmPayload(
   const argsJson = canonicalJsonStringify(request.args ?? []);
   const prompt = request.confirm ?? "";
   return utf8Bytes(
-    `ct2|${expirySecs}|${nonceHex}|${request.ref}|${request.action}|${argsJson}|${prompt}`
+    JSON.stringify([
+      "ct2",
+      expirySecs,
+      nonceHex,
+      request.ref,
+      request.action,
+      argsJson,
+      prompt,
+    ])
   );
 }
 
