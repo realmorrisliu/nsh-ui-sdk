@@ -16,8 +16,9 @@ use std::time::Duration;
 use nsh_core::prelude::{cleanup, spawn};
 pub use nsh_ui_agent::ipc::{ActControlPredicate, ChannelPolicy, ReadControlPredicate};
 use nsh_ui_agent::ipc::{
-    AllowPolicy, AppDiscoveryManifest, IpcRequest, IpcResponse, IpcServer, app_control_socket_path,
-    app_manifest_path, default_socket_path, dispatch_request_with_options, write_app_manifest,
+    AllowPolicy, AppDiscoveryManifest, DispatchOptions, IpcRequest, IpcResponse, IpcServer,
+    IpcServerOptions, app_control_socket_path, app_manifest_path, default_socket_path,
+    dispatch_request_with, write_app_manifest,
 };
 use nsh_ui_agent::{AgentActionRequest, AgentRegistry, AllowDecision};
 
@@ -146,7 +147,17 @@ fn dispatch_ipc_request_with_cancel(
 ) -> IpcResponse {
     let decider_ref =
         allow_decision.map(|d| d.as_ref() as &dyn Fn(&AgentActionRequest) -> AllowDecision);
-    dispatch_request_with_options(registry, req, allow, decider_ref, cancel, policy)
+    dispatch_request_with(
+        registry,
+        req,
+        DispatchOptions {
+            allow,
+            allow_decision: decider_ref,
+            cancel,
+            policy: Some(policy),
+            ..Default::default()
+        },
+    )
 }
 
 /// Optional granular decision policy for IPC `act` calls (`allow` / `deny` / `require-confirmation`).
@@ -466,11 +477,13 @@ pub fn start_agent_ipc(
     let wait_timeout = timeout.unwrap_or(DEFAULT_DISPATCH_TIMEOUT);
     let queue = AgentIpcQueue::new();
     let dispatch_queue = queue.clone();
-    let server = IpcServer::bind_with_registry_policy_and_dispatcher(
+    let server = IpcServer::bind_with(
         path,
-        registry.clone(),
-        channel_policy.clone(),
-        move |req| dispatch_queue.dispatch_blocking(req, wait_timeout),
+        IpcServerOptions::dispatched(move |req| {
+            dispatch_queue.dispatch_blocking(req, wait_timeout)
+        })
+        .with_registry(registry.clone())
+        .with_policy(channel_policy.clone()),
     )?;
     let receiver = AgentIpcReceiver {
         queue,

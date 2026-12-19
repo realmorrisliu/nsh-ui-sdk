@@ -36,6 +36,80 @@ pub(super) enum ServerBackend {
     },
 }
 
+/// Configuration for [`IpcServer::bind_with`] and [`IpcSession::with_options`].
+pub struct IpcServerOptions {
+    pub(super) backend: ServerBackend,
+}
+
+impl IpcServerOptions {
+    /// Creates options for a server/session backed directly by `registry` with fail-closed `confirm` policy.
+    pub fn direct(registry: AgentRegistry) -> Self {
+        Self {
+            backend: ServerBackend::Direct {
+                registry,
+                allow: None,
+                command_catalog: None,
+                policy: ChannelPolicy::AllowAll,
+            },
+        }
+    }
+
+    /// Creates options for a server/session that marshals incoming [`IpcRequest`]s through `dispatcher`.
+    pub fn dispatched<F>(dispatcher: F) -> Self
+    where
+        F: Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static,
+    {
+        Self {
+            backend: ServerBackend::Dispatched {
+                registry: None,
+                dispatcher: Arc::new(dispatcher),
+                policy: ChannelPolicy::AllowAll,
+            },
+        }
+    }
+
+    /// Attaches a host-side `allow` policy callback (applies to direct-registry backends).
+    pub fn with_allow(mut self, allow: AllowPolicy) -> Self {
+        if let ServerBackend::Direct { allow: slot, .. } = &mut self.backend {
+            *slot = Some(allow);
+        }
+        self
+    }
+
+    /// Attaches a [`ChannelPolicy`] filtering `ping`/`snapshot`/`query`/`act`/`observe`.
+    pub fn with_policy(mut self, policy: ChannelPolicy) -> Self {
+        match &mut self.backend {
+            ServerBackend::Direct { policy: slot, .. }
+            | ServerBackend::Dispatched { policy: slot, .. } => *slot = policy,
+        }
+        self
+    }
+
+    /// Attaches a domain [`CommandCatalog`] and [`CommandExecutor`] (applies to direct-registry backends).
+    pub fn with_command_catalog(
+        mut self,
+        catalog: Arc<dyn CommandCatalog>,
+        executor: Arc<dyn CommandExecutor>,
+    ) -> Self {
+        if let ServerBackend::Direct {
+            command_catalog, ..
+        } = &mut self.backend
+        {
+            *command_catalog = Some(CommandCatalogBackend::new(catalog, executor));
+        }
+        self
+    }
+
+    /// Attaches `registry` so a dispatched backend also serves streaming `observe`/`unobserve`.
+    pub fn with_registry(mut self, registry: AgentRegistry) -> Self {
+        match &mut self.backend {
+            ServerBackend::Direct { registry: slot, .. } => *slot = registry,
+            ServerBackend::Dispatched { registry: slot, .. } => *slot = Some(registry),
+        }
+        self
+    }
+}
+
 struct RegisteredSocket {
     token: u64,
     path: PathBuf,
@@ -170,132 +244,12 @@ pub struct IpcServer {
 impl IpcServer {
     /// Binds a Unix socket server directly backed by `registry` with fail-closed `confirm` policy.
     pub fn bind(path: impl Into<PathBuf>, registry: AgentRegistry) -> io::Result<Self> {
-        Self::bind_with_policy(path, registry, None, ChannelPolicy::AllowAll)
+        Self::bind_with(path, IpcServerOptions::direct(registry))
     }
 
-    /// Binds a Unix socket server backed by `registry` with a host-side `allow` policy callback.
-    pub fn bind_with_allow(
-        path: impl Into<PathBuf>,
-        registry: AgentRegistry,
-        allow: AllowPolicy,
-    ) -> io::Result<Self> {
-        Self::bind_with_policy(path, registry, Some(allow), ChannelPolicy::AllowAll)
-    }
-
-    /// Binds a Unix socket server directly backed by `registry` with an optional host-side `allow`
-    /// callback and a [`ChannelPolicy`] filtering `ping`/`snapshot`/`query`/`act`/`observe`.
-    pub fn bind_with_policy(
-        path: impl Into<PathBuf>,
-        registry: AgentRegistry,
-        allow: Option<AllowPolicy>,
-        policy: ChannelPolicy,
-    ) -> io::Result<Self> {
-        Self::bind_backend(
-            path.into(),
-            Arc::new(ServerBackend::Direct {
-                registry,
-                allow,
-                command_catalog: None,
-                policy,
-            }),
-        )
-    }
-
-    /// Binds a Unix socket server backed by `registry` and an optional domain [`CommandCatalog`]
-    /// and [`CommandExecutor`], advertising `"commandCatalog": true` on `ping` and serving
-    /// `command.catalog` and `command.exec` alongside UI controls.
-    pub fn bind_with_command_catalog(
-        path: impl Into<PathBuf>,
-        registry: AgentRegistry,
-        catalog: Arc<dyn CommandCatalog>,
-        executor: Arc<dyn CommandExecutor>,
-    ) -> io::Result<Self> {
-        Self::bind_backend(
-            path.into(),
-            Arc::new(ServerBackend::Direct {
-                registry,
-                allow: None,
-                command_catalog: Some(CommandCatalogBackend::new(catalog, executor)),
-                policy: ChannelPolicy::AllowAll,
-            }),
-        )
-    }
-
-    /// Binds a Unix socket server backed by `registry`, a host-side `allow` policy, and a
-    /// domain [`CommandCatalog`] + [`CommandExecutor`].
-    pub fn bind_with_allow_and_command_catalog(
-        path: impl Into<PathBuf>,
-        registry: AgentRegistry,
-        allow: AllowPolicy,
-        catalog: Arc<dyn CommandCatalog>,
-        executor: Arc<dyn CommandExecutor>,
-    ) -> io::Result<Self> {
-        Self::bind_backend(
-            path.into(),
-            Arc::new(ServerBackend::Direct {
-                registry,
-                allow: Some(allow),
-                command_catalog: Some(CommandCatalogBackend::new(catalog, executor)),
-                policy: ChannelPolicy::AllowAll,
-            }),
-        )
-    }
-
-    /// Binds a Unix socket server that marshals every incoming [`IpcRequest`] through `dispatcher`.
-    ///
-    /// Useful for NSH Rust applications that marshal requests onto the UI engine thread.
-    pub fn bind_with_dispatcher<F>(path: impl Into<PathBuf>, dispatcher: F) -> io::Result<Self>
-    where
-        F: Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static,
-    {
-        Self::bind_backend(
-            path.into(),
-            Arc::new(ServerBackend::Dispatched {
-                registry: None,
-                dispatcher: Arc::new(dispatcher),
-                policy: ChannelPolicy::AllowAll,
-            }),
-        )
-    }
-
-    /// Binds a Unix socket server that marshals `ping`/`snapshot`/`query`/`act` through
-    /// `dispatcher` while handling streaming `observe`/`unobserve` subscriptions via `registry`.
-    pub fn bind_with_registry_and_dispatcher<F>(
-        path: impl Into<PathBuf>,
-        registry: AgentRegistry,
-        dispatcher: F,
-    ) -> io::Result<Self>
-    where
-        F: Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static,
-    {
-        Self::bind_with_registry_policy_and_dispatcher(
-            path,
-            registry,
-            ChannelPolicy::AllowAll,
-            dispatcher,
-        )
-    }
-
-    /// Binds a Unix socket server that marshals `ping`/`snapshot`/`query`/`act` through
-    /// `dispatcher` while handling streaming `observe`/`unobserve` subscriptions via `registry`
-    /// filtered by `policy`.
-    pub fn bind_with_registry_policy_and_dispatcher<F>(
-        path: impl Into<PathBuf>,
-        registry: AgentRegistry,
-        policy: ChannelPolicy,
-        dispatcher: F,
-    ) -> io::Result<Self>
-    where
-        F: Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static,
-    {
-        Self::bind_backend(
-            path.into(),
-            Arc::new(ServerBackend::Dispatched {
-                registry: Some(registry),
-                dispatcher: Arc::new(dispatcher),
-                policy,
-            }),
-        )
+    /// Binds a Unix socket server configured with [`IpcServerOptions`].
+    pub fn bind_with(path: impl Into<PathBuf>, options: IpcServerOptions) -> io::Result<Self> {
+        Self::bind_backend(path.into(), Arc::new(options.backend))
     }
 
     fn bind_backend(path: PathBuf, backend: Arc<ServerBackend>) -> io::Result<Self> {

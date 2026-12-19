@@ -13,8 +13,8 @@ use std::thread;
 use std::time::Duration;
 
 use nsh_ui_agent::ipc::{
-    IpcClient, IpcRequest, IpcResponse, IpcServer, IpcSession, MAX_LINE_BYTES, dispatch_request,
-    send_request,
+    DispatchOptions, IpcClient, IpcRequest, IpcResponse, IpcServer, IpcServerOptions, IpcSession,
+    MAX_LINE_BYTES, dispatch_request, dispatch_request_with, send_request,
 };
 use nsh_ui_agent::{
     ActionOutcome, AgentItem, AgentRegistry, AgentScopeMeta, ChangeSource, ComponentDescriptor,
@@ -289,10 +289,11 @@ fn ipc_unix_round_trip_permissions_and_confirm_guardrails() {
 
     // 7. With host-configured allow policy, confirm-gated action succeeds when approved.
     let sock_path_allow = temp_socket_path("allow");
-    let server_allow = IpcServer::bind_with_allow(
+    let server_allow = IpcServer::bind_with(
         &sock_path_allow,
-        registry.clone(),
-        Arc::new(|req| req.confirm.as_deref() == Some("Approve billing change")),
+        IpcServerOptions::direct(registry.clone()).with_allow(Arc::new(|req| {
+            req.confirm.as_deref() == Some("Approve billing change")
+        })),
     )
     .unwrap();
 
@@ -346,15 +347,18 @@ fn ipc_unix_engine_thread_dispatcher() {
     });
 
     let tx_dispatcher = Mutex::new(tx);
-    let server = IpcServer::bind_with_dispatcher(&sock_path, move |req| {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        tx_dispatcher
-            .lock()
-            .unwrap()
-            .send((req, reply_tx))
-            .expect("send to engine thread");
-        reply_rx.recv().expect("recv from engine thread")
-    })
+    let server = IpcServer::bind_with(
+        &sock_path,
+        IpcServerOptions::dispatched(move |req| {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            tx_dispatcher
+                .lock()
+                .unwrap()
+                .send((req, reply_tx))
+                .expect("send to engine thread");
+            reply_rx.recv().expect("recv from engine thread")
+        }),
+    )
     .unwrap();
 
     let resp = send_request(
@@ -791,7 +795,7 @@ fn ipc_unix_atexit_unlinks_forgotten_server_socket() {
 
 #[test]
 fn ipc_unix_channel_policy_supports_dual_tier_allowlist_and_custom_predicates() {
-    use nsh_ui_agent::ipc::{ChannelPolicy, dispatch_request_with_policy};
+    use nsh_ui_agent::ipc::ChannelPolicy;
     use nsh_ui_agent::{AgentItem, ChangeSource};
     use std::sync::atomic::AtomicUsize;
 
@@ -853,11 +857,9 @@ fn ipc_unix_channel_policy_supports_dual_tier_allowlist_and_custom_predicates() 
 
     let control_server =
         IpcServer::bind(&control_sock, registry.clone()).expect("bind control.sock");
-    let viewport_server = IpcServer::bind_with_policy(
+    let viewport_server = IpcServer::bind_with(
         &viewport_sock,
-        registry.clone(),
-        None,
-        viewport_policy.clone(),
+        IpcServerOptions::direct(registry.clone()).with_policy(viewport_policy.clone()),
     )
     .expect("bind viewport.sock");
 
@@ -1032,30 +1034,28 @@ fn ipc_unix_channel_policy_supports_dual_tier_allowlist_and_custom_predicates() 
         |id| id.starts_with("alan.viewport."),
         |id, req| id.starts_with("alan.viewport.") && req.action == "setValue",
     );
-    let custom_clear = dispatch_request_with_policy(
+    let custom_clear = dispatch_request_with(
         &registry,
         &IpcRequest::new(
             "c-clear",
             "act",
             json!({ "steps": [{ "ref": "alan.viewport.stage_tab", "action": "clear" }] }),
         ),
-        None,
-        &custom_policy,
+        DispatchOptions::new().with_policy(&custom_policy),
     );
     assert_eq!(
         custom_clear.result.unwrap()["results"][0]["error"],
         json!("denied")
     );
 
-    let custom_set = dispatch_request_with_policy(
+    let custom_set = dispatch_request_with(
         &registry,
         &IpcRequest::new(
             "c-set",
             "act",
             json!({ "steps": [{ "ref": "alan.viewport.stage_tab", "action": "setValue", "args": ["diff"] }] }),
         ),
-        None,
-        &custom_policy,
+        DispatchOptions::new().with_policy(&custom_policy),
     );
     assert_eq!(custom_set.result.unwrap()["ok"], json!(true));
     assert_eq!(*stage_tab.lock().unwrap(), "diff");
@@ -1067,7 +1067,7 @@ fn ipc_unix_channel_policy_supports_dual_tier_allowlist_and_custom_predicates() 
 
 #[test]
 fn channel_policy_strips_unreadable_step_state_and_preserves_absent_expect_on_named_allow_all() {
-    use nsh_ui_agent::ipc::{ChannelPolicy, IpcRequest, dispatch_request_with_policy};
+    use nsh_ui_agent::ipc::{ChannelPolicy, IpcRequest};
 
     let reg = AgentRegistry::new();
     let val = Arc::new(Mutex::new("secret".to_string()));
@@ -1100,7 +1100,11 @@ fn channel_policy_strips_unreadable_step_state_and_preserves_absent_expect_on_na
             "steps": [{ "ref": "write.only", "action": "setValue", "args": ["updated"] }]
         }),
     };
-    let resp = dispatch_request_with_policy(&reg, &act_req, None, &write_only);
+    let resp = dispatch_request_with(
+        &reg,
+        &act_req,
+        DispatchOptions::new().with_policy(&write_only),
+    );
     assert!(resp.error.is_none());
     let result = resp.result.expect("act result");
     assert_eq!(result["ok"], json!(true));
@@ -1119,7 +1123,11 @@ fn channel_policy_strips_unreadable_step_state_and_preserves_absent_expect_on_na
             "steps": [{ "ref": "unmounted.dialog", "action": "expect", "args": [{ "visible": false }] }]
         }),
     };
-    let expect_resp = dispatch_request_with_policy(&reg, &expect_req, None, &named_all);
+    let expect_resp = dispatch_request_with(
+        &reg,
+        &expect_req,
+        DispatchOptions::new().with_policy(&named_all),
+    );
     assert!(expect_resp.error.is_none());
     let expect_res = expect_resp.result.expect("expect result");
     assert_eq!(

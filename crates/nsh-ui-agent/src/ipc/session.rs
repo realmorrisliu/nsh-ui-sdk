@@ -11,13 +11,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::dispatch::{CommandCatalogBackend, dispatch_request_with_catalog_and_options};
-use super::server::{LineRead, ServerBackend, read_bounded_line_into, write_json_line};
-use super::{
-    AllowPolicy, ChannelPolicy, MAX_LINE_BYTES, MAX_SUBSCRIPTIONS_PER_SESSION,
-    OBSERVE_CHANNEL_CAPACITY,
+use super::dispatch::{DispatchOptions, dispatch_request_with};
+use super::server::{
+    IpcServerOptions, LineRead, ServerBackend, read_bounded_line_into, write_json_line,
 };
-use crate::catalog::{CommandCatalog, CommandExecutor};
+use super::{
+    ChannelPolicy, MAX_LINE_BYTES, MAX_SUBSCRIPTIONS_PER_SESSION, OBSERVE_CHANNEL_CAPACITY,
+};
 use crate::guard::AgentActionRequest;
 use crate::registry::{AgentRegistry, ObserveGuard};
 use crate::types::ObserveOptions;
@@ -66,104 +66,12 @@ pub struct IpcSession<W: Write + Send + 'static = UnixStream> {
 impl<W: Write + Send + 'static> IpcSession<W> {
     /// Creates a session backed directly by `registry` with fail-closed `confirm` policy.
     pub fn new(writer: Arc<Mutex<W>>, registry: AgentRegistry) -> Self {
-        Self::with_policy(writer, registry, None, ChannelPolicy::AllowAll)
+        Self::with_options(writer, IpcServerOptions::direct(registry))
     }
 
-    /// Creates a session backed directly by `registry` with a host-side `allow` policy callback.
-    pub fn with_allow(writer: Arc<Mutex<W>>, registry: AgentRegistry, allow: AllowPolicy) -> Self {
-        Self::with_policy(writer, registry, Some(allow), ChannelPolicy::AllowAll)
-    }
-
-    /// Creates a session backed directly by `registry` with an optional `allow` callback and a
-    /// [`ChannelPolicy`] filtering `ping`/`snapshot`/`query`/`act`/`observe`.
-    pub fn with_policy(
-        writer: Arc<Mutex<W>>,
-        registry: AgentRegistry,
-        allow: Option<AllowPolicy>,
-        policy: ChannelPolicy,
-    ) -> Self {
-        Self::from_backend(
-            writer,
-            Arc::new(ServerBackend::Direct {
-                registry,
-                allow,
-                command_catalog: None,
-                policy,
-            }),
-        )
-    }
-
-    /// Creates a session backed by `registry` and a domain [`CommandCatalog`] + [`CommandExecutor`].
-    pub fn with_command_catalog(
-        writer: Arc<Mutex<W>>,
-        registry: AgentRegistry,
-        catalog: Arc<dyn CommandCatalog>,
-        executor: Arc<dyn CommandExecutor>,
-    ) -> Self {
-        Self::from_backend(
-            writer,
-            Arc::new(ServerBackend::Direct {
-                registry,
-                allow: None,
-                command_catalog: Some(CommandCatalogBackend::new(catalog, executor)),
-                policy: ChannelPolicy::AllowAll,
-            }),
-        )
-    }
-
-    /// Creates a session that marshals every incoming [`IpcRequest`] through `dispatcher`.
-    pub fn with_dispatcher<F>(writer: Arc<Mutex<W>>, dispatcher: F) -> Self
-    where
-        F: Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static,
-    {
-        Self::from_backend(
-            writer,
-            Arc::new(ServerBackend::Dispatched {
-                registry: None,
-                dispatcher: Arc::new(dispatcher),
-                policy: ChannelPolicy::AllowAll,
-            }),
-        )
-    }
-
-    /// Creates a session that marshals `ping`/`snapshot`/`query`/`act` through `dispatcher`
-    /// while handling streaming `observe`/`unobserve` subscriptions via `registry`.
-    pub fn with_registry_and_dispatcher<F>(
-        writer: Arc<Mutex<W>>,
-        registry: AgentRegistry,
-        dispatcher: F,
-    ) -> Self
-    where
-        F: Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static,
-    {
-        Self::with_registry_policy_and_dispatcher(
-            writer,
-            registry,
-            ChannelPolicy::AllowAll,
-            dispatcher,
-        )
-    }
-
-    /// Creates a session that marshals `ping`/`snapshot`/`query`/`act` through `dispatcher`
-    /// while handling streaming `observe`/`unobserve` subscriptions via `registry` filtered
-    /// by `policy`.
-    pub fn with_registry_policy_and_dispatcher<F>(
-        writer: Arc<Mutex<W>>,
-        registry: AgentRegistry,
-        policy: ChannelPolicy,
-        dispatcher: F,
-    ) -> Self
-    where
-        F: Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static,
-    {
-        Self::from_backend(
-            writer,
-            Arc::new(ServerBackend::Dispatched {
-                registry: Some(registry),
-                dispatcher: Arc::new(dispatcher),
-                policy,
-            }),
-        )
+    /// Creates a session configured with [`IpcServerOptions`].
+    pub fn with_options(writer: Arc<Mutex<W>>, options: IpcServerOptions) -> Self {
+        Self::from_backend(writer, Arc::new(options.backend))
     }
 
     pub(super) fn from_backend(writer: Arc<Mutex<W>>, backend: Arc<ServerBackend>) -> Self {
@@ -360,8 +268,7 @@ impl<W: Write + Send + 'static> IpcSession<W> {
                     }
                     match self.ensure_event_tx() {
                         Ok(tx) => {
-                            let sub_id = crate::types::SubscriptionId::from_seq(self.next_sub_num)
-                                .into_inner();
+                            let sub_id = format!("sub-{}", self.next_sub_num);
                             self.next_sub_num += 1;
                             let event_sub_id = sub_id.clone();
                             let state = Arc::new(Mutex::new(SubscriptionState {
@@ -465,14 +372,15 @@ impl<W: Write + Send + 'static> IpcSession<W> {
                     let allow_ref = allow
                         .as_ref()
                         .map(|f| f.as_ref() as &dyn Fn(&AgentActionRequest) -> bool);
-                    dispatch_request_with_catalog_and_options(
+                    dispatch_request_with(
                         registry,
-                        command_catalog.as_ref(),
                         &req,
-                        allow_ref,
-                        None,
-                        None,
-                        policy,
+                        DispatchOptions {
+                            command_catalog: command_catalog.as_ref(),
+                            allow: allow_ref,
+                            policy: Some(policy),
+                            ..Default::default()
+                        },
                     )
                 }
                 ServerBackend::Dispatched { dispatcher, .. } => dispatcher(req),

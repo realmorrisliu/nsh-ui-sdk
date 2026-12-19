@@ -200,6 +200,50 @@ impl CommandCatalogBackend {
     }
 }
 
+/// Optional configuration for [`dispatch_request_with`].
+#[derive(Default)]
+pub struct DispatchOptions<'a> {
+    pub command_catalog: Option<&'a CommandCatalogBackend>,
+    pub allow: Option<&'a dyn Fn(&AgentActionRequest) -> bool>,
+    pub allow_decision: Option<&'a dyn Fn(&AgentActionRequest) -> AllowDecision>,
+    pub cancel: Option<&'a AtomicBool>,
+    pub policy: Option<&'a ChannelPolicy>,
+}
+
+impl<'a> DispatchOptions<'a> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_command_catalog(mut self, catalog: &'a CommandCatalogBackend) -> Self {
+        self.command_catalog = Some(catalog);
+        self
+    }
+
+    pub fn with_allow(mut self, allow: &'a dyn Fn(&AgentActionRequest) -> bool) -> Self {
+        self.allow = Some(allow);
+        self
+    }
+
+    pub fn with_allow_decision(
+        mut self,
+        allow_decision: &'a dyn Fn(&AgentActionRequest) -> AllowDecision,
+    ) -> Self {
+        self.allow_decision = Some(allow_decision);
+        self
+    }
+
+    pub fn with_cancel(mut self, cancel: &'a AtomicBool) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    pub fn with_policy(mut self, policy: &'a ChannelPolicy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+}
+
 /// Dispatches a non-streaming `nsh-agent/0.3` [`IpcRequest`] (`ping`, `snapshot`, `query`, `act`)
 /// against `registry`.
 ///
@@ -209,91 +253,35 @@ pub fn dispatch_request(
     req: &IpcRequest,
     allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
 ) -> IpcResponse {
-    dispatch_request_with_catalog_and_options(
+    dispatch_request_with(
         registry,
-        None,
         req,
-        allow,
-        None,
-        None,
-        &ChannelPolicy::AllowAll,
+        DispatchOptions {
+            allow,
+            ..Default::default()
+        },
     )
 }
 
-/// Dispatches a non-streaming `nsh-agent/0.3` [`IpcRequest`] (`ping`, `snapshot`, `query`, `act`,
-/// plus optional `command.catalog` and `command.exec`) against `registry` and an optional
-/// [`CommandCatalogBackend`].
-pub fn dispatch_request_with_catalog(
-    registry: &AgentRegistry,
-    command_catalog: Option<&CommandCatalogBackend>,
-    req: &IpcRequest,
-    allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
-) -> IpcResponse {
-    dispatch_request_with_catalog_and_options(
-        registry,
-        command_catalog,
-        req,
-        allow,
-        None,
-        None,
-        &ChannelPolicy::AllowAll,
-    )
-}
-
-/// Dispatches a non-streaming `nsh-agent/0.3` [`IpcRequest`] against `registry` while
-/// enforcing a [`ChannelPolicy`] across `ping`, `snapshot`, `query`, and `act`.
-pub fn dispatch_request_with_policy(
+/// Dispatches a non-streaming `nsh-agent/0.3` [`IpcRequest`] against `registry` with optional
+/// [`CommandCatalogBackend`], authorization (`allow` / `allow_decision`), cooperative cancellation
+/// (`cancel`), and per-channel visibility/action filtering (`policy`).
+pub fn dispatch_request_with(
     registry: &AgentRegistry,
     req: &IpcRequest,
-    allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
-    policy: &ChannelPolicy,
-) -> IpcResponse {
-    dispatch_request_with_catalog_and_options(registry, None, req, allow, None, None, policy)
-}
-
-/// Dispatches a non-streaming `nsh-agent/0.3` [`IpcRequest`] against `registry` with full
-/// authorization (`allow` / `allow_decision`), cooperative cancellation (`cancel`), and
-/// per-channel visibility/action filtering (`policy`).
-pub fn dispatch_request_with_options(
-    registry: &AgentRegistry,
-    req: &IpcRequest,
-    allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
-    allow_decision: Option<&dyn Fn(&AgentActionRequest) -> AllowDecision>,
-    cancel: Option<&AtomicBool>,
-    policy: &ChannelPolicy,
-) -> IpcResponse {
-    dispatch_request_with_catalog_and_options(
-        registry,
-        None,
-        req,
-        allow,
-        allow_decision,
-        cancel,
-        policy,
-    )
-}
-
-/// Dispatches a non-streaming `nsh-agent/0.3` [`IpcRequest`] against `registry` and an optional
-/// [`CommandCatalogBackend`] with full authorization, cancellation, and [`ChannelPolicy`] filtering.
-pub fn dispatch_request_with_catalog_and_options(
-    registry: &AgentRegistry,
-    command_catalog: Option<&CommandCatalogBackend>,
-    req: &IpcRequest,
-    allow: Option<&dyn Fn(&AgentActionRequest) -> bool>,
-    allow_decision: Option<&dyn Fn(&AgentActionRequest) -> AllowDecision>,
-    cancel: Option<&AtomicBool>,
-    policy: &ChannelPolicy,
+    options: DispatchOptions<'_>,
 ) -> IpcResponse {
     #[cfg(feature = "tracing")]
     let started = std::time::Instant::now();
 
+    let policy = options.policy.unwrap_or(&ChannelPolicy::AllowAll);
     let resp = dispatch_request_inner(
         registry,
-        command_catalog,
+        options.command_catalog,
         req,
-        allow,
-        allow_decision,
-        cancel,
+        options.allow,
+        options.allow_decision,
+        options.cancel,
         policy,
     );
 

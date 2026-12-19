@@ -73,18 +73,21 @@ fn cli_arg_parsing_and_generic_socket_discovery() {
 
     // Incompatible protocol server must be skipped by discovery.
     let bad_proto_sock = dir.join("nsh-agent-m3-9998.sock");
-    let bad_proto_srv = IpcServer::bind_with_dispatcher(&bad_proto_sock, |req| {
-        nsh_ui_agent::ipc::IpcResponse::ok(
-            req.id.clone(),
-            json!({
-                "protocol": "nsh-agent/9.9",
-                "runtime": "rust",
-                "pid": 9998,
-                "app": "m3",
-                "capabilities": []
-            }),
-        )
-    })
+    let bad_proto_srv = IpcServer::bind_with(
+        &bad_proto_sock,
+        nsh_ui_agent::ipc::IpcServerOptions::dispatched(|req| {
+            nsh_ui_agent::ipc::IpcResponse::ok(
+                req.id.clone(),
+                json!({
+                    "protocol": "nsh-agent/9.9",
+                    "runtime": "rust",
+                    "pid": 9998,
+                    "app": "m3",
+                    "capabilities": []
+                }),
+            )
+        }),
+    )
     .unwrap();
 
     let discovered = list_live_sockets_in(&dir);
@@ -160,7 +163,11 @@ fn mcp_stdio_bridge_round_trip_confirm_and_auto_reconnect() {
     );
 
     let allow_policy: nsh_ui_agent::ipc::AllowPolicy = Arc::new(|_| true);
-    let server1 = IpcServer::bind_with_allow(&sock_path, registry.clone(), allow_policy).unwrap();
+    let server1 = IpcServer::bind_with(
+        &sock_path,
+        nsh_ui_agent::ipc::IpcServerOptions::direct(registry.clone()).with_allow(allow_policy),
+    )
+    .unwrap();
 
     let mut bridge = McpBridge::new(BridgeConfig::new(&sock_path));
 

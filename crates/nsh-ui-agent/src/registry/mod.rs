@@ -20,7 +20,7 @@ use crate::guard::{
 };
 use crate::presence::{AgentPresenceEvent, PresenceSink};
 use crate::types::{
-    AgentComponent, AgentItem, AgentScopeMeta, ChangeSource, ObserveOptions, ObservedChange, RefId,
+    AgentComponent, AgentItem, AgentScopeMeta, ChangeSource, ObserveOptions, ObservedChange,
 };
 use descriptors::PendingApprovalRecord;
 use off_page::{
@@ -757,12 +757,12 @@ impl AgentRegistry {
             } else {
                 let n = inner.next_ref_num;
                 inner.next_ref_num += 1;
-                RefId::from_seq(n).into_inner()
+                format!("c{n}")
             }
         } else {
             let n = inner.next_ref_num;
             inner.next_ref_num += 1;
-            RefId::from_seq(n).into_inner()
+            format!("c{n}")
         };
 
         let merged_actions = merge_descriptor_actions(

@@ -50,10 +50,10 @@ pub use registry::{
     RegistrationGuard, SettleGuard, current_change_source, with_source,
 };
 pub use types::{
-    ActionName, AgentComponent, AgentErrorCode, AgentItem, AgentQueryOptions, AgentQueryResult,
+    AgentComponent, AgentErrorCode, AgentItem, AgentQueryOptions, AgentQueryResult,
     AgentRevealBinding, AgentScopeMeta, AgentSnapshotOptions, AgentStep, AgentStepResult,
-    ChangeSource, DomainIdError, MAX_SNAPSHOT_COMPONENTS, MAX_SNAPSHOT_ITEMS, ObserveOptions,
-    ObservedChange, PROTOCOL_VERSION, REDACTED, RefId, SPEC_VERSION, SubscriptionId,
+    ChangeSource, MAX_SNAPSHOT_COMPONENTS, MAX_SNAPSHOT_ITEMS, ObserveOptions, ObservedChange,
+    PROTOCOL_VERSION, REDACTED, SPEC_VERSION,
 };
 pub use wire::{
     ActParams, ActResult, IpcError, IpcEvent, IpcId, IpcRequest, IpcResponse, ObserveResult,
