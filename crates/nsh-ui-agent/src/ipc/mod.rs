@@ -54,6 +54,9 @@ const MAX_BUFFERED_EVENT_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum queued outbound `observe` events per IPC session before dropping a stalled subscriber.
 pub const OBSERVE_CHANNEL_CAPACITY: usize = 64;
 
+/// Maximum concurrent `observe` subscriptions permitted on a single [`IpcSession`].
+pub const MAX_SUBSCRIPTIONS_PER_SESSION: usize = 32;
+
 /// Maximum concurrent client connections accepted by [`IpcServer`].
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 

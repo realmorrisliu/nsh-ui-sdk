@@ -1128,3 +1128,51 @@ fn channel_policy_strips_unreadable_step_state_and_preserves_absent_expect_on_na
         "named AllowAll should preserve absent-target visible=false expect: {expect_res}"
     );
 }
+
+#[test]
+fn ipc_unix_observe_enforces_per_session_subscription_cap() {
+    use nsh_ui_agent::ipc::MAX_SUBSCRIPTIONS_PER_SESSION;
+
+    let registry = AgentRegistry::new();
+    let sock = temp_socket_path("sub-cap");
+    let server = IpcServer::bind(&sock, registry).expect("bind sub-cap server");
+    let mut client = IpcClient::connect(&sock, Duration::from_secs(2)).expect("connect");
+
+    let mut first_sub = String::new();
+    for i in 0..MAX_SUBSCRIPTIONS_PER_SESSION {
+        let resp = client
+            .send(&IpcRequest::new(format!("obs-{i}"), "observe", json!({})))
+            .expect("observe request");
+        assert!(resp.ok, "subscription {i} should succeed: {resp:?}");
+        if i == 0 {
+            first_sub = resp.result.unwrap()["subscriptionId"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        }
+    }
+
+    let over = client
+        .send(&IpcRequest::new("obs-over", "observe", json!({})))
+        .expect("over-cap observe");
+    assert!(!over.ok);
+    assert_eq!(
+        over.error.as_ref().map(|e| e.code.as_str()),
+        Some("invalid-request")
+    );
+
+    let unsub = client
+        .send(&IpcRequest::new(
+            "unobs-0",
+            "unobserve",
+            json!({ "subscriptionId": first_sub }),
+        ))
+        .expect("unobserve");
+    assert!(unsub.ok);
+
+    let recovered = client
+        .send(&IpcRequest::new("obs-recovered", "observe", json!({})))
+        .expect("recovered observe");
+    assert!(recovered.ok);
+    server.shutdown();
+}

@@ -2,10 +2,11 @@
 
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -306,7 +307,6 @@ impl IpcServer {
                         format!("Unix socket is already active: {}", path.display()),
                     ));
                 }
-                fs::remove_file(&path)?;
             } else {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -315,11 +315,7 @@ impl IpcServer {
             }
         }
 
-        let listener = UnixListener::bind(&path)?;
-        if let Err(err) = fs::set_permissions(&path, Permissions::from_mode(0o600)) {
-            let _ = fs::remove_file(&path);
-            return Err(err);
-        }
+        let listener = bind_socket_0600(&path)?;
         let cleanup_guard = register_socket_cleanup(&path)?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -374,6 +370,45 @@ impl Drop for IpcServer {
     fn drop(&mut self) {
         self.stop_inner();
     }
+}
+
+static BIND_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Binds a Unix socket with `0o600` permissions before publishing it at `path` via
+/// atomic sibling rename whenever the sibling path fits within `SUN_LEN` (103 bytes),
+/// avoiding any window where `path` exists with default process `umask` permissions.
+fn bind_socket_0600(path: &Path) -> io::Result<UnixListener> {
+    let seq = BIND_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_candidate = path.parent().and_then(|parent| {
+        let name = path.file_name()?.to_string_lossy();
+        let candidate = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+        (candidate.as_os_str().as_bytes().len() < 103).then_some(candidate)
+    });
+
+    if let Some(tmp_path) = tmp_candidate {
+        let listener = UnixListener::bind(&tmp_path)?;
+        if let Err(err) = fs::set_permissions(&tmp_path, Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        return Ok(listener);
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_socket()
+    {
+        fs::remove_file(path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    if let Err(err) = fs::set_permissions(path, Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(listener)
 }
 
 struct ConnectionCounterGuard(Arc<AtomicUsize>);
