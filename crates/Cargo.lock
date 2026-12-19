@@ -1146,6 +1146,7 @@ dependencies = [
 name = "nsh-ui-agent"
 version = "0.16.0"
 dependencies = [
+ "libc",
  "proptest",
  "serde",
  "serde_json",

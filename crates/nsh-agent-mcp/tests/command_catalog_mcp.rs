@@ -636,11 +636,10 @@ fn ipc_unix_bridge_advertises_command_catalog_and_forwards_ui_and_domain_tools()
 
     let cmd_registry = SyntheticRegistry::with_command_count(12);
     let sock_path = temp_socket_path("combined");
-    let server = IpcServer::bind_with_command_catalog(
+    let server = IpcServer::bind_with(
         &sock_path,
-        ui_registry,
-        cmd_registry.clone(),
-        cmd_registry.clone(),
+        nsh_ui_agent::ipc::IpcServerOptions::direct(ui_registry)
+            .with_command_catalog(cmd_registry.clone(), cmd_registry.clone()),
     )
     .unwrap();
 

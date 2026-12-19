@@ -27,9 +27,8 @@ pub use discovery::{
     discover_sockets_in_until_checked,
 };
 pub use dispatch::{
-    CommandCatalogBackend, MAX_IPC_ACT_STEPS, dispatch_request, dispatch_request_with_catalog,
-    dispatch_request_with_catalog_and_options, dispatch_request_with_options,
-    dispatch_request_with_policy, fit_act_result_to_ipc_frame, fit_act_result_to_ipc_frame_for_id,
+    CommandCatalogBackend, DispatchOptions, MAX_IPC_ACT_STEPS, dispatch_request,
+    dispatch_request_with, fit_act_result_to_ipc_frame, fit_act_result_to_ipc_frame_for_id,
     validate_ipc_act_params,
 };
 pub use manifest::{
@@ -37,7 +36,8 @@ pub use manifest::{
     app_manifest_path, discover_app_manifest, discover_app_manifest_in, write_app_manifest,
 };
 pub use server::{
-    IpcServer, SocketCleanupGuard, register_process_exit_socket_cleanup, register_socket_cleanup,
+    IpcServer, IpcServerOptions, SocketCleanupGuard, register_process_exit_socket_cleanup,
+    register_socket_cleanup,
 };
 pub use session::IpcSession;
 
