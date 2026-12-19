@@ -2,8 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -288,14 +286,6 @@ fn matches_observe_options(change: &ObservedChange, opts: &ObserveOptions) -> bo
     true
 }
 
-static MONOTONIC_WALL_SECS: AtomicU64 = AtomicU64::new(0);
-
 pub(super) fn now_unix_secs() -> u64 {
-    let wall = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    MONOTONIC_WALL_SECS
-        .fetch_max(wall, Ordering::Relaxed)
-        .max(wall)
+    crate::guard::monotonic_unix_secs()
 }

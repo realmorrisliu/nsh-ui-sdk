@@ -214,11 +214,18 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     sha256(&opad)
 }
 
-fn current_unix_secs() -> u64 {
-    SystemTime::now()
+static MONOTONIC_WALL_SECS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns a monotonic wall-clock Unix timestamp in seconds that never moves backward
+/// on NTP clock steps, shared across confirmToken minting, verification, and approvals.
+pub(crate) fn monotonic_unix_secs() -> u64 {
+    let wall = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs()
+        .as_secs();
+    MONOTONIC_WALL_SECS
+        .fetch_max(wall, Ordering::Relaxed)
+        .max(wall)
 }
 
 fn fill_csprng(out: &mut [u8]) -> Result<(), &'static str> {
@@ -326,7 +333,7 @@ pub(crate) fn try_mint_confirm_token_with_key(
     let nonce = try_next_confirm_nonce_hex()?;
     Ok(mint_confirm_token_with_nonce(
         request,
-        current_unix_secs(),
+        monotonic_unix_secs(),
         ttl,
         key,
         &nonce,
@@ -338,7 +345,7 @@ pub(crate) fn verify_confirm_token_claims_with_key(
     request: &AgentActionRequest,
     key: &[u8],
 ) -> Result<VerifiedConfirmToken, ConfirmTokenError> {
-    verify_confirm_token_at_claims(token, request, current_unix_secs(), key)
+    verify_confirm_token_at_claims(token, request, monotonic_unix_secs(), key)
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -374,18 +381,71 @@ fn decode_hex_fixed<const N: usize>(hex: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
+fn write_canonical_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            out.push('{');
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                if let Ok(key_json) = serde_json::to_string(k) {
+                    out.push_str(&key_json);
+                }
+                out.push(':');
+                write_canonical_json(v, out);
+            }
+            out.push('}');
+        }
+        _ => {
+            if let Ok(s) = serde_json::to_string(value) {
+                out.push_str(&s);
+            }
+        }
+    }
+}
+
+fn canonical_json_args(args: &[Value]) -> String {
+    let mut out = String::from("[");
+    for (idx, item) in args.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        write_canonical_json(item, &mut out);
+    }
+    out.push(']');
+    out
+}
+
 fn canonical_confirm_payload(
     expiry_secs: u64,
     nonce_hex: &str,
     request: &AgentActionRequest,
 ) -> Vec<u8> {
-    let args_json = serde_json::to_string(&request.args).unwrap_or_else(|_| "[]".to_string());
+    let args_json = canonical_json_args(&request.args);
     let prompt = request.confirm.as_deref().unwrap_or("");
-    format!(
-        "ct2|{expiry_secs}|{nonce_hex}|{}|{}|{}|{}",
-        request.r#ref, request.action, args_json, prompt
-    )
-    .into_bytes()
+    serde_json::to_vec(&(
+        "ct2",
+        expiry_secs,
+        nonce_hex,
+        &request.r#ref,
+        &request.action,
+        &args_json,
+        prompt,
+    ))
+    .unwrap_or_default()
 }
 
 fn try_process_confirm_key() -> Result<&'static [u8; 32], &'static str> {
@@ -413,7 +473,7 @@ pub fn try_mint_confirm_token(
     let nonce = try_next_confirm_nonce_hex()?;
     Ok(mint_confirm_token_with_nonce(
         request,
-        current_unix_secs(),
+        monotonic_unix_secs(),
         ttl,
         key,
         &nonce,
@@ -489,7 +549,7 @@ pub fn verify_confirm_token_claims(
     request: &AgentActionRequest,
 ) -> Result<VerifiedConfirmToken, ConfirmTokenError> {
     let key = try_process_confirm_key().map_err(|_| ConfirmTokenError::Mismatch)?;
-    verify_confirm_token_at_claims(token, request, current_unix_secs(), key)
+    verify_confirm_token_at_claims(token, request, monotonic_unix_secs(), key)
 }
 
 /// Verifies a `ct2` confirmation token against an explicit timestamp and HMAC key.
@@ -859,5 +919,52 @@ mod tests {
             ),
             Err(ConfirmTokenError::Malformed)
         );
+    }
+
+    #[test]
+    fn ct2_token_prevents_pipe_delimiter_collision() {
+        let key = b"test-hmac-key-32-bytes-012345678";
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let req_a = AgentActionRequest {
+            r#ref: "btn|delete".to_string(),
+            component: "button".to_string(),
+            label: None,
+            section: None,
+            action: "run".to_string(),
+            args: vec![],
+            confirm: None,
+        };
+        let req_b = AgentActionRequest {
+            r#ref: "btn".to_string(),
+            component: "button".to_string(),
+            label: None,
+            section: None,
+            action: "delete|run".to_string(),
+            args: vec![],
+            confirm: None,
+        };
+        let tok_a =
+            mint_confirm_token_with_nonce(&req_a, 1_000, Duration::from_secs(60), key, nonce);
+        let tok_b =
+            mint_confirm_token_with_nonce(&req_b, 1_000, Duration::from_secs(60), key, nonce);
+        assert_ne!(tok_a, tok_b);
+        assert_eq!(
+            verify_confirm_token_at_claims(&tok_a, &req_b, 1_000, key),
+            Err(ConfirmTokenError::Mismatch)
+        );
+    }
+
+    #[test]
+    fn canonical_json_args_sorts_nested_object_keys() {
+        let a: Value = serde_json::from_str(r#"{"z":1,"a":{"d":4,"b":2}}"#).unwrap();
+        let b: Value = serde_json::from_str(r#"{"a":{"b":2,"d":4},"z":1}"#).unwrap();
+        assert_eq!(canonical_json_args(&[a]), canonical_json_args(&[b]));
+    }
+
+    #[test]
+    fn monotonic_clock_never_steps_backward() {
+        let t1 = monotonic_unix_secs();
+        let t2 = monotonic_unix_secs();
+        assert!(t2 >= t1);
     }
 }
