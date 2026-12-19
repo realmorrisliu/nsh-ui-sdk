@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 
 use super::dispatch::{CommandCatalogBackend, dispatch_request_with_catalog_and_options};
 use super::server::{LineRead, ServerBackend, read_bounded_line_into, write_json_line};
-use super::{AllowPolicy, ChannelPolicy, MAX_LINE_BYTES, OBSERVE_CHANNEL_CAPACITY};
+use super::{
+    AllowPolicy, ChannelPolicy, MAX_LINE_BYTES, MAX_SUBSCRIPTIONS_PER_SESSION,
+    OBSERVE_CHANNEL_CAPACITY,
+};
 use crate::catalog::{CommandCatalog, CommandExecutor};
 use crate::guard::AgentActionRequest;
 use crate::registry::{AgentRegistry, ObserveGuard};
@@ -345,53 +348,65 @@ impl<W: Write + Send + 'static> IpcSession<W> {
                 ObserveBackend::Direct(registry, policy)
                 | ObserveBackend::DispatchedWithRegistry(registry, policy),
             ) => match serde_json::from_value::<ObserveOptions>(req.params.clone()) {
-                Ok(opts) => match self.ensure_event_tx() {
-                    Ok(tx) => {
-                        let sub_id =
-                            crate::types::SubscriptionId::from_seq(self.next_sub_num).into_inner();
-                        self.next_sub_num += 1;
-                        let event_sub_id = sub_id.clone();
-                        let state = Arc::new(Mutex::new(SubscriptionState {
-                            active: true,
-                            overflowed: false,
-                        }));
-                        let state_cb = Arc::clone(&state);
-                        let broken_cb = Arc::clone(&self.writer_broken);
-                        let dead_subs_cb = Arc::clone(&self.dead_subs);
-                        let guard = registry.observe(
-                            move |change| {
-                                if !policy.allows_read(&change.id) {
-                                    return;
-                                }
-                                let mut st = state_cb.lock().unwrap_or_else(|e| e.into_inner());
-                                if !st.active || broken_cb.load(Ordering::SeqCst) {
-                                    return;
-                                }
-                                let frame = IpcEvent::change(&event_sub_id, change.clone());
-                                match tx.try_send(EventWriterItem::Event(Box::new(frame))) {
-                                    Ok(()) => {}
-                                    Err(TrySendError::Full(_))
-                                    | Err(TrySendError::Disconnected(_)) => {
-                                        st.active = false;
-                                        st.overflowed = true;
-                                        let mut dead =
-                                            dead_subs_cb.lock().unwrap_or_else(|e| e.into_inner());
-                                        dead.push(event_sub_id.clone());
-                                    }
-                                }
-                            },
-                            opts,
+                Ok(opts) => {
+                    if self.subscriptions.len() >= MAX_SUBSCRIPTIONS_PER_SESSION {
+                        return IpcResponse::err(
+                            req.id.clone(),
+                            "invalid-request",
+                            format!(
+                                "Maximum observe subscriptions per connection ({MAX_SUBSCRIPTIONS_PER_SESSION}) reached"
+                            ),
                         );
-                        self.subscriptions
-                            .insert(sub_id.clone(), SubscriptionEntry { guard, state });
-                        IpcResponse::ok(req.id.clone(), json!({ "subscriptionId": sub_id }))
                     }
-                    Err(err) => IpcResponse::err(
-                        req.id.clone(),
-                        "internal-error",
-                        format!("Failed to start observe writer: {err}"),
-                    ),
-                },
+                    match self.ensure_event_tx() {
+                        Ok(tx) => {
+                            let sub_id = crate::types::SubscriptionId::from_seq(self.next_sub_num)
+                                .into_inner();
+                            self.next_sub_num += 1;
+                            let event_sub_id = sub_id.clone();
+                            let state = Arc::new(Mutex::new(SubscriptionState {
+                                active: true,
+                                overflowed: false,
+                            }));
+                            let state_cb = Arc::clone(&state);
+                            let broken_cb = Arc::clone(&self.writer_broken);
+                            let dead_subs_cb = Arc::clone(&self.dead_subs);
+                            let guard = registry.observe(
+                                move |change| {
+                                    if !policy.allows_read(&change.id) {
+                                        return;
+                                    }
+                                    let mut st = state_cb.lock().unwrap_or_else(|e| e.into_inner());
+                                    if !st.active || broken_cb.load(Ordering::SeqCst) {
+                                        return;
+                                    }
+                                    let frame = IpcEvent::change(&event_sub_id, change.clone());
+                                    match tx.try_send(EventWriterItem::Event(Box::new(frame))) {
+                                        Ok(()) => {}
+                                        Err(TrySendError::Full(_))
+                                        | Err(TrySendError::Disconnected(_)) => {
+                                            st.active = false;
+                                            st.overflowed = true;
+                                            let mut dead = dead_subs_cb
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            dead.push(event_sub_id.clone());
+                                        }
+                                    }
+                                },
+                                opts,
+                            );
+                            self.subscriptions
+                                .insert(sub_id.clone(), SubscriptionEntry { guard, state });
+                            IpcResponse::ok(req.id.clone(), json!({ "subscriptionId": sub_id }))
+                        }
+                        Err(err) => IpcResponse::err(
+                            req.id.clone(),
+                            "internal-error",
+                            format!("Failed to start observe writer: {err}"),
+                        ),
+                    }
+                }
                 Err(err) => IpcResponse::err(
                     req.id.clone(),
                     "invalid-request",

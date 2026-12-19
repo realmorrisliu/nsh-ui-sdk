@@ -24,6 +24,10 @@ use nsh_ui_agent::{AgentActionRequest, AgentRegistry, AllowDecision};
 /// Default timeout for waiting on the NSH engine thread to handle a single IPC request.
 pub const DEFAULT_DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Maximum queued pending requests buffered inside [`AgentIpcQueue`] before rejecting new
+/// arrivals with `"overloaded"`.
+pub const MAX_PENDING_IPC_REQUESTS: usize = 128;
+
 /// Environment variable that opts into out-of-process Unix socket IPC exposure
 /// (`"1"`, `"true"`, `"yes"`, or `"on"`, case-insensitive).
 pub const ENV_IPC_ENABLE: &str = "NSH_AGENT_IPC";
@@ -251,6 +255,20 @@ impl AgentIpcQueue {
             let mut state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
             if state.closed {
                 return IpcResponse::err(req_id, "closed", "Agent IPC dispatcher closed");
+            }
+            while state
+                .pending
+                .front()
+                .is_some_and(PendingIpcRequest::is_cancelled)
+            {
+                state.pending.pop_front();
+            }
+            if state.pending.len() >= MAX_PENDING_IPC_REQUESTS {
+                return IpcResponse::err(
+                    req_id,
+                    "overloaded",
+                    format!("Agent IPC queue is full (limit {MAX_PENDING_IPC_REQUESTS})"),
+                );
             }
             state.pending.push_back(PendingIpcRequest {
                 request,
@@ -591,7 +609,7 @@ pub fn spawn_co_use_ipc(
             &socket_path,
             Some(registry.wire_instance_id()),
         );
-        write_app_manifest(mpath, &manifest).ok()
+        Some(write_app_manifest(mpath, &manifest)?)
     } else {
         None
     };
@@ -778,5 +796,45 @@ mod tests {
         assert!(!is_co_use_ipc_enabled(Some("false")));
         assert!(!is_co_use_ipc_enabled(Some("OFF")));
         assert!(!is_co_use_ipc_enabled(Some(" no ")));
+    }
+
+    #[test]
+    fn ipc_queue_enforces_capacity_and_prunes_cancelled_front_entries() {
+        let queue = AgentIpcQueue::new();
+        {
+            let mut state = queue.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+            for i in 0..MAX_PENDING_IPC_REQUESTS {
+                let (tx, _rx) = mpsc::sync_channel(1);
+                state.pending.push_back(PendingIpcRequest {
+                    request: IpcRequest::new(format!("r{i}"), "ping", serde_json::json!({})),
+                    reply: tx,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                });
+            }
+        }
+        let resp = queue.dispatch_blocking(
+            IpcRequest::new("overflow", "ping", serde_json::json!({})),
+            Duration::from_millis(50),
+        );
+        assert!(!resp.ok);
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code.as_str()),
+            Some("overloaded")
+        );
+
+        // Mark front item cancelled; next dispatch prunes it and enqueues (then times out cleanly).
+        {
+            let state = queue.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending.front().unwrap().cancel();
+        }
+        let resp2 = queue.dispatch_blocking(
+            IpcRequest::new("after-prune", "ping", serde_json::json!({})),
+            Duration::from_millis(5),
+        );
+        assert!(!resp2.ok);
+        assert_eq!(
+            resp2.error.as_ref().map(|e| e.code.as_str()),
+            Some("timeout")
+        );
     }
 }
