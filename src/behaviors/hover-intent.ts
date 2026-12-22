@@ -385,8 +385,7 @@ export function createCascadeMenuIntent<K = string>(
         openDeadlineMs = null;
         if (pendingKey !== hoveredKey || dwellDeadlineMs === null) {
           pendingKey = hoveredKey;
-          dwellDeadlineMs =
-            pendingKey !== null ? nowMs + dwellCeilingMs : null;
+          dwellDeadlineMs = nowMs + dwellCeilingMs;
         }
         return { type: "none" };
       }
@@ -449,6 +448,10 @@ export function createCascadeMenuIntent<K = string>(
           pendingKey = null;
           activeKey = next;
           return { type: "open-submenu", key: next };
+        }
+        if (activeKey !== null) {
+          activeKey = null;
+          return { type: "close-submenu" };
         }
       }
       if (openDeadlineMs !== null && nowMs >= openDeadlineMs) {

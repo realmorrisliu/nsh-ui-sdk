@@ -730,14 +730,12 @@ impl<K: Clone + PartialEq> CascadeMenuIntent<K> {
         {
             self.in_safe_zone = true;
             self.open_deadline_ms = None;
-            // Start (or preserve) dwell ceiling for the hovered row so stopping
-            // inside the triangle switches after `dwell_ceiling_ms` (1200ms).
+            // Start (or preserve) dwell ceiling for the hovered row (including
+            // non-submenu rows / separators where `hovered_key` is `None`) so
+            // stopping inside the triangle switches or closes after `dwell_ceiling_ms`.
             if self.pending_key != hovered_key || self.dwell_deadline_ms.is_none() {
                 self.pending_key = hovered_key;
-                self.dwell_deadline_ms = self
-                    .pending_key
-                    .as_ref()
-                    .map(|_| now_ms.saturating_add(self.config.dwell_ceiling_ms));
+                self.dwell_deadline_ms = Some(now_ms.saturating_add(self.config.dwell_ceiling_ms));
             }
             return CascadeHoverAction::None;
         }
@@ -822,6 +820,9 @@ impl<K: Clone + PartialEq> CascadeMenuIntent<K> {
             if let Some(next_key) = self.pending_key.take() {
                 self.active_key = Some(next_key.clone());
                 return CascadeHoverAction::OpenSubmenu(next_key);
+            }
+            if self.active_key.take().is_some() {
+                return CascadeHoverAction::CloseSubmenu;
             }
         }
 
@@ -1061,5 +1062,25 @@ mod tests {
         assert_eq!(menu.next_deadline_ms(), Some(1_420));
         assert_eq!(menu.tick(1_420), CascadeHoverAction::OpenSubmenu("design"));
         assert_eq!(menu.active_key(), Some(&"design"));
+    }
+
+    #[test]
+    fn dwelling_on_non_submenu_row_inside_safe_triangle_closes_after_ceiling() {
+        let mut menu = CascadeMenuIntent::default();
+        let sub = SubmenuBounds::new(200.0, 100.0, 160.0, 200.0, SubmenuSide::Right);
+
+        menu.open_immediate("dev");
+        menu.on_parent_pointer_move(Some("dev"), Point2D::new(100.0, 120.0), Some(sub), 1_000);
+
+        // Move diagonally onto a separator / non-submenu row (`None`) inside the safe triangle.
+        assert_eq!(
+            menu.on_parent_pointer_move(None, Point2D::new(140.0, 180.0), Some(sub), 1_100),
+            CascadeHoverAction::None
+        );
+        assert!(menu.is_in_safe_zone());
+        assert_eq!(menu.next_deadline_ms(), Some(2_300));
+        assert_eq!(menu.tick(2_299), CascadeHoverAction::None);
+        assert_eq!(menu.tick(2_300), CascadeHoverAction::CloseSubmenu);
+        assert_eq!(menu.active_key(), None);
     }
 }
