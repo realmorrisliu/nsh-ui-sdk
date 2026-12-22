@@ -1,7 +1,9 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nsh_core::prelude::signal;
-use nsh_ui_behaviors::{DEFAULT_MAX_TOASTS, ToastEnqueueOutcome, ToastItem, ToastQueue};
+use nsh_ui_behaviors::{
+    DEFAULT_MAX_TOASTS, ToastEnqueueOutcome, ToastItem, ToastQueue, ToastSeverity,
+};
 
 use super::*;
 
@@ -119,6 +121,70 @@ impl ToastParts {
     /// Enqueues a toast using the current wall-clock timestamp.
     pub fn push_now(&self, item: ToastItem) -> ToastEnqueueOutcome {
         self.push(item, now_epoch_ms())
+    }
+
+    /// Updates an active progress toast in place without creating a duplicate.
+    pub fn update_progress(&self, id: u64, percent: u8, message: Option<String>) -> bool {
+        let found = self
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update_progress(id, percent, message);
+        if found {
+            self.sync_signal();
+        }
+        found
+    }
+
+    /// Transitions an active progress toast in place into its final result at `now_ms`.
+    pub fn resolve_in_place(
+        &self,
+        id: u64,
+        title: impl Into<String>,
+        message: Option<String>,
+        severity: ToastSeverity,
+        now_ms: u64,
+    ) -> bool {
+        let found = self
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve_in_place(id, title, message, severity, now_ms);
+        if found {
+            self.sync_signal();
+        }
+        found
+    }
+
+    /// Transitions an active progress toast in place using the current wall-clock timestamp.
+    pub fn resolve_in_place_now(
+        &self,
+        id: u64,
+        title: impl Into<String>,
+        message: Option<String>,
+        severity: ToastSeverity,
+    ) -> bool {
+        self.resolve_in_place(id, title, message, severity, now_epoch_ms())
+    }
+
+    /// Transitions an active progress toast matched by `dedupe_key` into its final result.
+    pub fn resolve_by_dedupe_key_in_place(
+        &self,
+        key: &str,
+        title: impl Into<String>,
+        message: Option<String>,
+        severity: ToastSeverity,
+        now_ms: u64,
+    ) -> bool {
+        let found = self
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve_by_dedupe_key_in_place(key, title, message, severity, now_ms);
+        if found {
+            self.sync_signal();
+        }
+        found
     }
 
     pub fn acknowledge(&self, id: u64) -> bool {

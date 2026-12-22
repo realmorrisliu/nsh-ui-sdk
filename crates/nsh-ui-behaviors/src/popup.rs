@@ -520,6 +520,10 @@ impl PopupState {
     }
 }
 
+#[path = "popup_positioning.rs"]
+mod positioning;
+pub use positioning::*;
+
 #[cfg(test)]
 mod tests {
     use super::*;

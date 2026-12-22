@@ -9,7 +9,9 @@
 pub mod autocomplete;
 pub mod details;
 pub mod fuzzy;
+pub mod hover_intent;
 pub mod listbox;
+pub mod loading_gate;
 pub mod popup;
 pub mod reorder;
 pub mod scrub;
@@ -29,14 +31,32 @@ pub use details::{
     with_source,
 };
 pub use fuzzy::{FuzzyMatch, fuzzy_filter, fuzzy_score};
+pub use hover_intent::{
+    CascadeHoverAction, CascadeMenuConfig, CascadeMenuIntent, DEFAULT_CARD_WARMUP_DELAY_MS,
+    DEFAULT_CASCADE_CLOSE_DELAY_MS, DEFAULT_CASCADE_DWELL_CEILING_MS,
+    DEFAULT_CASCADE_OPEN_DELAY_MS, DEFAULT_COOLDOWN_MS, DEFAULT_GRACE_PERIOD_MS,
+    DEFAULT_PREVIEW_WARMUP_DELAY_MS, DEFAULT_WARMUP_DELAY_MS, HoverGroupAction, HoverGroupConfig,
+    HoverGroupIntent, HoverSizeTier, LARGE_PREVIEW_GRACE_PERIOD_MS, Point2D, SubmenuBounds,
+    SubmenuSide, point_in_safe_triangle, point_in_triangle,
+};
 pub use listbox::{ListboxConfig, ListboxEngine, ListboxFocusMode, ListboxItem, ListboxMove};
+pub use loading_gate::{
+    DEFAULT_LOADING_DELAY_MS, DEFAULT_LOADING_MIN_HOLD_MS, LoadingGate, LoadingGateConfig,
+    LoadingPhase,
+};
 pub use popup::{
-    DismissedLayer, LayerDismissReason, LayerStack, OpenChangeReason, PopupPresence, PopupState,
-    PopupTransition,
+    CursorSide, CursorTooltipConfig, CursorTooltipPosition, DEFAULT_ANCHOR_OFFSET,
+    DEFAULT_CURSOR_HYSTERESIS, DEFAULT_VIEWPORT_INSET, DismissedLayer, LayerDismissReason,
+    LayerStack, OpenChangeReason, PopupAlign, PopupPlacement, PopupPosition, PopupPositionInput,
+    PopupPresence, PopupRect, PopupSide, PopupSize, PopupState, PopupTransition, ViewportInsets,
+    compute_cursor_tooltip_position, compute_popup_position, is_anchor_occluded_by_fixed_bars,
 };
 pub use reorder::{
-    DragDeltaOptions, Reorder, ReorderAxis, ReorderCommit, ReorderDraft, ReorderReason, array_move,
-    compute_drag_delta, drop_index,
+    CARD_RIPPLE_BASE_DISPLACEMENT, DEFAULT_RIPPLE_BASE_DISPLACEMENT, DEFAULT_RIPPLE_DECAY,
+    DEFAULT_RIPPLE_STAGGER_MS, DragDeltaOptions, Reorder, ReorderAxis, ReorderCommit, ReorderDraft,
+    ReorderReason, RippleConfig, RippleOffset, array_move, compute_drag_delta,
+    compute_list_ripples, compute_neighbor_ripple, drop_index, ripple_delay_ms,
+    ripple_displacement,
 };
 pub use scrub::{ScrubCommit, ScrubConfig, ScrubController, ScrubState};
 pub use selection::{ExtendOptions, SelectionMode, SelectionModel};
@@ -48,7 +68,9 @@ pub use spatial::{
     SpatialCandidate, SpatialDirection, SpatialRect, nearest_in_direction, spatial_move,
 };
 pub use splitter::{SplitterBehavior, SplitterConfig, SplitterOrientation};
-pub use toast::{DEFAULT_MAX_TOASTS, ToastEnqueueOutcome, ToastItem, ToastQueue, ToastSeverity};
+pub use toast::{
+    DEFAULT_MAX_TOASTS, ToastEnqueueOutcome, ToastItem, ToastOrigin, ToastQueue, ToastSeverity,
+};
 pub use typeahead::{
     DEFAULT_TYPEAHEAD_TIMEOUT, Typeahead, TypeaheadItem, is_typeahead_char, is_typeahead_key,
 };

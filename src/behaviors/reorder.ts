@@ -86,6 +86,116 @@ export function dropIndex(
   return target;
 }
 
+export const DEFAULT_RIPPLE_BASE_DISPLACEMENT = 10;
+export const CARD_RIPPLE_BASE_DISPLACEMENT = 8;
+export const DEFAULT_RIPPLE_DECAY = 0.7;
+export const DEFAULT_RIPPLE_STAGGER_MS = 24;
+
+export interface RippleConfig {
+  baseDisplacement?: number;
+  decay?: number;
+  staggerMs?: number;
+  maxDistance?: number;
+}
+
+export interface RippleOffset {
+  displacement: number;
+  delayMs: number;
+  layer: number;
+}
+
+/**
+ * Computes unsigned neighbor ripple displacement `base * decay^layer` (Kubai 005).
+ */
+export function rippleDisplacement(
+  layer: number,
+  baseDisplacement = DEFAULT_RIPPLE_BASE_DISPLACEMENT,
+  decay = DEFAULT_RIPPLE_DECAY
+): number {
+  if (!Number.isFinite(baseDisplacement) || baseDisplacement <= 0 || layer < 0) {
+    return 0;
+  }
+  const safeDecay = Number.isFinite(decay)
+    ? Math.max(0, Math.min(1, decay))
+    : DEFAULT_RIPPLE_DECAY;
+  return baseDisplacement * Math.pow(safeDecay, Math.floor(layer));
+}
+
+/**
+ * Computes neighbor ripple stagger delay `staggerMs * layer` (Kubai 005).
+ */
+export function rippleDelayMs(
+  layer: number,
+  staggerMs = DEFAULT_RIPPLE_STAGGER_MS
+): number {
+  if (layer <= 0 || staggerMs <= 0) return 0;
+  return Math.floor(layer) * staggerMs;
+}
+
+/**
+ * Computes signed neighbor ripple displacement & stagger delay for `itemIndex`
+ * relative to an insertion gap at `insertionIndex` (Kubai 005).
+ */
+export function computeNeighborRipple(
+  itemIndex: number,
+  insertionIndex: number,
+  config: RippleConfig = {}
+): RippleOffset | null {
+  const sign = itemIndex < insertionIndex ? -1 : 1;
+  const layer =
+    itemIndex < insertionIndex
+      ? insertionIndex - 1 - itemIndex
+      : itemIndex - insertionIndex;
+  if (config.maxDistance !== undefined && layer > config.maxDistance) {
+    return null;
+  }
+  const magnitude = rippleDisplacement(
+    layer,
+    config.baseDisplacement ?? DEFAULT_RIPPLE_BASE_DISPLACEMENT,
+    config.decay ?? DEFAULT_RIPPLE_DECAY
+  );
+  return {
+    displacement: sign * magnitude,
+    delayMs: rippleDelayMs(layer, config.staggerMs ?? DEFAULT_RIPPLE_STAGGER_MS),
+    layer,
+  };
+}
+
+/**
+ * Computes ripple offsets for every item in a list of `itemCount` items.
+ */
+export function computeListRipples(
+  itemCount: number,
+  insertionIndex: number,
+  draggedIndex?: number,
+  config: RippleConfig = {}
+): RippleOffset[] {
+  if (itemCount <= 0) return [];
+  const gap = Math.max(0, Math.min(itemCount, insertionIndex));
+  if (
+    draggedIndex !== undefined &&
+    (gap === draggedIndex || gap === draggedIndex + 1)
+  ) {
+    return Array.from({ length: itemCount }, () => ({
+      displacement: 0,
+      delayMs: 0,
+      layer: 0,
+    }));
+  }
+  return Array.from({ length: itemCount }, (_, idx) => {
+    if (idx === draggedIndex) {
+      return { displacement: 0, delayMs: 0, layer: 0 };
+    }
+    return (
+      computeNeighborRipple(idx, gap, config) ?? {
+        displacement: 0,
+        delayMs: 0,
+        layer: 0,
+      }
+    );
+  });
+}
+
 export interface ReorderDraft {
   activeKey: string;
   fromIndex: number;

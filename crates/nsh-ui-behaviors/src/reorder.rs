@@ -10,6 +10,193 @@ use crate::details::ChangeSource;
 /// Default item extent along the reorder axis in points.
 pub const DEFAULT_ITEM_EXTENT: f64 = 44.0;
 
+/// Default base neighbor ripple displacement in points for small items/icons (Kubai 005: `10px`).
+pub const DEFAULT_RIPPLE_BASE_DISPLACEMENT: f64 = 10.0;
+
+/// Recommended base neighbor ripple displacement in points for larger cards (Kubai 005: `8px`).
+pub const CARD_RIPPLE_BASE_DISPLACEMENT: f64 = 8.0;
+
+/// Default exponential decay factor per neighbor layer (Kubai 005: `0.7^n`).
+pub const DEFAULT_RIPPLE_DECAY: f64 = 0.7;
+
+/// Default stagger delay increment per neighbor layer in milliseconds (Kubai 005: `24ms * n`).
+pub const DEFAULT_RIPPLE_STAGGER_MS: u64 = 24;
+
+/// Configuration for neighbor ripple displacement and stagger timing during drag
+/// reordering (Kubai 005).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RippleConfig {
+    /// Base displacement in points for the immediate neighbor (`layer = 0`).
+    pub base_displacement: f64,
+    /// Per-layer exponential decay ratio (`0.0..=1.0`, default `0.7`).
+    pub decay: f64,
+    /// Per-layer stagger delay in milliseconds (default `24ms`).
+    pub stagger_ms: u64,
+    /// Optional maximum neighbor layer distance affected (`None` = all items).
+    pub max_distance: Option<usize>,
+}
+
+impl Default for RippleConfig {
+    fn default() -> Self {
+        Self::for_icons()
+    }
+}
+
+impl RippleConfig {
+    /// Preset for compact items / icons (`10px * 0.7^n`, `24ms * n`).
+    pub const fn for_icons() -> Self {
+        Self {
+            base_displacement: DEFAULT_RIPPLE_BASE_DISPLACEMENT,
+            decay: DEFAULT_RIPPLE_DECAY,
+            stagger_ms: DEFAULT_RIPPLE_STAGGER_MS,
+            max_distance: None,
+        }
+    }
+
+    /// Preset for larger list rows / cards (`8px * 0.7^n`, `24ms * n`).
+    pub const fn for_cards() -> Self {
+        Self {
+            base_displacement: CARD_RIPPLE_BASE_DISPLACEMENT,
+            decay: DEFAULT_RIPPLE_DECAY,
+            stagger_ms: DEFAULT_RIPPLE_STAGGER_MS,
+            max_distance: None,
+        }
+    }
+
+    /// Overrides the base displacement in points.
+    pub const fn base_displacement(mut self, base_displacement: f64) -> Self {
+        self.base_displacement = base_displacement;
+        self
+    }
+
+    /// Overrides the decay factor per layer.
+    pub const fn decay(mut self, decay: f64) -> Self {
+        self.decay = decay;
+        self
+    }
+
+    /// Overrides the stagger delay increment in milliseconds.
+    pub const fn stagger_ms(mut self, stagger_ms: u64) -> Self {
+        self.stagger_ms = stagger_ms;
+        self
+    }
+
+    /// Sets an optional maximum neighbor layer cutoff.
+    pub const fn max_distance(mut self, max_distance: Option<usize>) -> Self {
+        self.max_distance = max_distance;
+        self
+    }
+}
+
+/// Computed ripple displacement and stagger delay for a single list neighbor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RippleOffset {
+    /// Signed displacement along the reorder axis in points (negative before the
+    /// insertion gap, positive after it, `0.0` if unaffected).
+    pub displacement: f64,
+    /// Animation start delay in milliseconds (`stagger_ms * layer`).
+    pub delay_ms: u64,
+    /// Zero-based distance layer from the insertion gap (`0` = immediate neighbor).
+    pub layer: usize,
+}
+
+impl RippleOffset {
+    /// Zero displacement and delay (unaffected or dragged item).
+    pub const ZERO: Self = Self {
+        displacement: 0.0,
+        delay_ms: 0,
+        layer: 0,
+    };
+}
+
+/// Computes unsigned neighbor ripple magnitude `base * decay^layer` (Kubai 005).
+///
+/// Non-finite or negative `base_displacement` yields `0.0`; `decay` is clamped
+/// to `0.0..=1.0`.
+pub fn ripple_displacement(layer: usize, base_displacement: f64, decay: f64) -> f64 {
+    if !base_displacement.is_finite() || base_displacement <= 0.0 {
+        return 0.0;
+    }
+    let decay = if decay.is_finite() {
+        decay.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_RIPPLE_DECAY
+    };
+    let exp = i32::try_from(layer).unwrap_or(i32::MAX);
+    base_displacement * decay.powi(exp)
+}
+
+/// Computes neighbor ripple stagger delay `stagger_ms * layer` in milliseconds (Kubai 005).
+pub const fn ripple_delay_ms(layer: usize, stagger_ms: u64) -> u64 {
+    stagger_ms.saturating_mul(layer as u64)
+}
+
+/// Computes the signed [`RippleOffset`] for `item_index` relative to an
+/// insertion gap at `insertion_index` (the gap between `insertion_index - 1`
+/// and `insertion_index`).
+///
+/// Items before the gap displace negatively; items at or after the gap displace
+/// positively. Returns `None` if `config.max_distance` excludes `layer`.
+pub fn compute_neighbor_ripple(
+    item_index: usize,
+    insertion_index: usize,
+    config: RippleConfig,
+) -> Option<RippleOffset> {
+    let (sign, layer) = if item_index < insertion_index {
+        (-1.0, insertion_index - 1 - item_index)
+    } else {
+        (1.0, item_index - insertion_index)
+    };
+    if let Some(max) = config.max_distance
+        && layer > max
+    {
+        return None;
+    }
+    let magnitude = ripple_displacement(layer, config.base_displacement, config.decay);
+    Some(RippleOffset {
+        displacement: sign * magnitude,
+        delay_ms: ripple_delay_ms(layer, config.stagger_ms),
+        layer,
+    })
+}
+
+/// Computes [`RippleOffset`] values for every item in a list of `item_count`
+/// items when inserting at `insertion_index`.
+///
+/// - The item at `dragged_index` always receives [`RippleOffset::ZERO`].
+/// - If `insertion_index` is adjacent to `dragged_index`'s own original slot
+///   (`insertion_index == dragged || insertion_index == dragged + 1`), all items
+///   receive [`RippleOffset::ZERO`] (Kubai 005: no insertion line / ripple at
+///   the dragged item's own original position).
+pub fn compute_list_ripples(
+    item_count: usize,
+    insertion_index: usize,
+    dragged_index: Option<usize>,
+    config: RippleConfig,
+) -> Vec<RippleOffset> {
+    if item_count == 0 {
+        return Vec::new();
+    }
+    let gap = insertion_index.min(item_count);
+    if let Some(dragged) = dragged_index
+        && (gap == dragged || gap == dragged.saturating_add(1))
+    {
+        return vec![RippleOffset::ZERO; item_count];
+    }
+
+    (0..item_count)
+        .map(|idx| {
+            if dragged_index == Some(idx) {
+                RippleOffset::ZERO
+            } else {
+                compute_neighbor_ripple(idx, gap, config).unwrap_or(RippleOffset::ZERO)
+            }
+        })
+        .collect()
+}
+
 /// Pure helper returning a new [`Vec`] with the item at `from` moved to `to`.
 ///
 /// If either index is out of bounds or `from == to`, returns a clone of `list`.
@@ -619,5 +806,49 @@ mod tests {
         assert_eq!(drop_index(15.0, &mids, 2), 0);
         assert_eq!(drop_index(75.0, &mids, 2), 1);
         assert_eq!(drop_index(85.0, &mids, 2), 2);
+    }
+
+    #[test]
+    fn neighbor_ripple_displacement_and_stagger_follow_kubai_005_formula() {
+        // Icons preset: 10 * 0.7^n, 24ms * n
+        assert!((ripple_displacement(0, 10.0, 0.7) - 10.0).abs() < 1e-9);
+        assert!((ripple_displacement(1, 10.0, 0.7) - 7.0).abs() < 1e-9);
+        assert!((ripple_displacement(2, 10.0, 0.7) - 4.9).abs() < 1e-9);
+        assert_eq!(ripple_delay_ms(0, 24), 0);
+        assert_eq!(ripple_delay_ms(1, 24), 24);
+        assert_eq!(ripple_delay_ms(3, 24), 72);
+
+        // Gap at index 2 pushes items 0..2 negatively and items 2..5 positively.
+        let cfg = RippleConfig::for_icons();
+        let left_near = compute_neighbor_ripple(1, 2, cfg).expect("left_near");
+        assert!((left_near.displacement - (-10.0)).abs() < 1e-9);
+        assert_eq!(left_near.delay_ms, 0);
+        assert_eq!(left_near.layer, 0);
+
+        let left_far = compute_neighbor_ripple(0, 2, cfg).expect("left_far");
+        assert!((left_far.displacement - (-7.0)).abs() < 1e-9);
+        assert_eq!(left_far.delay_ms, 24);
+        assert_eq!(left_far.layer, 1);
+
+        let right_near = compute_neighbor_ripple(2, 2, cfg).expect("right_near");
+        assert!((right_near.displacement - 10.0).abs() < 1e-9);
+        assert_eq!(right_near.delay_ms, 0);
+
+        let right_far = compute_neighbor_ripple(3, 2, cfg).expect("right_far");
+        assert!((right_far.displacement - 7.0).abs() < 1e-9);
+        assert_eq!(right_far.delay_ms, 24);
+
+        // Cards preset uses 8px base.
+        let card_near = compute_neighbor_ripple(2, 2, RippleConfig::for_cards()).expect("card");
+        assert!((card_near.displacement - 8.0).abs() < 1e-9);
+
+        // List helper suppresses ripple when inserting at dragged item's own slot.
+        let noop = compute_list_ripples(4, 1, Some(1), cfg);
+        assert!(noop.iter().all(|r| *r == RippleOffset::ZERO));
+
+        let active = compute_list_ripples(4, 3, Some(0), cfg);
+        assert_eq!(active[0], RippleOffset::ZERO);
+        assert!((active[2].displacement - (-10.0)).abs() < 1e-9);
+        assert!((active[3].displacement - 10.0).abs() < 1e-9);
     }
 }
