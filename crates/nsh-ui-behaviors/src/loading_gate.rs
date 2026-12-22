@@ -205,9 +205,8 @@ impl LoadingGate {
                 if let Some(started) = self.started_at_ms
                     && now_ms.saturating_sub(started) >= self.config.delay_ms
                 {
-                    let shown_at = started.saturating_add(self.config.delay_ms);
                     self.phase = LoadingPhase::Visible;
-                    self.shown_at_ms = Some(shown_at.min(now_ms));
+                    self.shown_at_ms = Some(now_ms);
                 }
             }
             LoadingPhase::Holding => {
@@ -312,6 +311,23 @@ mod tests {
         assert!(gate.is_loading());
         // Ends at 1_850ms (550ms since shown_at 1_300ms) -> hides immediately.
         assert!(!gate.end(1_850));
+        assert_eq!(gate.phase(), LoadingPhase::Idle);
+    }
+
+    #[test]
+    fn late_tick_starts_min_hold_from_actual_visibility_time() {
+        let mut gate = LoadingGate::default();
+        gate.begin(0);
+        // Host delivers tick late at 900ms -> indicator becomes visible at 900ms.
+        assert!(gate.tick(900));
+        assert_eq!(gate.phase(), LoadingPhase::Visible);
+
+        // Work ends 1ms later -> must hold full 500ms until 1400ms.
+        assert!(gate.end(901));
+        assert_eq!(gate.phase(), LoadingPhase::Holding);
+        assert_eq!(gate.next_deadline_ms(), Some(1_400));
+        assert!(gate.tick(1_399));
+        assert!(!gate.tick(1_400));
         assert_eq!(gate.phase(), LoadingPhase::Idle);
     }
 }

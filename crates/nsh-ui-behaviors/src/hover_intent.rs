@@ -732,7 +732,7 @@ impl<K: Clone + PartialEq> CascadeMenuIntent<K> {
             self.open_deadline_ms = None;
             // Start (or preserve) dwell ceiling for the hovered row so stopping
             // inside the triangle switches after `dwell_ceiling_ms` (1200ms).
-            if self.pending_key != hovered_key {
+            if self.pending_key != hovered_key || self.dwell_deadline_ms.is_none() {
                 self.pending_key = hovered_key;
                 self.dwell_deadline_ms = self
                     .pending_key
@@ -754,7 +754,7 @@ impl<K: Clone + PartialEq> CascadeMenuIntent<K> {
                     self.active_key = Some(key.clone());
                     CascadeHoverAction::OpenSubmenu(key)
                 } else {
-                    if self.pending_key.as_ref() != Some(&key) {
+                    if self.pending_key.as_ref() != Some(&key) || self.open_deadline_ms.is_none() {
                         self.pending_key = Some(key);
                         self.open_deadline_ms =
                             Some(now_ms.saturating_add(self.config.open_delay_ms));
@@ -1022,5 +1022,44 @@ mod tests {
         assert_eq!(menu.tick(3_459), CascadeHoverAction::None);
         assert_eq!(menu.tick(3_460), CascadeHoverAction::CloseSubmenu);
         assert_eq!(menu.active_key(), None);
+    }
+
+    #[test]
+    fn leaving_safe_triangle_on_same_row_rearms_open_timer() {
+        let mut menu = CascadeMenuIntent::default();
+        let sub = SubmenuBounds::new(200.0, 100.0, 160.0, 200.0, SubmenuSide::Right);
+
+        // Open "dev" at (100, 120).
+        menu.open_immediate("dev");
+        menu.on_parent_pointer_move(Some("dev"), Point2D::new(100.0, 120.0), Some(sub), 1_000);
+
+        // Move diagonally into "design" inside safe triangle -> dwell armed, open not armed.
+        assert_eq!(
+            menu.on_parent_pointer_move(
+                Some("design"),
+                Point2D::new(140.0, 180.0),
+                Some(sub),
+                1_100
+            ),
+            CascadeHoverAction::None
+        );
+        assert!(menu.is_in_safe_zone());
+        assert_eq!(menu.next_deadline_ms(), Some(2_300));
+
+        // Move vertically down within the same row "design" -> leaves safe triangle,
+        // must re-arm the 220ms open timer even though pending_key is still "design".
+        assert_eq!(
+            menu.on_parent_pointer_move(
+                Some("design"),
+                Point2D::new(140.0, 195.0),
+                Some(sub),
+                1_200
+            ),
+            CascadeHoverAction::None
+        );
+        assert!(!menu.is_in_safe_zone());
+        assert_eq!(menu.next_deadline_ms(), Some(1_420));
+        assert_eq!(menu.tick(1_420), CascadeHoverAction::OpenSubmenu("design"));
+        assert_eq!(menu.active_key(), Some(&"design"));
     }
 }

@@ -270,3 +270,204 @@ export function pointInSafeTriangle(
   };
   return pointInTriangle(cursor, prevCursor, top, bottom);
 }
+
+export interface CascadeMenuConfig {
+  openDelayMs?: number;
+  closeDelayMs?: number;
+  dwellCeilingMs?: number;
+}
+
+export type CascadeHoverAction<K = string> =
+  | { type: "none" }
+  | { type: "open-submenu"; key: K }
+  | { type: "close-submenu" };
+
+export interface CascadeMenuIntent<K = string> {
+  activeKey(): K | null;
+  pendingKey(): K | null;
+  isInSafeZone(): boolean;
+  nextDeadlineMs(): number | null;
+  openImmediate(key: K): CascadeHoverAction<K>;
+  closeImmediate(): CascadeHoverAction<K>;
+  onParentPointerMove(
+    hoveredKey: K | null,
+    cursor: Point2D,
+    openSubmenu: SubmenuBounds | null,
+    nowMs: number
+  ): CascadeHoverAction<K>;
+  onSubmenuEnter(): CascadeHoverAction<K>;
+  onPointerLeave(nowMs: number): CascadeHoverAction<K>;
+  tick(nowMs: number): CascadeHoverAction<K>;
+}
+
+/**
+ * Pure cascade-menu hover intent state machine combining diagonal safe-triangle
+ * protection with the three Kubai 002 delays (`220ms` open, `360ms` close,
+ * `1200ms` dwell ceiling), mirroring Rust `CascadeMenuIntent`.
+ */
+export function createCascadeMenuIntent<K = string>(
+  config: CascadeMenuConfig = {}
+): CascadeMenuIntent<K> {
+  const openDelayMs = Math.max(
+    0,
+    config.openDelayMs ?? DEFAULT_CASCADE_OPEN_DELAY_MS
+  );
+  const closeDelayMs = Math.max(
+    0,
+    config.closeDelayMs ?? DEFAULT_CASCADE_CLOSE_DELAY_MS
+  );
+  const dwellCeilingMs = Math.max(
+    0,
+    config.dwellCeilingMs ?? DEFAULT_CASCADE_DWELL_CEILING_MS
+  );
+
+  let activeKey: K | null = null;
+  let pendingKey: K | null = null;
+  let lastCursor: Point2D | null = null;
+  let inSafeZone = false;
+  let openDeadlineMs: number | null = null;
+  let closeDeadlineMs: number | null = null;
+  let dwellDeadlineMs: number | null = null;
+
+  return {
+    activeKey: () => activeKey,
+    pendingKey: () => pendingKey,
+    isInSafeZone: () => inSafeZone,
+    nextDeadlineMs() {
+      const candidates = [
+        openDeadlineMs,
+        closeDeadlineMs,
+        dwellDeadlineMs,
+      ].filter((v): v is number => v !== null);
+      return candidates.length > 0 ? Math.min(...candidates) : null;
+    },
+    openImmediate(key) {
+      pendingKey = null;
+      inSafeZone = false;
+      openDeadlineMs = null;
+      closeDeadlineMs = null;
+      dwellDeadlineMs = null;
+      if (activeKey === key) return { type: "none" };
+      activeKey = key;
+      return { type: "open-submenu", key };
+    },
+    closeImmediate() {
+      const hadActive = activeKey !== null;
+      activeKey = null;
+      pendingKey = null;
+      lastCursor = null;
+      inSafeZone = false;
+      openDeadlineMs = null;
+      closeDeadlineMs = null;
+      dwellDeadlineMs = null;
+      return hadActive ? { type: "close-submenu" } : { type: "none" };
+    },
+    onParentPointerMove(hoveredKey, cursor, openSubmenu, nowMs) {
+      closeDeadlineMs = null;
+      const prev = lastCursor;
+      lastCursor = cursor;
+
+      if (hoveredKey !== null && hoveredKey === activeKey) {
+        pendingKey = null;
+        inSafeZone = false;
+        openDeadlineMs = null;
+        dwellDeadlineMs = null;
+        return { type: "none" };
+      }
+
+      if (
+        activeKey !== null &&
+        prev !== null &&
+        openSubmenu !== null &&
+        pointInSafeTriangle(cursor, prev, openSubmenu)
+      ) {
+        inSafeZone = true;
+        openDeadlineMs = null;
+        if (pendingKey !== hoveredKey || dwellDeadlineMs === null) {
+          pendingKey = hoveredKey;
+          dwellDeadlineMs =
+            pendingKey !== null ? nowMs + dwellCeilingMs : null;
+        }
+        return { type: "none" };
+      }
+
+      inSafeZone = false;
+      dwellDeadlineMs = null;
+
+      if (hoveredKey !== null) {
+        if (openDelayMs === 0) {
+          pendingKey = null;
+          openDeadlineMs = null;
+          activeKey = hoveredKey;
+          return { type: "open-submenu", key: hoveredKey };
+        }
+        if (pendingKey !== hoveredKey || openDeadlineMs === null) {
+          pendingKey = hoveredKey;
+          openDeadlineMs = nowMs + openDelayMs;
+        }
+        return { type: "none" };
+      }
+
+      pendingKey = null;
+      openDeadlineMs = null;
+      if (activeKey !== null) {
+        if (closeDelayMs === 0) {
+          activeKey = null;
+          return { type: "close-submenu" };
+        }
+        closeDeadlineMs = nowMs + closeDelayMs;
+      }
+      return { type: "none" };
+    },
+    onSubmenuEnter() {
+      inSafeZone = false;
+      pendingKey = null;
+      openDeadlineMs = null;
+      closeDeadlineMs = null;
+      dwellDeadlineMs = null;
+      return { type: "none" };
+    },
+    onPointerLeave(nowMs) {
+      inSafeZone = false;
+      pendingKey = null;
+      openDeadlineMs = null;
+      dwellDeadlineMs = null;
+      if (activeKey === null) return { type: "none" };
+      if (closeDelayMs === 0) {
+        activeKey = null;
+        return { type: "close-submenu" };
+      }
+      closeDeadlineMs = nowMs + closeDelayMs;
+      return { type: "none" };
+    },
+    tick(nowMs) {
+      if (dwellDeadlineMs !== null && nowMs >= dwellDeadlineMs) {
+        dwellDeadlineMs = null;
+        inSafeZone = false;
+        if (pendingKey !== null) {
+          const next = pendingKey;
+          pendingKey = null;
+          activeKey = next;
+          return { type: "open-submenu", key: next };
+        }
+      }
+      if (openDeadlineMs !== null && nowMs >= openDeadlineMs) {
+        openDeadlineMs = null;
+        if (pendingKey !== null) {
+          const next = pendingKey;
+          pendingKey = null;
+          activeKey = next;
+          return { type: "open-submenu", key: next };
+        }
+      }
+      if (closeDeadlineMs !== null && nowMs >= closeDeadlineMs) {
+        closeDeadlineMs = null;
+        if (activeKey !== null) {
+          activeKey = null;
+          return { type: "close-submenu" };
+        }
+      }
+      return { type: "none" };
+    },
+  };
+}

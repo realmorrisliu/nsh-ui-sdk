@@ -73,7 +73,7 @@ export function createLoadingGate(config: LoadingGateConfig = {}): LoadingGate {
     tick(nowMs) {
       if (phase === "pending" && startedAtMs !== null && nowMs - startedAtMs >= delayMs) {
         phase = "visible";
-        shownAtMs = Math.min(startedAtMs + delayMs, nowMs);
+        shownAtMs = nowMs;
       } else if (phase === "holding" && shownAtMs !== null && nowMs - shownAtMs >= minHoldMs) {
         phase = "idle";
         startedAtMs = null;

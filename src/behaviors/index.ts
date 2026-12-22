@@ -98,6 +98,7 @@ export {
   type RippleOffset,
 } from "./reorder";
 export {
+  createCascadeMenuIntent,
   createHoverGroupIntent,
   DEFAULT_CARD_WARMUP_DELAY_MS,
   DEFAULT_CASCADE_CLOSE_DELAY_MS,
@@ -110,6 +111,9 @@ export {
   LARGE_PREVIEW_GRACE_PERIOD_MS,
   pointInSafeTriangle,
   pointInTriangle,
+  type CascadeHoverAction,
+  type CascadeMenuConfig,
+  type CascadeMenuIntent,
   type HoverGroupAction,
   type HoverGroupConfig,
   type HoverGroupIntent,
