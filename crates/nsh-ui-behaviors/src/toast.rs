@@ -55,6 +55,57 @@ impl fmt::Display for ToastSeverity {
     }
 }
 
+/// Trigger source distinguishing ephemeral user-action toasts from persistent
+/// system/collaborator notifications (Kubai 016).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+pub enum ToastOrigin {
+    /// Triggered directly by the user's current action (auto-dismisses by severity).
+    #[default]
+    UserAction,
+    /// Initiated asynchronously by the system or another user (persists until dismissed).
+    SystemNotification,
+}
+
+impl ToastOrigin {
+    /// Returns the canonical kebab-case wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UserAction => "user-action",
+            Self::SystemNotification => "system-notification",
+        }
+    }
+
+    /// Returns the default auto-dismiss duration for this origin and `severity`.
+    ///
+    /// [`ToastOrigin::SystemNotification`] always defaults to `None` (persistent)
+    /// so important background notifications never vanish unread.
+    pub const fn default_duration_ms(self, severity: ToastSeverity) -> Option<u64> {
+        match self {
+            Self::UserAction => severity.default_duration_ms(),
+            Self::SystemNotification => None,
+        }
+    }
+
+    /// Returns `true` when this origin persists until explicitly dismissed by default.
+    pub const fn is_persistent_by_default(self) -> bool {
+        matches!(self, Self::SystemNotification)
+    }
+}
+
+impl AsRef<str> for ToastOrigin {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for ToastOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Notification/toast entry managed by [`ToastQueue`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -70,6 +121,13 @@ pub struct ToastItem {
     pub message: Option<String>,
     /// Severity level (`info`, `success`, `warning`, `error`).
     pub severity: ToastSeverity,
+    /// Trigger origin (`user-action` vs `system-notification`, Kubai 016).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub origin: ToastOrigin,
+    /// Optional progress percentage (`0..=100`) for short async tasks that
+    /// transition in place to their final result (Kubai 016).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub progress_percent: Option<u8>,
     /// Optional auto-dismiss duration in milliseconds (`None` = sticky/manual).
     pub duration_ms: Option<u64>,
     /// Optional action button label (e.g. `"Undo"` or `"Retry"`).
@@ -83,16 +141,20 @@ pub struct ToastItem {
 }
 
 impl ToastItem {
-    /// Creates a new [`ToastItem`] with [`ToastSeverity::Info`] and its default duration.
+    /// Creates a new [`ToastItem`] with [`ToastSeverity::Info`], [`ToastOrigin::UserAction`],
+    /// and its default duration.
     pub fn new(title: impl Into<String>) -> Self {
         let severity = ToastSeverity::Info;
+        let origin = ToastOrigin::UserAction;
         Self {
             id: 0,
             dedupe_key: None,
             title: title.into(),
             message: None,
             severity,
-            duration_ms: severity.default_duration_ms(),
+            origin,
+            progress_percent: None,
+            duration_ms: origin.default_duration_ms(severity),
             action_label: None,
             count: 1,
             created_at_ms: 0,
@@ -106,11 +168,53 @@ impl ToastItem {
         self
     }
 
-    /// Sets the severity and updates `duration_ms` to that severity's default.
+    /// Sets the severity and updates `duration_ms` according to `(origin, severity)`
+    /// (preserving persistence for active progress toasts and system notifications).
     pub fn severity(mut self, severity: ToastSeverity) -> Self {
         self.severity = severity;
-        self.duration_ms = severity.default_duration_ms();
+        self.duration_ms = if self.progress_percent.is_some() {
+            None
+        } else {
+            self.origin.default_duration_ms(severity)
+        };
         self
+    }
+
+    /// Sets the trigger origin (`UserAction` vs `SystemNotification`) and updates
+    /// default persistence semantics accordingly.
+    pub fn origin(mut self, origin: ToastOrigin) -> Self {
+        self.origin = origin;
+        self.duration_ms = if self.progress_percent.is_some() {
+            None
+        } else {
+            origin.default_duration_ms(self.severity)
+        };
+        self
+    }
+
+    /// Shorthand for `.origin(ToastOrigin::SystemNotification)` (persistent until dismissed).
+    pub fn notification(self) -> Self {
+        self.origin(ToastOrigin::SystemNotification)
+    }
+
+    /// Marks this toast as an in-progress async task (`0..=100`, clamped) and
+    /// keeps it persistent (`duration_ms = None`) until resolved in place.
+    pub fn progress_percent(mut self, percent: Option<u8>) -> Self {
+        self.progress_percent = percent.map(|p| p.min(100));
+        if self.progress_percent.is_some() {
+            self.duration_ms = None;
+        }
+        self
+    }
+
+    /// Convenience helper accepting a normalized progress ratio in `0.0..=1.0`.
+    pub fn progress_ratio(self, ratio: f32) -> Self {
+        let clamped = if ratio.is_finite() {
+            ratio.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.progress_percent(Some((clamped * 100.0).round() as u8))
     }
 
     /// Sets a deduplication key.
@@ -220,6 +324,8 @@ impl ToastQueue {
             existing.title = item.title;
             existing.message = item.message;
             existing.severity = item.severity;
+            existing.origin = item.origin;
+            existing.progress_percent = item.progress_percent;
             existing.duration_ms = item.duration_ms;
             existing.action_label = item.action_label;
             existing.created_at_ms = now_ms;
@@ -241,6 +347,70 @@ impl ToastQueue {
 
         let evicted = self.enforce_capacity();
         ToastEnqueueOutcome::Enqueued { id, evicted }
+    }
+
+    /// Updates an active progress toast in place without spawning a duplicate
+    /// entry or bumping `count` (Kubai 016).
+    ///
+    /// Returns `true` if a toast with `id` was found.
+    pub fn update_progress(&mut self, id: u64, percent: u8, message: Option<String>) -> bool {
+        let Some(item) = self.items.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        item.progress_percent = Some(percent.min(100));
+        item.duration_ms = None;
+        if let Some(msg) = message {
+            item.message = Some(msg);
+        }
+        true
+    }
+
+    /// Transitions an active progress toast in place into its final result
+    /// (Kubai 016: never spawn a second toast when an in-progress task finishes).
+    ///
+    /// Clears `progress_percent`, updates `title`/`message`/`severity`, resets
+    /// `created_at_ms` to `now_ms`, and applies default duration semantics for
+    /// `(item.origin, severity)` (so `UserAction` + `Success` auto-dismisses,
+    /// while `Error` or `SystemNotification` remains persistent).
+    pub fn resolve_in_place(
+        &mut self,
+        id: u64,
+        title: impl Into<String>,
+        message: Option<String>,
+        severity: ToastSeverity,
+        now_ms: u64,
+    ) -> bool {
+        let Some(item) = self.items.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        item.title = title.into();
+        item.message = message;
+        item.severity = severity;
+        item.progress_percent = None;
+        item.duration_ms = item.origin.default_duration_ms(severity);
+        item.created_at_ms = now_ms;
+        item.acknowledged = false;
+        true
+    }
+
+    /// Same as [`ToastQueue::resolve_in_place`], locating the active toast by `dedupe_key`.
+    pub fn resolve_by_dedupe_key_in_place(
+        &mut self,
+        key: &str,
+        title: impl Into<String>,
+        message: Option<String>,
+        severity: ToastSeverity,
+        now_ms: u64,
+    ) -> bool {
+        let Some(id) = self
+            .items
+            .iter()
+            .find(|t| t.dedupe_key.as_deref() == Some(key))
+            .map(|t| t.id)
+        else {
+            return false;
+        };
+        self.resolve_in_place(id, title, message, severity, now_ms)
     }
 
     /// Marks the toast with `id` as acknowledged without removing it.
@@ -392,5 +562,72 @@ mod tests {
         assert_eq!(queue.len(), 1);
         assert_eq!(queue.next_expiry_ms(), None);
         assert_eq!(queue.items()[0].severity, ToastSeverity::Error);
+    }
+
+    #[test]
+    fn origin_controls_persistence_and_progress_resolves_in_place() {
+        let mut queue = ToastQueue::new(5);
+
+        // SystemNotification persists even for Info/Success severity (Kubai 016).
+        let sys_id = match queue.push(
+            ToastItem::new("Weekly report ready")
+                .severity(ToastSeverity::Success)
+                .notification(),
+            1_000,
+        ) {
+            ToastEnqueueOutcome::Enqueued { id, .. } => id,
+            _ => panic!("expected enqueued"),
+        };
+        assert_eq!(
+            queue.get(sys_id).expect("sys").origin,
+            ToastOrigin::SystemNotification
+        );
+        assert_eq!(queue.get(sys_id).expect("sys").duration_ms, None);
+        assert!(queue.tick(100_000).is_empty());
+
+        // UserAction progress toast stays persistent while running, then resolves
+        // in place into a timed Success toast with the exact same ID.
+        let upload_id = match queue.push(
+            ToastItem::new("Uploading report.pdf")
+                .dedupe_key("upload-1")
+                .progress_ratio(0.25),
+            2_000,
+        ) {
+            ToastEnqueueOutcome::Enqueued { id, .. } => id,
+            _ => panic!("expected enqueued"),
+        };
+        assert_eq!(
+            queue.get(upload_id).expect("upload").progress_percent,
+            Some(25)
+        );
+        assert_eq!(queue.get(upload_id).expect("upload").duration_ms, None);
+
+        assert!(queue.update_progress(upload_id, 75, Some("75% uploaded".to_string())));
+        assert_eq!(
+            queue.get(upload_id).expect("upload").progress_percent,
+            Some(75)
+        );
+        assert_eq!(queue.len(), 2);
+
+        assert!(queue.resolve_by_dedupe_key_in_place(
+            "upload-1",
+            "Uploaded report.pdf",
+            None,
+            ToastSeverity::Success,
+            5_000,
+        ));
+        let resolved = queue.get(upload_id).expect("resolved");
+        assert_eq!(resolved.title, "Uploaded report.pdf");
+        assert_eq!(resolved.progress_percent, None);
+        assert_eq!(resolved.duration_ms, Some(3_000));
+        assert_eq!(resolved.created_at_ms, 5_000);
+        assert_eq!(queue.len(), 2);
+
+        // Auto-dismisses 3_000ms after resolution, while system notification stays.
+        let expired = queue.tick(8_000);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, upload_id);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.items()[0].id, sys_id);
     }
 }
