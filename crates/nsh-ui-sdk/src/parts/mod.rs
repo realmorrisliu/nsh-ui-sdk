@@ -59,8 +59,8 @@ pub use overlay::{
     use_tooltip_parts,
 };
 pub use range::{
-    NumberFieldParts, RangePartsConfig, SliderParts, clamp_and_snap, use_number_field_parts,
-    use_slider_parts,
+    NumberFieldParts, RangePartsConfig, SliderDragCommit, SliderOrientation, SliderParts,
+    clamp_and_snap, use_number_field_parts, use_slider_parts,
 };
 pub use select::{SelectParts, SelectPartsConfig, use_select_parts};
 pub use shortcut::{

@@ -205,6 +205,12 @@ impl AgentCoreHarness {
         &self.core
     }
 
+    /// Returns a mutable reference to the underlying `Core<ApproxTextEngine>`,
+    /// allowing tests to dispatch native layout, touch/responder, and keyboard events.
+    pub fn core_mut(&mut self) -> &mut Core<ApproxTextEngine> {
+        &mut self.core
+    }
+
     /// Executes `f(&registry)` inside `Core`'s reactive owner via host event
     /// and flushes `commit()`.
     pub fn with_agent<R: 'static>(&mut self, f: impl FnOnce(&AgentRegistry) -> R + 'static) -> R {
