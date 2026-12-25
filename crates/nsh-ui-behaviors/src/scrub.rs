@@ -89,12 +89,29 @@ impl ScrubConfig {
 
     /// Clamps `value` to `[min, max]` and snaps it to `step` if configured.
     pub fn clamp_and_snap(&self, value: f64) -> f64 {
-        if !value.is_finite() {
+        let (lo, hi) = self.normalized_bounds();
+        if value.is_nan() {
             return self.fallback_value();
         }
+        if value.is_infinite() {
+            return if value.is_sign_positive() {
+                hi.unwrap_or_else(|| self.fallback_value())
+            } else {
+                lo.unwrap_or_else(|| self.fallback_value())
+            };
+        }
 
-        let (lo, hi) = self.normalized_bounds();
         let mut v = value;
+        if let Some(min) = lo
+            && v < min
+        {
+            v = min;
+        }
+        if let Some(max) = hi
+            && v > max
+        {
+            v = max;
+        }
 
         if let Some(step) = self.step
             && step.is_finite()
@@ -102,7 +119,15 @@ impl ScrubConfig {
         {
             let base = lo.unwrap_or(0.0);
             let steps = ((v - base) / step).round();
-            v = base + steps * step;
+            let snapped = base + steps * step;
+            if snapped.is_finite() {
+                let scaled = snapped * 1e10;
+                v = if scaled.is_finite() {
+                    scaled.round() / 1e10
+                } else {
+                    snapped
+                };
+            }
         }
 
         if let Some(min) = lo
@@ -487,5 +512,20 @@ mod tests {
             scrub.state(),
             ScrubState::Scrubbing { engaged: true, .. }
         ));
+    }
+
+    #[test]
+    fn trims_binary_fp_noise_and_clamps_infinities() {
+        let cfg = ScrubConfig::new()
+            .range(0.0, 10.0)
+            .step(0.1)
+            .sensitivity(0.1);
+        let mut ctrl = ScrubController::new(cfg);
+        ctrl.begin(0.0, 0.0);
+        // 3 steps of 0.1 must yield exact 0.3, not 0.30000000000000004.
+        assert_eq!(ctrl.update(3.0, false), Some(0.3));
+        assert_eq!(cfg.clamp_and_snap(f64::INFINITY), 10.0);
+        assert_eq!(cfg.clamp_and_snap(f64::NEG_INFINITY), 0.0);
+        assert_eq!(cfg.clamp_and_snap(f64::NAN), 0.0);
     }
 }
