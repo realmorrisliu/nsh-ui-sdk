@@ -1,6 +1,7 @@
 use nsh_core::KeyEvent;
 use nsh_core::element::{ClaimRequest, ResponderEvent, TouchClaim};
-use nsh_ui_behaviors::{ScrubCommit, ScrubConfig, ScrubController, ScrubState};
+use nsh_core::keymap::{OverFocused, When};
+use nsh_ui_behaviors::{ScrubCommit, ScrubController, ScrubState};
 
 use super::{
     RangePartsConfig, RangePartsCore, SliderOrientation, escape_key_capture, scrub_axis_coord,
@@ -9,9 +10,34 @@ use crate::parts::*;
 
 struct ScrubRuntimeState {
     controller: ScrubController,
+    explicit_min: bool,
+    explicit_max: bool,
+    explicit_step: bool,
     previewed: bool,
     last_accepted: f64,
     token: u64,
+}
+
+impl ScrubRuntimeState {
+    fn sync_bounds(&mut self, min: f64, max: f64, step: f64) {
+        let mut cfg = *self.controller.config();
+        let mut changed = false;
+        if !self.explicit_min && cfg.min != Some(min) {
+            cfg.min = Some(min);
+            changed = true;
+        }
+        if !self.explicit_max && cfg.max != Some(max) {
+            cfg.max = Some(max);
+            changed = true;
+        }
+        if !self.explicit_step && cfg.step != Some(step) {
+            cfg.step = Some(step);
+            changed = true;
+        }
+        if changed {
+            self.controller.set_config(cfg);
+        }
+    }
 }
 
 /// Composable headless parts controller for a numeric stepper/input (`use_number_field_parts`).
@@ -20,6 +46,7 @@ pub struct NumberFieldParts {
     core: RangePartsCore,
     orientation: SliderOrientation,
     scrub: Arc<Mutex<ScrubRuntimeState>>,
+    scrubbing: Signal<bool>,
     scrub_revision: Signal<u64>,
     scrub_ref: Arc<Mutex<Option<ElementRef>>>,
 }
@@ -37,16 +64,30 @@ impl NumberFieldParts {
         self.core.value()
     }
 
+    /// Returns the current minimum bound (reactive when backed by `bounds_fn` or `set_bounds`).
     pub fn min(&self) -> f64 {
-        self.core.min
+        self.core.bounds().0
     }
 
+    /// Returns the current maximum bound (reactive when backed by `bounds_fn` or `set_bounds`).
     pub fn max(&self) -> f64 {
-        self.core.max
+        self.core.bounds().1
     }
 
+    /// Returns the current step increment (reactive when backed by `bounds_fn` or `set_bounds`).
     pub fn step(&self) -> f64 {
-        self.core.step
+        self.core.bounds().2
+    }
+
+    /// Updates `(min, max, step)` dynamically without remounting the control or losing focus.
+    /// Ignored when `RangePartsConfig::bounds_fn` is configured.
+    pub fn set_bounds(&self, min: f64, max: f64, step: f64) {
+        self.core.set_bounds(min, max, step);
+        let (eff_min, eff_max, eff_step) = self.core.bounds_untracked();
+        self.scrub
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sync_bounds(eff_min, eff_max, eff_step);
     }
 
     /// Returns the configured scrub axis orientation (`Horizontal` by default).
@@ -77,6 +118,12 @@ impl NumberFieldParts {
         lazy_element_ref(&self.scrub_ref)
     }
 
+    fn set_scrubbing_flag(&self, active: bool) {
+        if untracked(|| self.scrubbing.try_get()) != Some(active) {
+            let _ = self.scrubbing.try_set(active);
+        }
+    }
+
     fn bump_scrub(&self) {
         let next = untracked(|| self.scrub_revision.try_get())
             .unwrap_or(0)
@@ -94,14 +141,10 @@ impl NumberFieldParts {
             .state()
     }
 
-    /// Returns `true` while a pointer scrub gesture is active (reactive read).
+    /// Returns `true` while a pointer scrub gesture is active (reactive read, only notifies
+    /// subscribers on scrub start and scrub end — never per 60fps mousemove).
     pub fn is_scrubbing(&self) -> bool {
-        let _ = self.scrub_revision.try_get();
-        self.scrub
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .controller
-            .is_scrubbing()
+        self.scrubbing.try_get().unwrap_or(false)
     }
 
     /// Returns the live draft value during a scrub gesture, or `None` when idle (reactive read).
@@ -137,14 +180,17 @@ impl NumberFieldParts {
         if self.core.is_disabled() {
             return;
         }
+        let (min, max, step) = self.core.bounds_untracked();
         let origin = self.value();
         {
             let mut state = self.scrub.lock().unwrap_or_else(|e| e.into_inner());
+            state.sync_bounds(min, max, step);
             state.controller.begin(origin, pointer_pos);
             state.previewed = false;
             state.last_accepted = state.controller.origin_value().unwrap_or(origin);
             state.token = state.token.wrapping_add(1);
         }
+        self.set_scrubbing_flag(true);
         self.bump_scrub();
     }
 
@@ -155,26 +201,31 @@ impl NumberFieldParts {
             let _ = self.cancel_scrub();
             return None;
         }
+        let (min, max, step) = self.core.bounds_untracked();
         let step_info = {
             let mut state = self.scrub.lock().unwrap_or_else(|e| e.into_inner());
+            state.sync_bounds(min, max, step);
+            let before_state = state.controller.state();
             let draft = state.controller.update(pointer_pos, precise)?;
-            let engaged = matches!(
-                state.controller.state(),
-                ScrubState::Scrubbing { engaged: true, .. }
-            );
+            let after_state = state.controller.state();
+            let state_changed = before_state != after_state;
+            let engaged = matches!(after_state, ScrubState::Scrubbing { engaged: true, .. });
             let prev_accepted = state.last_accepted;
             let changed = engaged && (draft - prev_accepted).abs() > f64::EPSILON;
-            (state.token, prev_accepted, draft, changed)
+            (state.token, prev_accepted, draft, changed, state_changed)
         };
 
-        let (token, prev_accepted, candidate, changed) = step_info;
+        let (token, prev_accepted, candidate, changed, state_changed) = step_info;
         if !changed {
-            self.bump_scrub();
+            if state_changed {
+                self.bump_scrub();
+            }
             return Some(prev_accepted);
         }
 
         if self.core.invoke_preview(candidate).is_ok() {
             let mut accepted = prev_accepted;
+            let mut updated = false;
             {
                 let mut state = self.scrub.lock().unwrap_or_else(|e| e.into_inner());
                 if state.token == token && state.controller.is_scrubbing() {
@@ -183,18 +234,23 @@ impl NumberFieldParts {
                         state.previewed = true;
                     }
                     accepted = candidate;
+                    updated = true;
                 }
             }
-            self.bump_scrub();
+            if updated || state_changed {
+                self.bump_scrub();
+            }
             return Some(accepted);
         }
 
-        self.bump_scrub();
+        if state_changed {
+            self.bump_scrub();
+        }
         Some(prev_accepted)
     }
 
     /// Commits the active scrub gesture, invoking the atomic commit callbacks once when
-    /// the value changed.
+    /// the value changed. Rolls back `on_preview(origin)` if committing fails.
     pub fn commit_scrub(&self) -> Result<Option<ScrubCommit>, String> {
         let (commit, accepted, was_previewed) = {
             let mut state = self.scrub.lock().unwrap_or_else(|e| e.into_inner());
@@ -205,29 +261,37 @@ impl NumberFieldParts {
             (commit, accepted, was_previewed)
         };
         if commit.is_some() {
+            self.set_scrubbing_flag(false);
             self.bump_scrub();
         }
         let Some(mut c) = commit else {
             return Ok(None);
         };
-        if self.core.is_disabled() {
-            if was_previewed && (accepted - c.previous).abs() > f64::EPSILON {
-                let _ = self.core.invoke_preview(c.previous);
-            }
-            return Err("disabled".to_string());
-        }
         if self.core.has_preview() {
             c.value = accepted;
             c.changed = (c.value - c.previous).abs() > f64::EPSILON;
         }
-        if c.changed {
-            self.core.commit_value(c.previous, c.value)?;
+        let needs_preview_rollback = was_previewed && (accepted - c.previous).abs() > f64::EPSILON;
+        if self.core.is_disabled() {
+            if needs_preview_rollback {
+                let _ = self.core.invoke_preview(c.previous);
+            }
+            return Err("disabled".to_string());
+        }
+        if c.changed
+            && let Err(err) = self.core.commit_value(c.previous, c.value)
+        {
+            if needs_preview_rollback {
+                let _ = self.core.invoke_preview(c.previous);
+            }
+            return Err(err);
         }
         Ok(Some(c))
     }
 
     /// Cancels the active scrub gesture, rolling back `on_preview` to the pre-scrub value
-    /// when a preview was emitted, and returns the original value without committing.
+    /// when a preview diverged, invoking `on_cancel(origin)`, and returning the original
+    /// value without committing.
     pub fn cancel_scrub(&self) -> Option<f64> {
         let (origin, accepted, was_previewed) = {
             let mut state = self.scrub.lock().unwrap_or_else(|e| e.into_inner());
@@ -238,10 +302,12 @@ impl NumberFieldParts {
             (origin, accepted, was_previewed)
         };
         let origin = origin?;
+        self.set_scrubbing_flag(false);
         self.bump_scrub();
         if was_previewed && (accepted - origin).abs() > f64::EPSILON {
             let _ = self.core.invoke_preview(origin);
         }
+        self.core.invoke_cancel(origin);
         Some(origin)
     }
 
@@ -252,6 +318,28 @@ impl NumberFieldParts {
             return true;
         }
         false
+    }
+
+    fn install_scrub_escape_effect(&self) {
+        let this_esc = self.clone();
+        nsh_core::element::effect(move || {
+            if !this_esc.is_scrubbing() || nsh_core::element::try_os().is_none() {
+                return;
+            }
+            let cancel_this = this_esc.clone();
+            nsh_core::element::on_key_with(
+                "escape",
+                nsh_core::element::KeyOptions {
+                    when: When::Always,
+                    repeat: false,
+                    over_focused: OverFocused::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    let _ = cancel_this.cancel_scrub();
+                },
+            );
+        });
     }
 
     /// Binds a scrubbable label/drag surface with `Adjustable` role, label, disabled state,
@@ -270,23 +358,6 @@ impl NumberFieldParts {
             &test_id,
         ));
         crate::presence::bind_presence_element(&self.core.id, scrub_ref);
-        let this_esc = self.clone();
-        nsh_core::element::effect(move || {
-            if !this_esc.is_scrubbing() || nsh_core::element::try_os().is_none() {
-                return;
-            }
-            let cancel_this = this_esc.clone();
-            nsh_core::element::on_key_with(
-                "escape",
-                nsh_core::element::KeyOptions {
-                    repeat: false,
-                    ..Default::default()
-                },
-                move |_| {
-                    let _ = cancel_this.cancel_scrub();
-                },
-            );
-        });
         let this_key = self.clone();
         let this_capture = self.clone();
         view.accessible(true)
@@ -411,11 +482,10 @@ impl NumberFieldParts {
 /// Registers a [`NumberFieldParts`] controller in the ambient `AgentRegistry` and `PartsStore`.
 pub fn use_number_field_parts(config: RangePartsConfig) -> NumberFieldParts {
     let orientation = config.orientation;
-    let mut scrub_cfg = config.scrub_config.unwrap_or_else(|| {
-        ScrubConfig::new()
-            .range(config.min, config.max)
-            .step(config.step)
-    });
+    let explicit_min = config.scrub_config.is_some_and(|c| c.min.is_some());
+    let explicit_max = config.scrub_config.is_some_and(|c| c.max.is_some());
+    let explicit_step = config.scrub_config.is_some_and(|c| c.step.is_some());
+    let mut scrub_cfg = config.scrub_config.unwrap_or_default();
     if let Some(sensitivity) = config.scrub_sensitivity {
         scrub_cfg = scrub_cfg.sensitivity(sensitivity);
     }
@@ -426,19 +496,34 @@ pub fn use_number_field_parts(config: RangePartsConfig) -> NumberFieldParts {
         scrub_cfg = scrub_cfg.precision_multiplier(fine);
     }
     let core = RangePartsCore::build("number-field", config);
+    let (min, max, step) = core.bounds_untracked();
+    if !explicit_min {
+        scrub_cfg.min = Some(min);
+    }
+    if !explicit_max {
+        scrub_cfg.max = Some(max);
+    }
+    if !explicit_step {
+        scrub_cfg.step = Some(step);
+    }
     let initial = core.value();
     let parts = NumberFieldParts {
         core,
         orientation,
         scrub: Arc::new(Mutex::new(ScrubRuntimeState {
             controller: ScrubController::new(scrub_cfg),
+            explicit_min,
+            explicit_max,
+            explicit_step,
             previewed: false,
             last_accepted: initial,
             token: 0,
         })),
+        scrubbing: nsh_core::element::signal(false),
         scrub_revision: nsh_core::element::signal(0),
         scrub_ref: Arc::new(Mutex::new(None)),
     };
+    parts.install_scrub_escape_effect();
     register_part_handle(parts.id(), parts.clone());
     parts
 }

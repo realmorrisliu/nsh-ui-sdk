@@ -2,16 +2,18 @@ use std::sync::{Arc, Mutex};
 
 use nsh_core::geometry::{Bounds, Size, point, px};
 use nsh_core::keymap::Modifiers;
-use nsh_core::prelude::{Interactive, ParentElement, SharedString, Signal, signal, view};
+use nsh_core::prelude::{
+    Interactive, ParentElement, SharedString, Signal, Styled, effect, signal, view, when,
+};
 use nsh_core::{
     EventKind, EventPayload, KeyEvent, NodeId, PointerType, ROOT_ID, TouchEvent, TouchPhase,
     TouchPoint,
 };
 use nsh_ui_sdk::{
-    AgentChangeSource, AgentCoreHarness, AgentErrorCode, AgentSnapshotOptions, AgentStep,
-    AgentTestHarness, NumberFieldParts, ObserveOptions, ObservedChange, RangePartsConfig,
-    ScrubConfig, SliderOrientation, SliderParts, clamp_and_snap, use_number_field_parts,
-    use_slider_parts,
+    ActOptions, AgentActor, AgentChangeSource, AgentCoreHarness, AgentErrorCode,
+    AgentSnapshotOptions, AgentStep, AgentTestHarness, NumberFieldParts, ObserveOptions,
+    ObservedChange, RangePartsConfig, ScrubConfig, SliderOrientation, SliderParts, clamp_and_snap,
+    use_agent_presence, use_live_agent_bridge, use_number_field_parts, use_slider_parts,
 };
 use serde_json::json;
 
@@ -1293,4 +1295,638 @@ fn clamp_and_snap_and_legacy_range_callers_remain_backward_compatible() {
             assert_eq!(nf_val.get_untracked(), 5.0);
         },
     );
+}
+
+#[test]
+fn slider_nested_bind_thumb_drags_without_coordinate_jump_horizontal_and_vertical() {
+    // P1 #1 regression: grabbing a nested bind_thumb whose TouchPoint::location is thumb-local
+    // (e.g. (5, 5)) must anchor at the current value and drag via gesture.delta without jumping.
+    let previews = Arc::new(Mutex::new(Vec::<f64>::new()));
+    let commits = Arc::new(Mutex::new(Vec::<(f64, f64)>::new()));
+    let previews_cb = Arc::clone(&previews);
+    let commits_cb = Arc::clone(&commits);
+
+    let (mut harness, (h_slider, h_val, v_slider, v_val)) =
+        AgentCoreHarness::mount_with(move || {
+            let h_val = signal(50.0_f64);
+            let h_slider = use_slider_parts(
+                RangePartsConfig::from_signal("slider.thumb.h", "Horizontal", h_val)
+                    .bounds(0.0, 100.0, 1.0)
+                    .on_preview(move |v| previews_cb.lock().unwrap().push(v))
+                    .on_commit_change(move |prev, next| {
+                        commits_cb.lock().unwrap().push((prev, next))
+                    }),
+            );
+            let v_val = signal(0.0_f64);
+            let v_slider = use_slider_parts(
+                RangePartsConfig::from_signal("slider.thumb.v", "Vertical", v_val)
+                    .bounds(-10.0, 10.0, 1.0)
+                    .orientation(SliderOrientation::Vertical),
+            );
+            let root = view()
+                .child(h_slider.bind_track(view().child(h_slider.bind_thumb(view()))))
+                .child(v_slider.bind_track(view().child(v_slider.bind_thumb(view()))));
+            (root, (h_slider, h_val, v_slider, v_val))
+        });
+
+    let hs = h_slider.clone();
+    let vs = v_slider.clone();
+    let (h_thumb, v_thumb) = harness.with_agent(move |_| {
+        hs.set_track_extent(200.0);
+        vs.set_track_extent(100.0);
+        (
+            hs.thumb_ref().node().expect("h thumb mounted"),
+            vs.thumb_ref().node().expect("v thumb mounted"),
+        )
+    });
+
+    // Horizontal thumb click with thumb-local location=(5, 5): must stay at 50.0 (NOT jump to 2.5!).
+    harness.core_mut().component_event(
+        ROOT_ID,
+        EventKind::Touch,
+        &touch_payload(
+            TouchPhase::Start,
+            h_thumb,
+            (5.0, 5.0),
+            (120.0, 40.0),
+            0.0,
+            Modifiers::default(),
+        ),
+    );
+    harness.commit();
+    let hs = h_slider.clone();
+    let (dragging, draft) = harness.with_agent(move |_| (hs.is_dragging(), hs.draft_value()));
+    assert!(dragging);
+    assert_eq!(draft, Some(50.0));
+    assert!(
+        previews.lock().unwrap().is_empty(),
+        "thumb press must not jump or emit bogus preview"
+    );
+
+    // Drag right +40px on 200px track (+20.0 -> 70.0) and release.
+    harness.core_mut().component_event(
+        ROOT_ID,
+        EventKind::Touch,
+        &touch_payload(
+            TouchPhase::Move,
+            h_thumb,
+            (45.0, 5.0),
+            (160.0, 40.0),
+            16.0,
+            Modifiers::default(),
+        ),
+    );
+    harness.core_mut().component_event(
+        ROOT_ID,
+        EventKind::Touch,
+        &touch_payload(
+            TouchPhase::End,
+            h_thumb,
+            (45.0, 5.0),
+            (160.0, 40.0),
+            32.0,
+            Modifiers::default(),
+        ),
+    );
+    harness.commit();
+    assert_eq!(*previews.lock().unwrap(), vec![70.0]);
+    assert_eq!(*commits.lock().unwrap(), vec![(50.0, 70.0)]);
+    assert_eq!(harness.with_agent(move |_| h_val.get_untracked()), 70.0);
+
+    // Vertical thumb drag upward by 20px on 100px track (-10..10 span 20 -> +4.0).
+    harness.core_mut().component_event(
+        ROOT_ID,
+        EventKind::Touch,
+        &touch_payload(
+            TouchPhase::Start,
+            v_thumb,
+            (6.0, 6.0),
+            (30.0, 150.0),
+            50.0,
+            Modifiers::default(),
+        ),
+    );
+    harness.core_mut().component_event(
+        ROOT_ID,
+        EventKind::Touch,
+        &touch_payload(
+            TouchPhase::Move,
+            v_thumb,
+            (6.0, -14.0),
+            (30.0, 130.0),
+            66.0,
+            Modifiers::default(),
+        ),
+    );
+    harness.core_mut().component_event(
+        ROOT_ID,
+        EventKind::Touch,
+        &touch_payload(
+            TouchPhase::End,
+            v_thumb,
+            (6.0, -14.0),
+            (30.0, 130.0),
+            82.0,
+            Modifiers::default(),
+        ),
+    );
+    harness.commit();
+    assert_eq!(harness.with_agent(move |_| v_val.get_untracked()), 4.0);
+}
+
+#[test]
+fn dragging_and_scrubbing_signals_avoid_per_frame_churn() {
+    // P1 #2 regression: is_dragging() / is_scrubbing() must only notify on start/end transitions,
+    // never on intermediate 60fps move frames; no-op scrub moves must not bump scrub_revision.
+    let drag_effect_runs = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let scrub_effect_runs = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let scrub_state_runs = Arc::new(Mutex::new(0usize));
+
+    let drag_runs_cb = Arc::clone(&drag_effect_runs);
+    let scrub_runs_cb = Arc::clone(&scrub_effect_runs);
+    let state_runs_cb = Arc::clone(&scrub_state_runs);
+
+    let (mut harness, (slider, field)) = AgentCoreHarness::mount_with(move || {
+        let s_val = signal(20.0_f64);
+        let n_val = signal(10.0_f64);
+        let slider = use_slider_parts(
+            RangePartsConfig::from_signal("churn.slider", "Slider", s_val).bounds(0.0, 100.0, 1.0),
+        );
+        let field = use_number_field_parts(
+            RangePartsConfig::from_signal("churn.nf", "Field", n_val)
+                .bounds(0.0, 100.0, 5.0)
+                .scrub_sensitivity(1.0),
+        );
+
+        let s_watch = slider.clone();
+        effect(move || {
+            drag_runs_cb.lock().unwrap().push(s_watch.is_dragging());
+        });
+        let f_watch = field.clone();
+        effect(move || {
+            scrub_runs_cb.lock().unwrap().push(f_watch.is_scrubbing());
+        });
+        let f_state_watch = field.clone();
+        effect(move || {
+            let _ = f_state_watch.scrub_state();
+            *state_runs_cb.lock().unwrap() += 1;
+        });
+
+        let root = view()
+            .child(slider.bind_track(view()))
+            .child(field.bind_scrub_responder(view()));
+        (root, (slider, field))
+    });
+
+    harness.commit();
+    assert_eq!(*drag_effect_runs.lock().unwrap(), vec![false]);
+    assert_eq!(*scrub_effect_runs.lock().unwrap(), vec![false]);
+
+    // Drive 6 distinct slider drag move frames between start and end.
+    let s = slider.clone();
+    harness.with_agent(move |_| {
+        s.set_track_extent(100.0);
+        s.begin_drag_at(20.0, false);
+    });
+    harness.commit();
+    for delta in [5.0, 10.0, 15.0, 20.0, 25.0, 30.0] {
+        let s = slider.clone();
+        harness.with_agent(move |_| {
+            s.update_drag_by(delta, false);
+        });
+        harness.commit();
+    }
+    let s = slider.clone();
+    harness.with_agent(move |_| {
+        let _ = s.commit_drag();
+    });
+    harness.commit();
+    assert_eq!(
+        *drag_effect_runs.lock().unwrap(),
+        vec![false, true, false],
+        "is_dragging effect must fire only on initial/start/end"
+    );
+
+    // Drive scrub moves: several real moves + several over-drag no-op moves at max (100.0).
+    let f = field.clone();
+    harness.with_agent(move |_| f.begin_scrub(0.0));
+    harness.commit();
+    for pos in [10.0, 20.0, 40.0, 90.0] {
+        let f = field.clone();
+        harness.with_agent(move |_| {
+            f.update_scrub(pos, false);
+        });
+        harness.commit();
+    }
+    let state_runs_at_max = *scrub_state_runs.lock().unwrap();
+    // Further moves clamped at 100.0 neither change ScrubState nor last_accepted -> 0 bumps!
+    for pos in [120.0, 150.0, 200.0] {
+        let f = field.clone();
+        harness.with_agent(move |_| {
+            f.update_scrub(pos, false);
+        });
+        harness.commit();
+    }
+    assert_eq!(
+        *scrub_state_runs.lock().unwrap(),
+        state_runs_at_max,
+        "clamped no-op scrub frames must not bump scrub_revision"
+    );
+    let f = field.clone();
+    harness.with_agent(move |_| {
+        let _ = f.commit_scrub();
+    });
+    harness.commit();
+    assert_eq!(
+        *scrub_effect_runs.lock().unwrap(),
+        vec![false, true, false],
+        "is_scrubbing effect must fire only on initial/start/end"
+    );
+}
+
+#[test]
+fn number_field_custom_scrub_config_inherits_bounds_and_trims_fp_noise() {
+    // P1 #3 regression: passing a partial ScrubConfig (without min/max/step) must inherit
+    // RangePartsConfig bounds, and 0.1-step snapping must trim FP noise (0.3, not 0.30000000000000004).
+    let previews = Arc::new(Mutex::new(Vec::<f64>::new()));
+    let commits = Arc::new(Mutex::new(Vec::<f64>::new()));
+    let previews_cb = Arc::clone(&previews);
+    let commits_cb = Arc::clone(&commits);
+
+    let (mut harness, (inherited, explicit, v_inh, v_exp)) =
+        AgentCoreHarness::mount_with(move || {
+            let v_inh = signal(0.0_f64);
+            let inherited = use_number_field_parts(
+                RangePartsConfig::from_signal("nf.inherit", "Radius", v_inh)
+                    .bounds(0.0, 10.0, 0.1)
+                    .scrub_config(ScrubConfig::new().drag_threshold(5.0).sensitivity(0.1))
+                    .on_preview(move |v| previews_cb.lock().unwrap().push(v))
+                    .on_commit(move |v| commits_cb.lock().unwrap().push(v)),
+            );
+            let v_exp = signal(15.0_f64);
+            let explicit = use_number_field_parts(
+                RangePartsConfig::from_signal("nf.explicit", "Explicit", v_exp)
+                    .bounds(0.0, 100.0, 1.0)
+                    .scrub_config(ScrubConfig::new().range(10.0, 20.0).step(2.0)),
+            );
+            (view(), (inherited, explicit, v_inh, v_exp))
+        });
+
+    let f = inherited.clone();
+    harness.with_agent(move |_| {
+        f.begin_scrub(0.0);
+        // Below 5px threshold -> ignored.
+        assert_eq!(f.update_scrub(3.0, false), Some(0.0));
+        // Wait: crossing threshold at 3px? No, move to 6px (>5px): delta from start=6 * 0.1 = 0.6 -> 0.6,
+        // then -3px -> 0.3 (exact 0.3 without binary FP noise!).
+        assert_eq!(f.update_scrub(6.0, false), Some(0.6));
+        assert_eq!(f.update_scrub(3.0, false), Some(0.3));
+        // Over-drag way past max (10.0) clamps to 10.0 (inherited from config.bounds!).
+        assert_eq!(f.update_scrub(500.0, false), Some(10.0));
+        // Drop back to 0.3 and commit.
+        assert_eq!(f.update_scrub(403.0, false), Some(0.3));
+        let commit = f.commit_scrub().unwrap().expect("committed");
+        assert_eq!(commit.value, 0.3);
+    });
+    assert_eq!(*previews.lock().unwrap(), vec![0.6, 0.3, 10.0, 0.3]);
+    assert_eq!(*commits.lock().unwrap(), vec![0.3]);
+    assert_eq!(harness.with_agent(move |_| v_inh.get_untracked()), 0.3);
+
+    // Explicit min/max/step on ScrubConfig still override config.bounds.
+    let e = explicit.clone();
+    harness.with_agent(move |_| {
+        e.begin_scrub(0.0);
+        assert_eq!(e.update_scrub(50.0, false), Some(20.0));
+        assert_eq!(e.update_scrub(-50.0, false), Some(10.0));
+        let commit = e.commit_scrub().unwrap().expect("committed");
+        assert_eq!(commit.value, 10.0);
+    });
+    assert_eq!(harness.with_agent(move |_| v_exp.get_untracked()), 10.0);
+}
+
+#[test]
+fn failed_commit_rolls_back_preview_and_backing_signal_without_observed_change() {
+    // P1 #4 regression: failed on_commit / on_commit_change rolls back on_preview(origin),
+    // restores from_signal backing Signal<f64>, and emits zero ObservedChange.
+    let slider_previews = Arc::new(Mutex::new(Vec::<f64>::new()));
+    let nf_previews = Arc::new(Mutex::new(Vec::<f64>::new()));
+    let sp = Arc::clone(&slider_previews);
+    let np = Arc::clone(&nf_previews);
+
+    let (mut harness, (slider, field, s_val, n_val)) = AgentCoreHarness::mount_with(move || {
+        let s_val = signal(20.0_f64);
+        let slider = use_slider_parts(
+            RangePartsConfig::from_signal("rollback.slider", "Slider", s_val)
+                .bounds(0.0, 100.0, 1.0)
+                .on_preview(move |v| sp.lock().unwrap().push(v))
+                .on_commit_change(move |_prev, _next| Err("commit rejected".to_string())),
+        );
+        let n_val = signal(10.0_f64);
+        let field = use_number_field_parts(
+            RangePartsConfig::from_signal("rollback.nf", "Field", n_val)
+                .bounds(0.0, 100.0, 1.0)
+                .scrub_sensitivity(1.0)
+                .on_preview(move |v| np.lock().unwrap().push(v))
+                .on_commit(move |_next| Err("scrub rejected".to_string())),
+        );
+        (view(), (slider, field, s_val, n_val))
+    });
+
+    let observed = Arc::new(Mutex::new(Vec::<ObservedChange>::new()));
+    let obs_sink = Arc::clone(&observed);
+    let _obs_guard = harness.registry().observe(
+        move |ev| obs_sink.lock().unwrap().push(ev.clone()),
+        ObserveOptions::default(),
+    );
+
+    let s = slider.clone();
+    harness.with_agent(move |_| {
+        s.set_track_extent(100.0);
+        assert_eq!(s.begin_drag_at(60.0, false), Some(60.0));
+        let err = s.commit_drag().expect_err("commit should fail");
+        assert_eq!(err, "commit rejected");
+        assert!(!s.is_dragging());
+    });
+    assert_eq!(*slider_previews.lock().unwrap(), vec![60.0, 20.0]);
+    assert_eq!(harness.with_agent(move |_| s_val.get_untracked()), 20.0);
+
+    let f = field.clone();
+    harness.with_agent(move |_| {
+        f.begin_scrub(0.0);
+        assert_eq!(f.update_scrub(25.0, false), Some(35.0));
+        let err = f.commit_scrub().expect_err("scrub commit should fail");
+        assert_eq!(err, "scrub rejected");
+        assert!(!f.is_scrubbing());
+    });
+    assert_eq!(*nf_previews.lock().unwrap(), vec![35.0, 10.0]);
+    assert_eq!(harness.with_agent(move |_| n_val.get_untracked()), 10.0);
+
+    // Agent setValue failing on_commit also restores backing signal cleanly.
+    let agent_res = harness.act(&[AgentStep::new("rollback.nf", "setValue").with_arg(json!(50.0))]);
+    assert!(!agent_res[0].ok);
+    assert_eq!(harness.with_agent(move |_| n_val.get_untracked()), 10.0);
+    assert!(
+        observed.lock().unwrap().is_empty(),
+        "failed commits must not emit ObservedChange"
+    );
+}
+
+#[test]
+fn math_edge_cases_infinities_large_magnitudes_continuous_step_and_non_finite_steps() {
+    // P1 #5 regression: +/-INF clamping, large finite values, step <= 0.0 stepping, and non-finite steps.
+    assert_eq!(clamp_and_snap(f64::INFINITY, 0.0, 100.0, 1.0), 100.0);
+    assert_eq!(clamp_and_snap(f64::NEG_INFINITY, 0.0, 100.0, 1.0), 0.0);
+    assert_eq!(clamp_and_snap(f64::NAN, 10.0, 20.0, 1.0), 10.0);
+    let big = clamp_and_snap(1e295, 0.0, 1e300, 1.0);
+    assert!(big.is_finite() && big == 1e295);
+
+    let (mut harness, (slider, field, s_val, n_val)) = AgentCoreHarness::mount_with(move || {
+        let s_val = signal(50.0_f64);
+        // Continuous range (step = 0.0): effective_step is 1% of [0, 100] = 1.0!
+        let slider = use_slider_parts(
+            RangePartsConfig::from_signal("math.slider", "Continuous", s_val)
+                .bounds(0.0, 100.0, 0.0),
+        );
+        let n_val = signal(50.0_f64);
+        let field = use_number_field_parts(
+            RangePartsConfig::from_signal("math.nf", "ContinuousNF", n_val).bounds(0.0, 100.0, 0.0),
+        );
+        (view(), (slider, field, s_val, n_val))
+    });
+
+    let s = slider.clone();
+    let f = field.clone();
+    harness.with_agent(move |_| {
+        assert_eq!(s.increment(1.0), Ok(()));
+        assert_eq!(s_val.get_untracked(), 51.0);
+        assert_eq!(s.decrement(1.0), Ok(()));
+        assert_eq!(s_val.get_untracked(), 50.0);
+        assert_eq!(s.step_by(1.0, false), Ok(51.0));
+        assert_eq!(s.step_by(1.0, true), Ok(51.1));
+
+        assert_eq!(f.increment(2.0), Ok(()));
+        assert_eq!(n_val.get_untracked(), 52.0);
+        assert_eq!(f.decrement(2.0), Ok(()));
+        assert_eq!(n_val.get_untracked(), 50.0);
+
+        // Non-finite steps must be rejected without mutating!
+        assert!(s.increment(f64::NAN).is_err());
+        assert!(s.decrement(f64::INFINITY).is_err());
+        assert!(s.step_by(f64::NAN, false).is_err());
+        assert!(f.increment(f64::NEG_INFINITY).is_err());
+        assert_eq!(s_val.get_untracked(), 51.1);
+        assert_eq!(n_val.get_untracked(), 50.0);
+    });
+
+    // Agent increment with huge finite step count overflows prev+delta to +INF -> clamps to max (100.0), NOT min!
+    let res = harness.act(&[
+        AgentStep::new("math.slider", "increment").with_arg(json!(1e308)),
+        AgentStep::new("math.nf", "decrement").with_arg(json!(1e308)),
+        AgentStep::new("math.nf", "increment").with_arg(json!("bad")),
+    ]);
+    assert!(res[0].ok);
+    assert!(res[1].ok);
+    assert!(!res[2].ok);
+    let (sv, nv) = harness.with_agent(move |_| (s_val.get_untracked(), n_val.get_untracked()));
+    assert_eq!(sv, 100.0);
+    assert_eq!(nv, 0.0);
+}
+
+#[test]
+fn cadio_drop_in_dynamic_bounds_on_commit_change_and_on_cancel_without_shadow_state() {
+    // P2 #1 regression: dynamic bounds_fn + set_bounds + on_commit_change(prev, next) + on_cancel(origin)
+    // work live without remounting or shadow start_slot tracking.
+    let history = Arc::new(Mutex::new(Vec::<(f64, f64)>::new()));
+    let cancels = Arc::new(Mutex::new(Vec::<f64>::new()));
+    let previews = Arc::new(Mutex::new(Vec::<f64>::new()));
+    let hist_cb = Arc::clone(&history);
+    let cancel_cb = Arc::clone(&cancels);
+    let prev_cb = Arc::clone(&previews);
+
+    let (mut harness, (slider, field, bounds_sig, val, nf_val)) =
+        AgentCoreHarness::mount_with(move || {
+            let bounds_sig = signal((0.0_f64, 20.0_f64, 1.0_f64));
+            let val = signal(10.0_f64);
+            let slider = use_slider_parts(
+                RangePartsConfig::from_signal("cadio.dyn.slider", "Radius", val)
+                    .bounds_fn(move || bounds_sig.get())
+                    .on_preview(move |v| prev_cb.lock().unwrap().push(v))
+                    .on_commit_change(move |prev, next| {
+                        hist_cb.lock().unwrap().push((prev, next));
+                    })
+                    .on_cancel(move |origin| {
+                        cancel_cb.lock().unwrap().push(origin);
+                    }),
+            );
+
+            let nf_val = signal(10.0_f64);
+            let field = use_number_field_parts(
+                RangePartsConfig::from_signal("cadio.dyn.nf", "Width", nf_val)
+                    .bounds(0.0, 20.0, 1.0)
+                    .scrub_sensitivity(1.0),
+            );
+            (
+                view().child(slider.bind_track(view())),
+                (slider, field, bounds_sig, val, nf_val),
+            )
+        });
+
+    let s = slider.clone();
+    harness.with_agent(move |_| {
+        s.set_track_extent(200.0);
+        // Drag 10.0 -> 15.0 and cancel: fires on_preview(10.0) rollback + on_cancel(10.0), 0 commits.
+        assert_eq!(s.begin_drag_at(150.0, false), Some(15.0));
+        assert_eq!(s.cancel_drag(), Some(10.0));
+    });
+    assert_eq!(*previews.lock().unwrap(), vec![15.0, 10.0]);
+    assert_eq!(*cancels.lock().unwrap(), vec![10.0]);
+    assert!(history.lock().unwrap().is_empty());
+
+    // Update bounds live to [0.0, 50.0, 0.5] WITHOUT remounting.
+    harness.with_agent(move |_| bounds_sig.set((0.0, 50.0, 0.5)));
+    harness.commit();
+
+    // Agent snapshot immediately reflects updated bounds.
+    let snap = harness.snapshot(AgentSnapshotOptions::default());
+    let comp = snap
+        .iter()
+        .find(|c| c.label.as_deref() == Some("Radius"))
+        .expect("dynamic slider in snapshot");
+    assert_eq!(comp.state.get("max"), Some(&json!(50.0)));
+    assert_eq!(comp.state.get("step"), Some(&json!(0.5)));
+
+    // Drag to 75% on updated [0, 50] range -> 37.5, commits (10.0, 37.5) via on_commit_change!
+    let s = slider.clone();
+    harness.with_agent(move |_| {
+        assert_eq!((s.min(), s.max(), s.step()), (0.0, 50.0, 0.5));
+        assert!((s.fraction() - 0.2).abs() < 1e-9); // 10 / 50 = 0.2
+        assert_eq!(s.begin_drag_at(150.0, false), Some(37.5));
+        let commit = s.commit_drag().unwrap().expect("committed");
+        assert_eq!((commit.previous, commit.value), (10.0, 37.5));
+    });
+    assert_eq!(*history.lock().unwrap(), vec![(10.0, 37.5)]);
+    assert_eq!(harness.with_agent(move |_| val.get_untracked()), 37.5);
+
+    // NumberFieldParts::set_bounds dynamically expands scrub range & step.
+    let f = field.clone();
+    harness.with_agent(move |_| {
+        f.set_bounds(0.0, 200.0, 2.0);
+        f.begin_scrub(0.0);
+        assert_eq!(f.update_scrub(150.0, false), Some(160.0));
+        let commit = f.commit_scrub().unwrap().expect("committed");
+        assert_eq!(commit.value, 160.0);
+    });
+    assert_eq!(harness.with_agent(move |_| nf_val.get_untracked()), 160.0);
+}
+
+#[test]
+fn slider_track_extent_is_reactive_and_thumb_unmount_preserves_keyboard_and_presence() {
+    // P2 #2 & #3 regression:
+    // - track_extent() notifies reactive effects when layout or set_track_extent updates.
+    // - Unmounting a focused conditional bind_thumb resets thumb_focused (so track regains
+    //   keyboard stepping) AND preserves the track's AgentPresenceStore element binding.
+    let observed_extents = Arc::new(Mutex::new(Vec::<f64>::new()));
+    let ext_cb = Arc::clone(&observed_extents);
+
+    let (mut harness, (slider, bridge, presence, show_thumb, val)) =
+        AgentCoreHarness::mount_with(move || {
+            let bridge = use_live_agent_bridge();
+            let presence = use_agent_presence();
+            let show_thumb = signal(true);
+            let val = signal(50.0_f64);
+            let slider = use_slider_parts(
+                RangePartsConfig::from_signal("slider.lifecycle", "Depth", val)
+                    .bounds(0.0, 100.0, 1.0),
+            );
+
+            let s_ext = slider.clone();
+            effect(move || {
+                ext_cb.lock().unwrap().push(s_ext.track_extent());
+            });
+
+            let s_thumb = slider.clone();
+            let root = view().relative().w(px(400.0)).h(px(200.0)).child(
+                slider.bind_track(
+                    view()
+                        .absolute()
+                        .left(px(20.0))
+                        .top(px(40.0))
+                        .w(px(200.0))
+                        .h(px(20.0))
+                        .child(when(
+                            move || show_thumb.get(),
+                            move || s_thumb.bind_thumb(view().w(px(12.0)).h(px(20.0))),
+                        )),
+                ),
+            );
+            (root, (slider, bridge, presence, show_thumb, val))
+        });
+
+    harness.commit();
+    assert_eq!(*observed_extents.lock().unwrap(), vec![0.0]);
+
+    let s = slider.clone();
+    let (track_node, thumb_node) = harness.with_agent(move |_| {
+        (
+            s.track_ref().node().expect("track mounted"),
+            s.thumb_ref().node().expect("thumb mounted"),
+        )
+    });
+
+    // Layout event updates reactive track_extent() effect.
+    harness.core_mut().component_event(
+        track_node,
+        EventKind::Layout,
+        &EventPayload::Layout(bounds(20.0, 40.0, 240.0, 20.0)),
+    );
+    harness.commit();
+    assert_eq!(*observed_extents.lock().unwrap(), vec![0.0, 240.0]);
+
+    // Explicit set_track_extent also notifies reactive track_extent() effect.
+    let s = slider.clone();
+    harness.with_agent(move |_| s.set_track_extent(300.0));
+    harness.commit();
+    assert_eq!(*observed_extents.lock().unwrap(), vec![0.0, 240.0, 300.0]);
+
+    // Focus the thumb, then unmount it WITHOUT sending Blur.
+    harness
+        .core_mut()
+        .component_event(thumb_node, EventKind::Focus, &EventPayload::None);
+    harness.commit();
+    harness.with_agent(move |_| show_thumb.set(false));
+    harness.commit();
+
+    // Track must immediately handle KeyDown (thumb_focused was cleared by cleanup!).
+    harness.core_mut().component_event(
+        track_node,
+        EventKind::KeyDown,
+        &key_payload("ArrowRight", Modifiers::default()),
+    );
+    harness.commit();
+    assert_eq!(
+        harness.with_agent(move |_| val.get_untracked()),
+        51.0,
+        "track must regain keyboard stepping after focused thumb unmounts"
+    );
+
+    // AgentPresenceStore must STILL have the surviving track bound (resolving real bounds!).
+    let actor = AgentActor::new("alan", "Alan");
+    let alan = bridge.with_actor(actor);
+    let batch = harness.with_agent(move |_| {
+        alan.act_batch(
+            &[AgentStep::new("slider.lifecycle", "increment").with_arg(json!(4.0))],
+            ActOptions::default(),
+        )
+        .expect("act_batch succeeds")
+    });
+    assert!(batch.ok);
+    harness.flush_tasks();
+    let cursor = harness
+        .with_agent(move |_| presence.cursor_for("alan"))
+        .expect("cursor recorded");
+    assert!(
+        cursor.bounds.is_some(),
+        "track presence binding must survive conditional thumb unmount"
+    );
+    assert_eq!(harness.with_agent(move |_| val.get_untracked()), 55.0);
 }
