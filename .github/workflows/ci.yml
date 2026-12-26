@@ -104,8 +104,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           quint typecheck formal/agent_guardrails.qnt
-          quint test formal/agent_guardrails.qnt
-          quint run --max-steps=25 --max-samples=200 --invariant=invAll formal/agent_guardrails.qnt
+          quint test --backend=typescript formal/agent_guardrails.qnt
+          quint run --backend=typescript --max-steps=25 --max-samples=200 --invariant=invAll formal/agent_guardrails.qnt
 
   ast-check:
     name: AST Check (ast-grep)

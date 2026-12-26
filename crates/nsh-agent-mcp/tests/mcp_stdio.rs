@@ -604,11 +604,14 @@ fn experiment_mcp_wait_beats_snapshot_polling_in_calls_and_bytes() {
     let server = IpcServer::bind(&sock_path, registry.clone()).unwrap();
     let mut bridge = McpBridge::new(BridgeConfig::new(&sock_path));
 
-    // --- Baseline: polling `nsh_snapshot` every 25ms until Deploy Job has pending != true ---
+    // --- Baseline: polling `nsh_snapshot` until Deploy Job has pending != true ---
+    // Trigger completion deterministically after two pending polls so slow CI runners
+    // cannot flake the baseline poll count via wall-clock jitter.
+    let (unlock_tx, unlock_rx) = std::sync::mpsc::channel::<()>();
     let reg_poll = registry.clone();
     let pend_poll = Arc::clone(&pending);
     let bg_poll = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(120));
+        let _ = unlock_rx.recv();
         *pend_poll.lock().unwrap() = false;
         reg_poll.emit_change(
             "deploy.job",
@@ -623,6 +626,7 @@ fn experiment_mcp_wait_beats_snapshot_polling_in_calls_and_bytes() {
     let poll_start = Instant::now();
     let mut poll_calls = 0usize;
     let mut poll_bytes = 0usize;
+    let mut unlocked = false;
     loop {
         poll_calls += 1;
         let req = json!({
@@ -650,7 +654,11 @@ fn experiment_mcp_wait_beats_snapshot_polling_in_calls_and_bytes() {
         if job.get("pending") != Some(&json!(true)) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(25));
+        if !unlocked && poll_calls >= 2 {
+            unlocked = true;
+            let _ = unlock_tx.send(());
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
     let poll_elapsed_ms = poll_start.elapsed().as_millis();
     bg_poll.join().unwrap();
