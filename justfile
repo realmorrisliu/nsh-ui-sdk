@@ -49,8 +49,8 @@ formal-check:
       QUINT="npx -y @informalsystems/quint@0.35.0"; \
     fi; \
     $QUINT typecheck formal/agent_guardrails.qnt && \
-    $QUINT test formal/agent_guardrails.qnt && \
-    $QUINT run --max-steps=25 --max-samples=200 --invariant=invAll formal/agent_guardrails.qnt
+    $QUINT test --backend=typescript formal/agent_guardrails.qnt && \
+    $QUINT run --backend=typescript --max-steps=25 --max-samples=200 --invariant=invAll formal/agent_guardrails.qnt
 
 # Run TSX typecheck and showcase contract tests (requires `nsh` CLI)
 test-tsx: tsx-guardrails

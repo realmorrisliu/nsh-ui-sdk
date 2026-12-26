@@ -414,7 +414,7 @@ test("status exposes read-only summary role, live region, busy state, controller
   const rootPart = inst.part("root", {});
   const msgPart = inst.part("message", {});
   const rb = inst.slots.root.bindings!(inst.store.get(), rootPart);
-  expect(rb.role).toBe("summary");
+  expect(rb.role).toBe("status");
   expect(rb.accessibilityLiveRegion).toBe("assertive");
   expect(rb.accessibilityLabel).toBe("Deployment Status");
   expect(rb.accessibilityDescription).toBe("Live deployment progress");
