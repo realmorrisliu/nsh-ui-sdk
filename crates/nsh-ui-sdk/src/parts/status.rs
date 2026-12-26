@@ -175,7 +175,7 @@ impl StatusParts {
     ) -> V {
         let disabled_fn = self.disabled_fn.clone();
         view.accessible(true)
-            .role(AccessibilityRole::Summary)
+            .role(AccessibilityRole::Status)
             .label(SharedString::from(self.label.clone()))
             .accessibility_state(move || {
                 if let Some(ref g) = test_id_guard {
@@ -188,12 +188,12 @@ impl StatusParts {
             })
     }
 
-    /// Attaches `Summary` ARIA role, label, and disabled state onto a summary container view.
+    /// Attaches `Status` ARIA role, label, and disabled state onto a status container view.
     pub fn bind_status<V: Accessible>(&self, view: V) -> V {
         self.bind_status_inner(view, None)
     }
 
-    /// Attaches `Summary` ARIA role, label, shared `test_id` (defaulting to [`Self::id`]), and disabled state onto an interactive summary container view.
+    /// Attaches `Status` ARIA role, label, shared `test_id` (defaulting to [`Self::id`]), and disabled state onto an interactive status container view.
     pub fn bind_status_with_test_id<V: Accessible + Interactive>(&self, view: V) -> V {
         let tid = self.effective_test_id();
         let guard = TestIdBindingGuard::acquire(&self.test_id_bindings, &tid);

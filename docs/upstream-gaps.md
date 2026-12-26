@@ -60,14 +60,14 @@ Concrete platform findings gathered while building `nsh-ui-sdk v0.9.0` (`nsh-age
 `nsh` / `nsh-core` / `nsh-base` are upgraded to `0.9.0`. Use this checklist when adopting post-`0.9.0` upstream PRs (`#5101`, `#5104`) in `v0.9.1` / `v0.10.0` and preparing `nsh-ui-sdk v1.0.0`:
 
 ### 1. Adopt `AccessibilityRole::Status` (`nsh 0.9.1` / `0.10.0`, `#5101`)
-- [x] Bump `nsh-core` / `nsh-base` in `crates/nsh-ui-sdk/Cargo.toml` and `nsh` constraint in `nsh.json` to `0.9.0`.
-- [ ] Update `StatusParts::bind_status` in `crates/nsh-ui-sdk/src/parts/status.rs` from `AccessibilityRole::Summary` to `AccessibilityRole::Status`, and update its doc comment and unit tests.
-- [ ] Update the TSX `status` primitive (`src/primitives/status.ts`) from `accessibilityRole: "summary"` / `role: "summary"` to `"status"`, and update its contract tests.
+- [x] Bump `nsh-core` / `nsh-base` in `crates/nsh-ui-sdk/Cargo.toml` and `nsh` constraint in `nsh.json` to `0.11.0`.
+- [x] Update `StatusParts::bind_status` in `crates/nsh-ui-sdk/src/parts/status.rs` from `AccessibilityRole::Summary` to `AccessibilityRole::Status`, and update its doc comment and unit tests.
+- [x] Update the TSX `status` primitive (`src/primitives/status.ts`) from `accessibilityRole: "summary"` / `role: "summary"` to `"status"`, and update its contract tests.
 
-### 2. Verify Native `KeyEvent.isComposing` (`nsh 0.9.1` / `0.10.0`, `#5104`)
-- [ ] Confirm the post-`0.9.0` `nsh` TypeScript definitions expose `readonly isComposing?: boolean` (or `boolean`) on `KeyEvent`.
-- [ ] In `src/behaviors/typeahead.ts`, keep `isComposingKeyEvent` preferring native `event.isComposing === true` (and if `typeof event.isComposing === "boolean"`, trust it directly while keeping the `key === "Process" || keyCode === 229` fallback when `isComposing` is `undefined` for backward compatibility with older hosts/mocks).
-- [ ] Update `createKeyEvent` in `src/testing/index.ts` if post-`0.9.0` `nsh` makes `isComposing: boolean` required on `KeyEvent`.
+### 2. Verify Native `KeyEvent.isComposing` (`nsh 0.9.1` / `0.10.0` / `0.11.0`, `#5104`)
+- [x] Confirm the post-`0.9.0` `nsh` TypeScript definitions expose `readonly isComposing?: boolean` (or `boolean`) on `KeyEvent`.
+- [x] In `src/behaviors/typeahead.ts`, keep `isComposingKeyEvent` preferring native `event.isComposing === true` (with `key === "Process" || keyCode === 229` fallback for older hosts/synthetic test events).
+- [x] Update `createKeyEvent` in `src/testing/index.ts` if post-`0.9.0` `nsh` makes `isComposing: boolean` required on `KeyEvent` (verified optional under `nsh 0.11.0`).
 
 ### 3. Remove `#[deprecated(since = "0.9.0")]` Legacy `inline.rs` Helpers (Completed)
 The following 11 legacy helpers in `crates/nsh-ui-sdk/src/inline.rs` have been removed in favor of modular `use_*_parts` + `use_part` + `use_revealed_scope`:
