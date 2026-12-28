@@ -35,7 +35,7 @@ Project any primitive into typed NSH TSX slot components with `createParts(primi
 | `switchControl` (alias `switch`) | `"switch"` | `root`, `thumb` | `role: "switch"`, `checked` ARIA state, Space/Enter toggle, `setChecked`/`toggle` |
 | `select` | `"select"` | `root`, `trigger`, `value`, `group`, `content`, `option` | Supports both inline `radiogroup` and popup `listbox` (`<Overlay>`), roving focus, typeahead, O(1) `selects`, `closed: true` |
 | `disclosure` | `"disclosure"` | `root`, `trigger`, `content` | Inline collapsible region, `expanded` + `accessibilityControls`, cold-start `offPage`, `reveals: true` |
-| `status` | `"status"` | `root`, `message` | Read-only live status region (`role: "summary"` on `nsh 0.9.0` until a post-`0.9.0` release ships `"status"` from `longbridge/nsh#5101`), `accessibilityLiveRegion`, `actions: []` |
+| `status` | `"status"` | `root`, `message` | Read-only live status region (native `role: "status"` on `nsh 0.11+`), `accessibilityLiveRegion`, `actions: []` |
 
 > **Note on `switch`:** Because `switch` is a JavaScript reserved word, prefer `import { switchControl } from "nsh-ui-sdk/primitives"` (or `import { switch as switchPrimitive } from "nsh-ui-sdk/primitives"`). Its primitive and Agent Bridge component name is `"switch"`.
 

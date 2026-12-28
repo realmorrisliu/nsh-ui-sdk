@@ -28,6 +28,10 @@ source-size:
 tsx-guardrails:
     ./scripts/check-tsx-guardrails.sh
 
+# Verify website/index.html versions stay in sync with nsh.json and crates/nsh-ui-sdk/Cargo.toml
+website-version-check:
+    ./scripts/check-website-version.sh
+
 # Run clippy across all targets and features with warnings denied
 clippy:
     cargo clippy --manifest-path {{manifest}} --workspace --all-targets --all-features --locked -- -D warnings
@@ -71,4 +75,4 @@ ast-check:
     $AST_GREP scan -c ast-grep/sgconfig.yml crates/ src/
 
 # Run full local verification suite
-check: fmt-check source-size arch-check tsx-guardrails clippy test fuzz-check deny
+check: fmt-check source-size arch-check tsx-guardrails website-version-check clippy test fuzz-check deny

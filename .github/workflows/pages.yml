@@ -29,6 +29,9 @@ jobs:
       - name: Verify NSH CLI version
         run: nsh --version
 
+      - name: Verify website version matches SDK manifests
+        run: ./scripts/check-website-version.sh
+
       - name: Build static site and Shipyard Web Demo
         run: |
           mkdir -p _site/assets
