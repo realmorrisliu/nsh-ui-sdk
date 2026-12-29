@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD - created by archiving change ui-sdk-hardening-and-behaviors. Update Purpose after archive.
+Keep secret values and comparisons private across control actions, diagnostics and observation.
 
 ## Requirements
 
