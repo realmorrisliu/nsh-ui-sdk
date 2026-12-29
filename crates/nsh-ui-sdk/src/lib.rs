@@ -26,6 +26,7 @@ pub mod behaviors;
 #[cfg(feature = "ely")]
 pub mod ely;
 pub mod focus;
+pub mod inspection;
 #[cfg(all(feature = "ipc-unix", unix))]
 pub mod ipc;
 pub mod live_bridge;
