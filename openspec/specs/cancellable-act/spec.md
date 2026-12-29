@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD - created by archiving change ui-sdk-hardening-and-behaviors. Update Purpose after archive.
+Bound how long actions and batches may wait, and specify what cancellation stops.
 
 ## Requirements
 

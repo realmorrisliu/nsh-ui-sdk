@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD - created by archiving change ui-sdk-hardening-and-behaviors. Update Purpose after archive.
+Keep selection, navigation and matching deterministic across SDK implementations.
 
 ## Requirements
 
