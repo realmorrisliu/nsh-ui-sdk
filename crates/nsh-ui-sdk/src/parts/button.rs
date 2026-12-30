@@ -1,4 +1,6 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use nsh_core::time::Instant;
 
 use super::*;
 

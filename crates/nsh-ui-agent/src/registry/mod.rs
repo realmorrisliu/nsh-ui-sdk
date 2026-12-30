@@ -11,7 +11,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -179,13 +181,19 @@ pub(super) struct RegistryInner {
 impl RegistryInner {
     fn new() -> Self {
         let instance_id = NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed);
-        let boot_nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (pid, boot_nanos) = (
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        );
+        #[cfg(target_arch = "wasm32")]
+        let (pid, boot_nanos) = (0_u32, 0_u128);
         Self {
             instance_id,
-            wire_instance_id: format!("reg-{}-{instance_id}-{boot_nanos:x}", std::process::id()),
+            wire_instance_id: format!("reg-{pid}-{instance_id}-{boot_nanos:x}"),
             app_name: None,
             windows: Vec::new(),
             next_ref_num: 1,
