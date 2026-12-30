@@ -227,7 +227,9 @@ pub(crate) fn monotonic_unix_secs() -> u64 {
         .unwrap_or_default()
         .as_secs();
     #[cfg(target_arch = "wasm32")]
-    let wall = MONOTONIC_WALL_SECS.load(Ordering::Relaxed).saturating_add(1);
+    let wall = MONOTONIC_WALL_SECS
+        .load(Ordering::Relaxed)
+        .saturating_add(1);
     MONOTONIC_WALL_SECS
         .fetch_max(wall, Ordering::Relaxed)
         .max(wall)
