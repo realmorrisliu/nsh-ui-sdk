@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use nsh_core::time::Instant;
 
 use nsh_core::prelude::{
     ElementRef, Measurement, Signal, cleanup, provide_context, set_timeout, signal, spawn, try_os,

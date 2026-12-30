@@ -1,5 +1,3 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use nsh_core::prelude::signal;
 use nsh_ui_behaviors::{
     DEFAULT_MAX_TOASTS, ToastEnqueueOutcome, ToastItem, ToastQueue, ToastSeverity,
@@ -10,10 +8,12 @@ use super::*;
 type ToastActionHook = Arc<dyn Fn(u64, &str) + Send + Sync>;
 
 fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    let ms = nsh_core::time::unix_ms();
+    if ms.is_finite() && ms > 0.0 {
+        ms as u64
+    } else {
+        0
+    }
 }
 
 /// Configuration for [`use_toast_parts`].

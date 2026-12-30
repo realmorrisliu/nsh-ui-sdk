@@ -1,4 +1,6 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use nsh_core::time::Instant;
 
 use nsh_ui_behaviors::{SplitterBehavior, SplitterConfig, SplitterOrientation};
 

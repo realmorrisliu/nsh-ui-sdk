@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -219,10 +221,13 @@ static MONOTONIC_WALL_SECS: AtomicU64 = AtomicU64::new(0);
 /// Returns a monotonic wall-clock Unix timestamp in seconds that never moves backward
 /// on NTP clock steps, shared across confirmToken minting, verification, and approvals.
 pub(crate) fn monotonic_unix_secs() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
     let wall = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    #[cfg(target_arch = "wasm32")]
+    let wall = MONOTONIC_WALL_SECS.load(Ordering::Relaxed).saturating_add(1);
     MONOTONIC_WALL_SECS
         .fetch_max(wall, Ordering::Relaxed)
         .max(wall)
