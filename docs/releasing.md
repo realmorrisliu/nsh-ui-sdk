@@ -9,7 +9,7 @@ git fetch origin main --tags
 git merge-base --is-ancestor HEAD origin/main || exit 1
 tag="v$(jq -r .version nsh.json)"
 python3 scripts/release.py "$tag"
-git tag -a "$tag" -F /path/to/release-notes.md HEAD
+git tag -a --cleanup=whitespace "$tag" -F /path/to/release-notes.md HEAD
 git push origin "refs/tags/$tag"
 ```
 
