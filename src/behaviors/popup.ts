@@ -446,7 +446,7 @@ export function isAnchorOccludedByFixedBars(
 }
 
 /**
- * Pure safe-area popup positioning (Kubai 026):
+ * Pure safe-area popup positioning:
  * safe area -> flip -> shift -> max-height scroll fallback.
  */
 export function computePopupPosition(input: PopupPositionInput): PopupPosition {
@@ -561,7 +561,7 @@ export interface CursorTooltipPosition {
 }
 
 /**
- * Positions a cursor-following tooltip with 24px horizontal hysteresis (Kubai 026).
+ * Positions a cursor-following tooltip with 24px horizontal hysteresis.
  */
 export function computeCursorTooltipPosition(
   cursorX: number,

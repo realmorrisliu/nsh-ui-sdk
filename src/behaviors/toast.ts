@@ -1,7 +1,7 @@
 /**
  * Pure notification/toast queue with origin-aware persistence semantics
  * (`user-action` vs `system-notification`) and in-place progress-to-result
- * transitions (Kubai 016), mirroring `crates/nsh-ui-behaviors/src/toast.rs`.
+ * transitions, mirroring `crates/nsh-ui-behaviors/src/toast.rs`.
  */
 
 export const DEFAULT_MAX_TOASTS = 5;

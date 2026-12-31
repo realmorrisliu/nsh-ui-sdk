@@ -567,7 +567,7 @@ test("desktop primitives: slider, numberField, accordion, tree, and composed com
     );
     expect(tr.api.getFocused()).toBe("src");
 
-    // Verify native nsh 0.9.0 AccessibilityRole alignment across TSX primitives
+    // Verify native NSH AccessibilityRole alignment across TSX primitives
     expect(sl.slots.thumb.bindings!(sl.store.get(), sl.part("thumb", {})).role).toBe("adjustable");
     expect(nf.slots.input.bindings!(nf.store.get(), nf.part("input", {})).role).toBe("spinbutton");
     expect(acc.slots.root.bindings!(acc.store.get(), acc.part("root", {})).role).toBe("group");
@@ -654,7 +654,7 @@ test("overlay & data primitives: popover, tooltip, and table/dataGrid support ho
     expect(tip.api.isOpen()).toBe(true);
     expect(tbl.api.getSelectedRows()).toEqual(["r1", "r3"]);
 
-    // Verify native nsh 0.9.0 roles on Table/DataGrid & Popover
+    // Verify native NSH roles on Table/DataGrid & Popover
     expect(tbl.slots.root.bindings!(tbl.store.get(), tbl.part("root", {})).role).toBe("grid");
     expect(tbl.slots.headerGroup.bindings!(tbl.store.get(), tbl.part("headerGroup", {})).role).toBe("rowgroup");
     expect(tbl.slots.columnHeader.bindings!(tbl.store.get(), colName).role).toBe("columnheader");

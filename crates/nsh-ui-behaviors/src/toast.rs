@@ -56,7 +56,7 @@ impl fmt::Display for ToastSeverity {
 }
 
 /// Trigger source distinguishing ephemeral user-action toasts from persistent
-/// system/collaborator notifications (Kubai 016).
+/// system/collaborator notifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
@@ -121,11 +121,11 @@ pub struct ToastItem {
     pub message: Option<String>,
     /// Severity level (`info`, `success`, `warning`, `error`).
     pub severity: ToastSeverity,
-    /// Trigger origin (`user-action` vs `system-notification`, Kubai 016).
+    /// Trigger origin (`user-action` vs `system-notification`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub origin: ToastOrigin,
     /// Optional progress percentage (`0..=100`) for short async tasks that
-    /// transition in place to their final result (Kubai 016).
+    /// transition in place to their final result.
     #[cfg_attr(feature = "serde", serde(default))]
     pub progress_percent: Option<u8>,
     /// Optional auto-dismiss duration in milliseconds (`None` = sticky/manual).
@@ -350,7 +350,7 @@ impl ToastQueue {
     }
 
     /// Updates an active progress toast in place without spawning a duplicate
-    /// entry or bumping `count` (Kubai 016).
+    /// entry or bumping `count`.
     ///
     /// Returns `true` if a toast with `id` was found.
     pub fn update_progress(&mut self, id: u64, percent: u8, message: Option<String>) -> bool {
@@ -366,7 +366,7 @@ impl ToastQueue {
     }
 
     /// Transitions an active progress toast in place into its final result
-    /// (Kubai 016: never spawn a second toast when an in-progress task finishes).
+    /// (never spawn a second toast when an in-progress task finishes).
     ///
     /// Clears `progress_percent`, updates `title`/`message`/`severity`, resets
     /// `created_at_ms` to `now_ms`, and applies default duration semantics for
@@ -568,7 +568,7 @@ mod tests {
     fn origin_controls_persistence_and_progress_resolves_in_place() {
         let mut queue = ToastQueue::new(5);
 
-        // SystemNotification persists even for Info/Success severity (Kubai 016).
+        // SystemNotification persists even for Info/Success severity.
         let sys_id = match queue.push(
             ToastItem::new("Weekly report ready")
                 .severity(ToastSeverity::Success)

@@ -1,6 +1,6 @@
 /**
- * Pure hover-intent state machines and cascade-menu safe-triangle geometry
- * (Kubai 002 & 025), mirroring `crates/nsh-ui-behaviors/src/hover_intent.rs`.
+ * Pure hover-intent state machines and cascade-menu safe-triangle geometry,
+ * mirroring `crates/nsh-ui-behaviors/src/hover_intent.rs`.
  */
 
 export const DEFAULT_WARMUP_DELAY_MS = 400;
@@ -302,7 +302,7 @@ export interface CascadeMenuIntent<K = string> {
 
 /**
  * Pure cascade-menu hover intent state machine combining diagonal safe-triangle
- * protection with the three Kubai 002 delays (`220ms` open, `360ms` close,
+ * protection with three delays (`220ms` open, `360ms` close,
  * `1200ms` dwell ceiling), mirroring Rust `CascadeMenuIntent`.
  */
 export function createCascadeMenuIntent<K = string>(
