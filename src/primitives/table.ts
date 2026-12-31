@@ -94,7 +94,7 @@ export interface TableState {
 
 /**
  * Headless Table / DataGrid primitive uniting multi-column sorting,
- * `createSelection` row selection, O(1) `selects`, and native `nsh 0.9.0`
+ * `createSelection` row selection, O(1) `selects`, and native NSH
  * table/grid roles (`table`/`grid`, `rowgroup`, `columnheader`, `row`, `cell`).
  */
 export const table = definePrimitive({

@@ -451,7 +451,7 @@ impl TooltipParts {
     where
         V: Accessible,
     {
-        // shortcut: nsh-core 0.9.0 AccessibilityRole lacks Tooltip; upgrade to Tooltip when upstream adds it.
+        // Match the TSX tooltip by exposing its text through the native Summary role.
         let label: SharedString = self.text.clone().into();
         view.role(AccessibilityRole::Summary).label(label)
     }

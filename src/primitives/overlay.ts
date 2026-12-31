@@ -351,7 +351,7 @@ export const tooltip = definePrimitive({
       }),
       bindings: (_state, part) => {
         const opts = part.api.internal.options();
-        // shortcut: nsh 0.9.0 AccessibilityRole lacks "tooltip", upgrade to "tooltip" when upstream adds it.
+        // Match the Rust tooltip by exposing its text through the native summary role.
         return {
           role: "summary",
           accessibilityLabel: opts.accessibilityLabel ?? opts.text,
