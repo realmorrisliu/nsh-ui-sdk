@@ -1064,7 +1064,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-agent-mcp"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "nsh-ui-agent",
  "serde",
@@ -1145,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-ui-agent"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "libc",
  "proptest",
@@ -1156,7 +1156,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-ui-behaviors"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-ui-sdk"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "ely-nsh-base",
  "nsh-base",
