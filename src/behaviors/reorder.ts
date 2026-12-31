@@ -105,7 +105,7 @@ export interface RippleOffset {
 }
 
 /**
- * Computes unsigned neighbor ripple displacement `base * decay^layer` (Kubai 005).
+ * Computes unsigned neighbor ripple displacement `base * decay^layer`.
  */
 export function rippleDisplacement(
   layer: number,
@@ -122,7 +122,7 @@ export function rippleDisplacement(
 }
 
 /**
- * Computes neighbor ripple stagger delay `staggerMs * layer` (Kubai 005).
+ * Computes neighbor ripple stagger delay `staggerMs * layer`.
  */
 export function rippleDelayMs(
   layer: number,
@@ -134,7 +134,7 @@ export function rippleDelayMs(
 
 /**
  * Computes signed neighbor ripple displacement & stagger delay for `itemIndex`
- * relative to an insertion gap at `insertionIndex` (Kubai 005).
+ * relative to an insertion gap at `insertionIndex`.
  */
 export function computeNeighborRipple(
   itemIndex: number,

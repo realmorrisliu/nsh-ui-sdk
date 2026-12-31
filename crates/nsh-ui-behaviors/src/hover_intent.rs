@@ -1,5 +1,4 @@
-//! Pure hover-intent state machines and cascade-menu safe-triangle geometry
-//! (Kubai 002 & 025).
+//! Pure hover-intent state machines and cascade-menu safe-triangle geometry.
 //!
 //! Provides two composable, deterministic state machines with zero framework
 //! or timer dependencies:
@@ -14,28 +13,28 @@
 
 use std::fmt;
 
-/// Default initial hover warmup delay for lightweight tooltips (Kubai 025: 300–500ms).
+/// Default initial hover warmup delay for lightweight tooltips (300–500ms).
 pub const DEFAULT_WARMUP_DELAY_MS: u64 = 400;
-/// Recommended initial hover warmup delay for medium hover cards (Kubai 025: 500–700ms).
+/// Recommended initial hover warmup delay for medium hover cards (500–700ms).
 pub const DEFAULT_CARD_WARMUP_DELAY_MS: u64 = 600;
-/// Recommended initial hover warmup delay for large rich previews (Kubai 025: 700–900ms).
+/// Recommended initial hover warmup delay for large rich previews (700–900ms).
 pub const DEFAULT_PREVIEW_WARMUP_DELAY_MS: u64 = 800;
-/// Default cooldown after leaving a hover group before resetting to cold state (Kubai 025: 400ms).
+/// Default cooldown after leaving a hover group before resetting to cold state (400ms).
 pub const DEFAULT_COOLDOWN_MS: u64 = 400;
-/// Default grace period when moving pointer between trigger and overlay (Kubai 025: 150–300ms).
+/// Default grace period when moving pointer between trigger and overlay (150–300ms).
 pub const DEFAULT_GRACE_PERIOD_MS: u64 = 200;
-/// Recommended grace period for large preview overlays (Kubai 025: 400ms).
+/// Recommended grace period for large preview overlays (400ms).
 pub const LARGE_PREVIEW_GRACE_PERIOD_MS: u64 = 400;
 
-/// Default delay before opening a cascade submenu on parent hover (Kubai 002: 220ms).
+/// Default delay before opening a cascade submenu on parent hover (220ms).
 pub const DEFAULT_CASCADE_OPEN_DELAY_MS: u64 = 220;
-/// Default grace delay before closing a cascade submenu when pointer leaves (Kubai 002: 360ms).
+/// Default grace delay before closing a cascade submenu when pointer leaves (360ms).
 pub const DEFAULT_CASCADE_CLOSE_DELAY_MS: u64 = 360;
-/// Maximum dwell duration inside a safe triangle before forcing a switch (Kubai 002: 1200ms).
+/// Maximum dwell duration inside a safe triangle before forcing a switch (1200ms).
 pub const DEFAULT_CASCADE_DWELL_CEILING_MS: u64 = 1_200;
 
 /// Visual intrusiveness tier determining recommended hover warmup and grace delays
-/// (Kubai 025: heavier overlays require longer confirmation).
+/// (heavier overlays require longer confirmation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
@@ -109,7 +108,7 @@ impl Default for HoverGroupConfig {
 }
 
 impl HoverGroupConfig {
-    /// Creates a config with recommended Kubai 025 timings for `tier`.
+    /// Creates a config with recommended timings for `tier`.
     pub const fn for_tier(tier: HoverSizeTier) -> Self {
         Self {
             warmup_delay_ms: tier.warmup_delay_ms(),
@@ -508,8 +507,7 @@ pub fn point_in_triangle(point: Point2D, a: Point2D, b: Point2D, c: Point2D) -> 
 }
 
 /// Returns `true` when `cursor` is moving diagonally toward `submenu` inside the
-/// safe triangle formed by `prev_cursor` and the submenu's parent-facing edge
-/// (Kubai 002).
+/// safe triangle formed by `prev_cursor` and the submenu's parent-facing edge.
 ///
 /// Works symmetrically for both right-opening and left-opening submenus.
 pub fn point_in_safe_triangle(
@@ -537,7 +535,7 @@ pub fn point_in_safe_triangle(
     point_in_triangle(cursor, prev_cursor, edge_top, edge_bottom)
 }
 
-/// Timing configuration for [`CascadeMenuIntent`] (Kubai 002).
+/// Timing configuration for [`CascadeMenuIntent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CascadeMenuConfig {
@@ -597,7 +595,7 @@ pub enum CascadeHoverAction<K = String> {
 }
 
 /// Pure cascade-menu hover intent state machine combining diagonal safe-triangle
-/// protection with the three Kubai 002 delays (`220ms` open, `360ms` close,
+/// protection with three delays (`220ms` open, `360ms` close,
 /// `1200ms` dwell ceiling).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CascadeMenuIntent<K = String> {
@@ -780,7 +778,7 @@ impl<K: Clone + PartialEq> CascadeMenuIntent<K> {
     }
 
     /// Handles pointer entering the open submenu: immediately disarms safe-zone
-    /// protection and cancels any pending switch/close timers (Kubai 002).
+    /// protection and cancels any pending switch/close timers.
     pub fn on_submenu_enter(&mut self) -> CascadeHoverAction<K> {
         self.in_safe_zone = false;
         self.pending_key = None;
@@ -920,7 +918,7 @@ mod tests {
     }
 
     #[test]
-    fn hover_size_tiers_match_kubai_025_bands() {
+    fn hover_size_tiers_use_distinct_delay_ranges() {
         let light = HoverGroupConfig::for_tier(HoverSizeTier::Lightweight);
         assert!((300..=500).contains(&light.warmup_delay_ms));
         assert!((150..=300).contains(&light.grace_period_ms));

@@ -10,20 +10,20 @@ use crate::details::ChangeSource;
 /// Default item extent along the reorder axis in points.
 pub const DEFAULT_ITEM_EXTENT: f64 = 44.0;
 
-/// Default base neighbor ripple displacement in points for small items/icons (Kubai 005: `10px`).
+/// Default base neighbor ripple displacement in points for small items/icons (`10px`).
 pub const DEFAULT_RIPPLE_BASE_DISPLACEMENT: f64 = 10.0;
 
-/// Recommended base neighbor ripple displacement in points for larger cards (Kubai 005: `8px`).
+/// Recommended base neighbor ripple displacement in points for larger cards (`8px`).
 pub const CARD_RIPPLE_BASE_DISPLACEMENT: f64 = 8.0;
 
-/// Default exponential decay factor per neighbor layer (Kubai 005: `0.7^n`).
+/// Default exponential decay factor per neighbor layer (`0.7^n`).
 pub const DEFAULT_RIPPLE_DECAY: f64 = 0.7;
 
-/// Default stagger delay increment per neighbor layer in milliseconds (Kubai 005: `24ms * n`).
+/// Default stagger delay increment per neighbor layer in milliseconds (`24ms * n`).
 pub const DEFAULT_RIPPLE_STAGGER_MS: u64 = 24;
 
 /// Configuration for neighbor ripple displacement and stagger timing during drag
-/// reordering (Kubai 005).
+/// reordering.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RippleConfig {
@@ -111,7 +111,7 @@ impl RippleOffset {
     };
 }
 
-/// Computes unsigned neighbor ripple magnitude `base * decay^layer` (Kubai 005).
+/// Computes unsigned neighbor ripple magnitude `base * decay^layer`.
 ///
 /// Non-finite or negative `base_displacement` yields `0.0`; `decay` is clamped
 /// to `0.0..=1.0`.
@@ -128,7 +128,7 @@ pub fn ripple_displacement(layer: usize, base_displacement: f64, decay: f64) -> 
     base_displacement * decay.powi(exp)
 }
 
-/// Computes neighbor ripple stagger delay `stagger_ms * layer` in milliseconds (Kubai 005).
+/// Computes neighbor ripple stagger delay `stagger_ms * layer` in milliseconds.
 pub const fn ripple_delay_ms(layer: usize, stagger_ms: u64) -> u64 {
     stagger_ms.saturating_mul(layer as u64)
 }
@@ -168,7 +168,7 @@ pub fn compute_neighbor_ripple(
 /// - The item at `dragged_index` always receives [`RippleOffset::ZERO`].
 /// - If `insertion_index` is adjacent to `dragged_index`'s own original slot
 ///   (`insertion_index == dragged || insertion_index == dragged + 1`), all items
-///   receive [`RippleOffset::ZERO`] (Kubai 005: no insertion line / ripple at
+///   receive [`RippleOffset::ZERO`] (no insertion line / ripple at
 ///   the dragged item's own original position).
 pub fn compute_list_ripples(
     item_count: usize,
@@ -809,7 +809,7 @@ mod tests {
     }
 
     #[test]
-    fn neighbor_ripple_displacement_and_stagger_follow_kubai_005_formula() {
+    fn neighbor_ripple_displacement_decays_and_stagger_grows_by_layer() {
         // Icons preset: 10 * 0.7^n, 24ms * n
         assert!((ripple_displacement(0, 10.0, 0.7) - 10.0).abs() < 1e-9);
         assert!((ripple_displacement(1, 10.0, 0.7) - 7.0).abs() < 1e-9);

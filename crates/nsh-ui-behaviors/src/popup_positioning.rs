@@ -1,16 +1,16 @@
 //! Pure viewport safe-area avoidance and positioning math for popups,
-//! menus, and cursor-following tooltips (Kubai 026).
+//! menus, and cursor-following tooltips.
 
 use std::fmt;
 
-/// Default viewport safe-area inset on all four edges in points (Kubai 026: `16px`).
+/// Default viewport safe-area inset on all four edges in points (`16px`).
 pub const DEFAULT_VIEWPORT_INSET: f64 = 16.0;
 
-/// Default gap between anchor trigger and popup in points (Kubai 026: `8px`).
+/// Default gap between anchor trigger and popup in points (`8px`).
 pub const DEFAULT_ANCHOR_OFFSET: f64 = 8.0;
 
 /// Default horizontal hysteresis in points before a cursor-following tooltip flips
-/// back from left to right near the viewport edge (Kubai 026: `24px`).
+/// back from left to right near the viewport edge (`24px`).
 pub const DEFAULT_CURSOR_HYSTERESIS: f64 = 24.0;
 
 /// 2D rectangle in logical viewport coordinates.
@@ -81,7 +81,7 @@ impl PopupSize {
 }
 
 /// Viewport safe-area margins and optional sticky top/bottom fixed-bar insets
-/// deducted before positioning non-modal overlays (Kubai 026).
+/// deducted before positioning non-modal overlays.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ViewportInsets {
@@ -345,7 +345,7 @@ pub struct PopupPosition {
 }
 
 /// Returns `true` when `anchor` is completely hidden behind a sticky top or
-/// bottom fixed bar (Kubai 026: non-modal floating overlays should hide rather
+/// bottom fixed bar (non-modal floating overlays should hide rather
 /// than float over fixed chrome).
 pub fn is_anchor_occluded_by_fixed_bars(
     anchor: PopupRect,
@@ -361,7 +361,7 @@ pub fn is_anchor_occluded_by_fixed_bars(
     under_top || under_bottom
 }
 
-/// Computes a safe-area-constrained popup position using the Kubai 026 pipeline:
+/// Computes a safe-area-constrained popup position in four steps.
 /// **safe area -> flip -> shift -> max-height scroll fallback**, returning the
 /// resolved `transform_origin_side`, arrow center offset, and fixed-bar occlusion.
 pub fn compute_popup_position(input: PopupPositionInput) -> PopupPosition {
@@ -467,7 +467,7 @@ pub enum CursorSide {
     Left,
 }
 
-/// Configuration for [`compute_cursor_tooltip_position`] (Kubai 026).
+/// Configuration for [`compute_cursor_tooltip_position`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CursorTooltipConfig {
@@ -504,7 +504,7 @@ pub struct CursorTooltipPosition {
 
 /// Positions a cursor-following tooltip (e.g. chart readout) with `24px`
 /// horizontal hysteresis so hovering near the right edge never oscillates
-/// between left and right sides (Kubai 026).
+/// between left and right sides.
 pub fn compute_cursor_tooltip_position(
     cursor_x: f64,
     cursor_y: f64,

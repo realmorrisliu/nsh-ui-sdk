@@ -1,5 +1,5 @@
 /**
- * Pure loading-visibility state machine enforcing Kubai 017: `300ms` delay
+ * Pure loading-visibility state machine with a `300ms` delay
  * before showing a loading indicator and `500ms` minimum hold once shown.
  */
 

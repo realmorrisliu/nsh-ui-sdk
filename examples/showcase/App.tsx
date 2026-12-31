@@ -1171,7 +1171,7 @@ function App() {
       </View>
 
       {/* Session Transcript */}
-      <Scroll class="flex-1 min-h-0" contentClass="gap-2 p-3.5">
+      <Scroll class={isDesktop ? "flex-1 min-h-0" : "shrink-0"} contentClass="gap-2 p-3.5">
         <View
           style={{
             borderRadius: tk(skin).radius,

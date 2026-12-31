@@ -4,8 +4,8 @@ Composable headless UI primitives, behaviors, contract testing, and a semantic r
 
 **[Website & Live Web Demo →](https://realmorrisliu.github.io/nsh-ui-sdk/)** · **[Interactive Shipyard Demo →](https://realmorrisliu.github.io/nsh-ui-sdk/demo/)**
 
-- **TSX apps** (NSH 0.11+): `nsh add github:realmorrisliu/nsh-ui-sdk`. No Rust toolchain required.
-- **Rust apps** (nsh-core 0.11.0): `cargo add nsh-ui-sdk`. One dependency provides the UI parts, behaviors and agent bridge.
+- **TSX apps** (NSH 0.12+): `nsh add github:realmorrisliu/nsh-ui-sdk`. No Rust toolchain required.
+- **Rust apps** (nsh-core 0.12.0): `cargo add nsh-ui-sdk`. One dependency provides the UI parts, behaviors and agent bridge.
 - **Optional MCP server** (Unix): `cargo install nsh-agent-mcp`. Only needed to connect an external MCP client.
 
 ---
@@ -87,7 +87,12 @@ cd examples/showcase && nsh test
 
 > **AI coding agents:** Install or point your agent at [`skills/nsh-ui-sdk/SKILL.md`](skills/nsh-ui-sdk/SKILL.md) for hardened NSH TSX rules, headless primitives, and `nsh-agent/0.3` integration patterns.
 
-### Rust (nsh-core 0.11.0)
+### Rust (nsh-core 0.12.0)
+
+Version 0.21 uses NSH 0.12 and removes the optional `ely` feature, `ElyControl`, and
+`ely_*` adapters. For standard NSH controls, enable `base` and use the `agent_*`
+adapters. For custom controls, use the headless parts and registry. Apps that
+still need the ELY adapters can stay on SDK 0.20 with NSH 0.11.
 
 In an existing Native Shell app, install the [Rust SDK](https://crates.io/crates/nsh-ui-sdk):
 

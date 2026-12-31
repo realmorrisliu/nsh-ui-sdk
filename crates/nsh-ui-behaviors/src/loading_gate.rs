@@ -1,13 +1,13 @@
-//! Pure loading-visibility state machine enforcing the Kubai 017 anti-flicker
+//! Pure loading-visibility state machine enforcing the anti-flicker
 //! timing contract: `300ms` delay before showing a loading indicator, and a
 //! `500ms` minimum hold duration once shown.
 
 use std::fmt;
 
-/// Default delay before revealing a loading indicator (Kubai 017: 300ms).
+/// Default delay before revealing a loading indicator (300ms).
 pub const DEFAULT_LOADING_DELAY_MS: u64 = 300;
 
-/// Default minimum duration a loading indicator stays visible once shown (Kubai 017: 500ms).
+/// Default minimum duration a loading indicator stays visible once shown (500ms).
 pub const DEFAULT_LOADING_MIN_HOLD_MS: u64 = 500;
 
 /// Configuration for [`LoadingGate`].
@@ -30,7 +30,7 @@ impl Default for LoadingGateConfig {
 }
 
 impl LoadingGateConfig {
-    /// Creates a config with the canonical Kubai 017 defaults (`300ms` delay, `500ms` min hold).
+    /// Creates a config with the standard defaults (`300ms` delay, `500ms` min hold).
     pub const fn new() -> Self {
         Self {
             delay_ms: DEFAULT_LOADING_DELAY_MS,
