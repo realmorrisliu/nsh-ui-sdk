@@ -95,7 +95,7 @@ export function createStore<State extends object>(
 ): Store<State> {
   let state: State = { ...initial };
   let ver = 0;
-  const liveSet = new Set<string>(liveKeys);
+  const liveSet = new Set<string>([...liveKeys]);
   const listeners = new Set<Listener<State>>();
   let fanout: FanoutFn<State> | undefined;
 

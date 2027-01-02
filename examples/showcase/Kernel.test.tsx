@@ -485,6 +485,19 @@ test("createSelection handles single, multiple, Shift-range extend, and cancella
   sel.extend("d", { additive: false }, { reason: "item-press" });
   expect(current).toEqual(["a", "b", "d"]);
 
+  // Additive range extend preserves anchor base with readonly array sources
+  sel.replace("a", { reason: "item-press" });
+  sel.toggle("d", { reason: "item-press" });
+  sel.extend("b", { additive: true }, { reason: "item-press" });
+  expect(current).toEqual(["a", "d", "b"]);
+  // Re-extending to same members is a no-op (exercises readonly sameMembers)
+  expect(sel.extend("b", { additive: true }, { reason: "item-press" })).toBe(true);
+  expect(current).toEqual(["a", "d", "b"]);
+
+  sel.replace("a", { reason: "item-press" });
+  sel.extend("d", { additive: false }, { reason: "item-press" });
+  expect(current).toEqual(["a", "b", "d"]);
+
   cancelNext = true;
   expect(sel.toggle("b", { reason: "item-press" })).toBe(false);
   expect(current).toEqual(["a", "b", "d"]);

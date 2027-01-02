@@ -41,7 +41,7 @@ export interface SelectionModel<
 
 function sameMembers(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;
-  const set = new Set(b);
+  const set = new Set([...b]);
   return a.every((item) => set.has(item));
 }
 
@@ -114,7 +114,7 @@ export function createSelection<
       const hi = Math.max(startIndex, endIndex);
       const range = list.slice(lo, hi + 1).filter(selectable);
 
-      const nextSet = new Set<Key>(additive ? anchor.base : []);
+      const nextSet = new Set<Key>(additive ? [...anchor.base] : []);
       for (const k of range) nextSet.add(k);
       const next = [...nextSet];
 
