@@ -34,7 +34,7 @@ export function createChange<
     const source = resolveSource(reason, options.source);
     const details = createChangeDetails(reason, source, options.event);
 
-    const opts = context.options();
+    const opts = context.options() as unknown as Record<string, unknown>;
     const controlled = opts[key] !== undefined;
     const callbackName = `on${capitalize(key)}Change`;
     const callback = opts[callbackName] as
@@ -74,7 +74,7 @@ export function createCommit<
     const reason = (options.reason ?? "commit") as Reason;
     const source = resolveSource(reason, options.source);
     const details = createChangeDetails(reason, source, options.event);
-    const opts = context.options();
+    const opts = context.options() as unknown as Record<string, unknown>;
     const callbackName = `on${capitalize(key)}Commit`;
     const callback = opts[callbackName] as
       | ((val: State[K], details: ChangeDetails<Reason>) => void)

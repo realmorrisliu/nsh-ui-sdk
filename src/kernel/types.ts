@@ -167,7 +167,7 @@ export interface PartView<Api, Props> {
 export interface Part<
   State extends object = any,
   Api = any,
-  Props extends BaseSlotProps = any,
+  Props extends { id?: string } = any,
 > {
   readonly slot: string;
   readonly key: string;
@@ -194,7 +194,7 @@ export interface SelectsSpec<
 export interface SlotDefinition<
   State extends object = any,
   Api = any,
-  Props extends BaseSlotProps = BaseSlotProps,
+  Props extends { id?: string } = { id?: string },
   SlotState = State,
 > {
   /** Optional explicit props schema for documentation and agent validation. */
@@ -343,7 +343,7 @@ export interface PrimitiveInstance<
   Options extends object = any,
   State extends object = any,
   Api extends object = any,
-  Slots extends Record<string, AnySlot> = any,
+  Slots extends Record<string, any> = any,
 > {
   readonly id: string;
   readonly name: string;

@@ -120,10 +120,11 @@ export function snapshotJsonNativeValue(
   if (typeof value !== "object") {
     return { ok: false };
   }
-  if (seen.has(value)) {
+  const obj = value as object;
+  if (seen.has(obj)) {
     return { ok: false };
   }
-  seen.add(value);
+  seen.add(obj);
   try {
     if (Array.isArray(value)) {
       const arr: unknown[] = [];
@@ -154,7 +155,7 @@ export function snapshotJsonNativeValue(
     }
     return { ok: true, value: out };
   } finally {
-    seen.delete(value);
+    seen.delete(obj);
   }
 }
 
@@ -257,7 +258,7 @@ export async function executeAgentStep(
       : offPageEntry!.snapshot.actions;
     const currentState = liveEntry
       ? readRawState(liveEntry)
-      : (offPageEntry!.snapshot as Record<string, unknown>);
+      : (offPageEntry!.snapshot as unknown as Record<string, unknown>);
 
     let resolved = resolveActionSynonym(
       step.action,
